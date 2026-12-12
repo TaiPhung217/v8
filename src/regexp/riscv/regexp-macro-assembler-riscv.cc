@@ -26,6 +26,8 @@ namespace regexp {
  *        LoadCurrentCharacter before using any of the dispatch methods.
  * - s6 : Points to tip of backtrack stack
  * - s8 : End of input (points to byte after last character in input).
+ * - s10: Address of the regexp stack's thread-local block, which holds the
+ *        stack limit, memory top and saved stack pointer.
  * - fp : Frame pointer. Used to access arguments, local variables and
  *        RegExp registers.
  * - sp : Points to tip of C stack.
@@ -231,7 +233,7 @@ void RegExpMacroAssemblerRISCV::CallIsCharacterInRangeArray(
   static const int kNumArguments = 3;
   __ PrepareCallCFunction(kNumArguments, a0);
 
-  __ mv(a0, current_character());
+  __ Move(a0, current_character());
   __ li(a1, Operand(GetOrAddRangeArray(ranges)));
   __ li(a2, Operand(ExternalReference::isolate_address(isolate())));
 
@@ -322,7 +324,7 @@ void RegExpMacroAssemblerRISCV::CheckNotBackReferenceIgnoreCase(
     __ BranchShort(&fail, eq, a3, Operand(247 - 224));
 
     __ bind(&loop_check);
-    __ Branch(&loop, lt, a0, Operand(a1));
+    __ Branch(&loop, Uless, a0, Operand(a1));
     __ jmp(&success);
 
     __ bind(&fail);
@@ -358,9 +360,9 @@ void RegExpMacroAssemblerRISCV::CheckNotBackReferenceIgnoreCase(
     // Address of start of capture.
     __ AddWord(a0, a0, Operand(end_of_input_address()));
     // Length of capture.
-    __ mv(a2, a1);
+    __ Move(a2, a1);
     // Save length in callee-save register for use on return.
-    __ mv(s3, a1);
+    __ Move(s3, a1);
     // Address of current input position.
     __ AddWord(a1, current_input_offset(), Operand(end_of_input_address()));
     if (read_backward) {
@@ -439,7 +441,7 @@ void RegExpMacroAssemblerRISCV::CheckNotBackReference(int start_reg,
     __ addi(a2, a2, char_size());
   }
   BranchOrBacktrack(on_no_match, ne, a3, Operand(a4));
-  __ Branch(&loop, lt, a0, Operand(a1));
+  __ Branch(&loop, Uless, a0, Operand(a1));
 
   // Move current character position to position after match.
   __ SubWord(current_input_offset(), a2, end_of_input_address());
@@ -606,6 +608,7 @@ void RegExpMacroAssemblerRISCV::SkipUntilBitInTable(
       __ And(t0, t0, Operand(0xfffe));
     }
     __ AddWord(current_input_offset(), current_input_offset(), t0);
+    LoadCurrentCharacterUnchecked(cp_offset, 1);
     __ Branch(on_match);
     Bind(&scalar);
   }
@@ -755,26 +758,16 @@ void RegExpMacroAssemblerRISCV::Fail() {
 }
 
 void RegExpMacroAssemblerRISCV::LoadRegExpStackPointerFromMemory(Register dst) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_stack_pointer(isolate());
-  __ li(dst, Operand(ref));
-  __ LoadWord(dst, MemOperand(dst));
+  __ LoadWord(dst, MemOperand(regexp_stack(), Stack::kStackPointerOffset));
 }
 
-void RegExpMacroAssemblerRISCV::StoreRegExpStackPointerToMemory(
-    Register src, Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_stack_pointer(isolate());
-  __ li(scratch, Operand(ref));
-  __ StoreWord(src, MemOperand(scratch));
+void RegExpMacroAssemblerRISCV::StoreRegExpStackPointerToMemory(Register src) {
+  __ StoreWord(src, MemOperand(regexp_stack(), Stack::kStackPointerOffset));
 }
 
 void RegExpMacroAssemblerRISCV::PushRegExpBasePointer(Register stack_pointer,
                                                       Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ li(scratch, Operand(ref));
-  __ LoadWord(scratch, MemOperand(scratch));
+  __ LoadWord(scratch, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ SubWord(scratch, stack_pointer, scratch);
   __ StoreWord(scratch,
                MemOperand(frame_pointer(), kRegExpStackBasePointerOffset));
@@ -782,14 +775,11 @@ void RegExpMacroAssemblerRISCV::PushRegExpBasePointer(Register stack_pointer,
 
 void RegExpMacroAssemblerRISCV::PopRegExpBasePointer(Register stack_pointer_out,
                                                      Register scratch) {
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
   __ LoadWord(stack_pointer_out,
               MemOperand(frame_pointer(), kRegExpStackBasePointerOffset));
-  __ li(scratch, Operand(ref));
-  __ LoadWord(scratch, MemOperand(scratch));
+  __ LoadWord(scratch, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ AddWord(stack_pointer_out, stack_pointer_out, scratch);
-  StoreRegExpStackPointerToMemory(stack_pointer_out, scratch);
+  StoreRegExpStackPointerToMemory(stack_pointer_out);
 }
 
 DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
@@ -845,7 +835,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
   __ MultiPush(argument_registers);
   static_assert(kSuccessfulCapturesOffset ==
                 kInputStringOffset - kSystemPointerSize);
-  __ mv(a0, zero_reg);
+  __ Move(a0, zero_reg);
   __ push(a0);  // Make room for success counter and initialize it to 0.
   static_assert(kStringStartMinusOneOffset ==
                 kSuccessfulCapturesOffset - kSystemPointerSize);
@@ -862,6 +852,10 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
   // pointer. Patterns that never do skip the backtrack stack setup, the fail
   // label, and the teardown below.
   if (backtrack_stack_used()) {
+    __ li(regexp_stack(),
+          Operand(ExternalReference::address_of_regexp_stack_thread_local(
+              isolate())));
+
     // Initialize backtrack stack pointer. It must not be clobbered from here
     // on. Note the backtrack_stackpointer is callee-saved.
     static_assert(backtrack_stackpointer() == s8);
@@ -893,12 +887,14 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
         ExternalReference::address_of_jslimit(masm_->isolate());
     __ li(a0, Operand(stack_limit));
     __ LoadWord(a0, MemOperand(a0));
-    __ SubWord(a0, sp, a0);
     Operand extra_space_for_variables(num_registers_ * kSystemPointerSize);
-    // Handle it if the stack pointer is already below the stack limit.
-    __ Branch(&stack_limit_hit, le, a0, Operand(zero_reg));
+    // Handle it if sp is already below the stack limit. Compare unsigned: with
+    // an interrupt pending the limit is the sentinel kInterruptLimit (-2), so
+    // (sp - limit) wraps positive and a signed check would skip the guard.
+    __ Branch(&stack_limit_hit, Uless_equal, sp, Operand(a0));
     // Check if there is room for the variable number of registers above
     // the stack limit.
+    __ SubWord(a0, sp, a0);
     __ Branch(&stack_ok, uge, a0, extra_space_for_variables);
     // Exit with OutOfMemory exception. There is not enough space on the stack
     // for our working registers.
@@ -910,7 +906,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
     // initialized above; storing it would corrupt the saved stack pointer
     // (regexp::StackScope verifies it is unchanged across the exec call).
     if (backtrack_stack_used()) {
-      StoreRegExpStackPointerToMemory(backtrack_stackpointer(), a1);
+      StoreRegExpStackPointerToMemory(backtrack_stackpointer());
     }
     CallCheckStackGuardState(a0, extra_space_for_variables);
     // If returned value is non-zero, we exit with the returned value as
@@ -935,8 +931,12 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
   // (effectively string position -1).
   __ LoadWord(a1, MemOperand(frame_pointer(), kStartIndexOffset));
   __ SubWord(a0, current_input_offset(), Operand(char_size()));
-  __ slli(t1, a1, (mode() == UC16) ? 1 : 0);
-  __ SubWord(a0, a0, t1);
+  if (mode() == UC16) {
+    __ slli(t1, a1, 1);
+    __ SubWord(a0, a0, t1);
+  } else {
+    __ SubWord(a0, a0, a1);
+  }
   // Store this value in a local variable, for use when clearing
   // position registers.
   __ StoreWord(a0, MemOperand(frame_pointer(), kStringStartMinusOneOffset));
@@ -1015,7 +1015,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
         __ LoadWord(a3, register_location(i + 1));
         if (i == 0 && global_with_zero_length_check()) {
           // Keep capture start in a4 for the zero-length check later.
-          __ mv(s3, a2);
+          __ Move(s3, a2);
         }
         if (mode() == UC16) {
           __ srai(a2, a2, 1);
@@ -1101,7 +1101,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
     PopRegExpBasePointer(backtrack_stackpointer(), a2);
   }
   // Skip sp past regexp registers and local variables..
-  __ mv(sp, frame_pointer());
+  __ Move(sp, frame_pointer());
 
   // Restore registers fp..s11 and return (restoring ra to pc).
   __ MultiPop(registers_to_retain | ra);
@@ -1134,7 +1134,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
     // pointer is initialized for the store/reload below.
     DCHECK(backtrack_stack_used());
 
-    StoreRegExpStackPointerToMemory(backtrack_stackpointer(), a1);
+    StoreRegExpStackPointerToMemory(backtrack_stackpointer());
     // Put regexp engine registers on stack.
     CallCheckStackGuardState(a0);
     // If returning non-zero, we should end execution with the given
@@ -1151,7 +1151,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
   if (stack_overflow_label_.is_linked()) {
     SafeCallTarget(&stack_overflow_label_);
     // Call GrowStack(isolate).
-    StoreRegExpStackPointerToMemory(backtrack_stackpointer(), a1);
+    StoreRegExpStackPointerToMemory(backtrack_stackpointer());
 
     static constexpr int kNumArguments = 1;
     __ PrepareCallCFunction(kNumArguments, 0, a0);
@@ -1162,7 +1162,7 @@ DirectHandle<HeapObject> RegExpMacroAssemblerRISCV::GetCode(
     // with a stack-overflow exception.
     __ BranchShort(&exit_with_exception, eq, a0, Operand(zero_reg));
     // Otherwise use return value as new stack pointer.
-    __ mv(backtrack_stackpointer(), a0);
+    __ Move(backtrack_stackpointer(), a0);
     // Restore saved registers and continue.
     SafeReturn();
   }
@@ -1270,20 +1270,14 @@ void RegExpMacroAssemblerRISCV::ReadCurrentPositionFromRegister(int reg) {
 
 void RegExpMacroAssemblerRISCV::WriteStackPointerToRegister(int reg) {
   set_backtrack_stack_used();
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ li(a0, ref);
-  __ LoadWord(a0, MemOperand(a0));
+  __ LoadWord(a0, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ SubWord(a0, backtrack_stackpointer(), a0);
   __ Sw(a0, register_location(reg));
 }
 
 void RegExpMacroAssemblerRISCV::ReadStackPointerFromRegister(int reg) {
   set_backtrack_stack_used();
-  ExternalReference ref =
-      ExternalReference::address_of_regexp_stack_memory_top_address(isolate());
-  __ li(a1, ref);
-  __ LoadWord(a1, MemOperand(a1));
+  __ LoadWord(a1, MemOperand(regexp_stack(), Stack::kMemoryTopOffset));
   __ Lw(backtrack_stackpointer(), register_location(reg));
   __ AddWord(backtrack_stackpointer(), backtrack_stackpointer(), a1);
 }
@@ -1339,14 +1333,14 @@ void RegExpMacroAssemblerRISCV::CallCheckStackGuardState(Register scratch,
   int stack_alignment = base::OS::ActivationFrameAlignment();
 
   // Align the stack pointer and save the original sp value on the stack.
-  __ mv(scratch, sp);
+  __ Move(scratch, sp);
   __ SubWord(sp, sp, Operand(kSystemPointerSize));
   DCHECK(base::bits::IsPowerOfTwo(stack_alignment));
   __ And(sp, sp, Operand(-stack_alignment));
   __ StoreWord(scratch, MemOperand(sp));
 
   __ li(a3, extra_space);
-  __ mv(a2, frame_pointer());
+  __ Move(a2, frame_pointer());
   // InstructionStream of self.
   __ li(a1, Operand(masm_->CodeObject()), CONSTANT_SIZE);
 
@@ -1365,7 +1359,7 @@ void RegExpMacroAssemblerRISCV::CallCheckStackGuardState(Register scratch,
   // [sp + 0] - first word reserved for return value.
 
   // a0 will point to the return address, placed by DirectCEntry.
-  __ mv(a0, sp);
+  __ Move(a0, sp);
 
   ExternalReference stack_guard_check =
       ExternalReference::re_check_stack_guard_state();
@@ -1504,30 +1498,18 @@ void RegExpMacroAssemblerRISCV::CheckPreemption() {
 }
 
 void RegExpMacroAssemblerRISCV::CheckStackLimit() {
-  ExternalReference stack_limit =
-      ExternalReference::address_of_regexp_stack_limit_address(
-          masm_->isolate());
-
-  __ li(a0, Operand(stack_limit));
-  __ LoadWord(a0, MemOperand(a0));
+  DCHECK(backtrack_stack_used());
+  __ LoadWord(a0, MemOperand(regexp_stack(), Stack::kLimitOffset));
   SafeCall(&stack_overflow_label_, Uless_equal, backtrack_stackpointer(),
            Operand(a0));
 }
 
 void RegExpMacroAssemblerRISCV::AssertAboveStackLimitMinusSlack() {
-  // ExternalReference stack_limit =
-  //     ExternalReference::address_of_regexp_stack_limit_address(
-  //         masm_->isolate());
-  // __ li(a0, Operand(stack_limit));
-  // __ LoadWord(a0, MemOperand(a0, 0));
-  // SafeCall(&stack_overflow_label_, ls, backtrack_stackpointer(),
-  // Operand(a0));
+  DCHECK(backtrack_stack_used());
   DCHECK(v8_flags.slow_debug_code);
   Label no_stack_overflow;
   ASM_CODE_COMMENT_STRING(masm_.get(), "AssertAboveStackLimitMinusSlack");
-  auto l = ExternalReference::address_of_regexp_stack_limit_address(isolate());
-  __ li(a0, l);
-  __ LoadWord(a0, MemOperand(a0, 0));
+  __ LoadWord(a0, MemOperand(regexp_stack(), Stack::kLimitOffset));
   __ SubWord(a0, a0, Operand(Stack::kStackLimitSlackSize));
   __ Branch(&no_stack_overflow, Ugreater, backtrack_stackpointer(),
             Operand(a0));

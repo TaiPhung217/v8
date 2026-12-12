@@ -54,10 +54,25 @@ bool MaglevInliner::CanInlineCall() {
              flags_.max_inlined_bytecode_size_small_total;
 }
 
+namespace {
+class V8_NODISCARD ClearCallSiteKnaScope {
+ public:
+  explicit ClearCallSiteKnaScope(MaglevCallSiteInfo* call_site)
+      : call_site_(call_site) {}
+  ~ClearCallSiteKnaScope() {
+    call_site_->caller_details.known_node_aspects.reset();
+  }
+
+ private:
+  MaglevCallSiteInfo* call_site_;
+};
+}  // namespace
+
 bool MaglevInliner::InlineCallSites() {
   DCHECK(CanInlineCall());
   while (!graph_->inlineable_calls().empty()) {
     MaglevCallSiteInfo* call_site = ChooseNextCallSite();
+    ClearCallSiteKnaScope clear_kna(call_site);
 
     compiler::SharedFunctionInfoRef shared =
         call_site->generic_call_node->shared_function_info();
@@ -83,12 +98,20 @@ bool MaglevInliner::InlineCallSites() {
       break;
     }
 
+    // Unwrap identities and conversions introduced by earlier inlining rounds
+    // before checking small-function budgets or building the callee graph.
+    call_site->caller_details.UnwrapArguments();
+
     bool is_small = IsSmallFunction(
         call_site->bytecode_length, call_site->caller_details.arguments,
         call_site->generic_call_node->use_repr_hints(), flags_);
     if (!is_small) {
-      int estimated_size =
-          call_site->bytecode_length + GetExistingInlinedSize(call_site);
+      // Reserve some extra budget so that small functions exposed by this
+      // callee still have a chance to inline (matching
+      // JSInliningHeuristic::Finalize).
+      int estimated_size = static_cast<int>(
+          (call_site->bytecode_length + GetExistingInlinedSize(call_site)) *
+          v8_flags.reserve_inline_budget_scale_factor);
       if (graph_->total_inlined_bytecode_size() + estimated_size >
           flags_.max_inlined_bytecode_size_cumulative) {
         graph_->compilation_info()->set_could_not_inline_all_candidates();
@@ -148,13 +171,25 @@ bool MaglevInliner::Run() {
   // Only the Turbolev pipeline runs the optimizer in a later phase.
   const bool always_run_optimizer = !graph_->compilation_info()->is_turbolev();
 
+  bool result = true;
   while (CanInlineCall()) {
     returned_constant_function_ = false;
-    if (!InlineCallSites()) return false;
+    if (!InlineCallSites()) {
+      result = false;
+      break;
+    }
     if (always_run_optimizer || returned_constant_function_) {
       RunOptimizer();
     }
   }
+
+  // If inlining stopped early (e.g. when the small-function budget was
+  // exhausted), release the remaining call sites' KnownNodeAspects back to the
+  // compilation's KNAPool before subsequent optimizer passes.
+  while (!graph_->inlineable_calls().empty()) {
+    ChooseNextCallSite()->caller_details.known_node_aspects.reset();
+  }
+  if (!result) return false;
 
   // Clear conversion, identities and ReturnedValues uses from deopt frames.
   graph_->UnwrapDeoptFrames();
@@ -166,6 +201,39 @@ MaglevCallSiteInfo* MaglevInliner::ChooseNextCallSite() {
   graph_->inlineable_calls().pop();
   return call_site;
 }
+
+namespace {
+
+bool IsMatchingTarget(compiler::JSHeapBroker* broker, ValueNode* function,
+                      compiler::FeedbackCellRef feedback_cell,
+                      compiler::SharedFunctionInfoRef shared) {
+  if (Allocation* alloc = function->TryCast<Allocation>();
+      alloc != nullptr &&
+      alloc->object()->object_type() == vobj::ObjectType::kJSFunction) {
+    const VirtualObject* vobj = alloc->object();
+    return vobj->feedback_cell(broker).equals(feedback_cell) &&
+           vobj->shared_function_info(broker).equals(shared);
+  }
+  if (FastCreateClosure* fast_closure =
+          function->TryCast<FastCreateClosure>()) {
+    return fast_closure->feedback_cell().equals(feedback_cell) &&
+           fast_closure->shared_function_info().equals(shared);
+  }
+  if (CreateClosure* slow_closure = function->TryCast<CreateClosure>()) {
+    return slow_closure->feedback_cell().equals(feedback_cell) &&
+           slow_closure->shared_function_info().equals(shared);
+  }
+  if (IsConstantNode(function->opcode())) {
+    HeapConstant* constant = function->TryCast<HeapConstant>();
+    return constant != nullptr && constant->ref().IsJSFunction() &&
+           constant->ref().AsJSFunction().raw_feedback_cell(broker).equals(
+               feedback_cell) &&
+           constant->ref().AsJSFunction().shared(broker).equals(shared);
+  }
+  return true;
+}
+
+}  // namespace
 
 MaglevInliner::InliningResult MaglevInliner::BuildInlineFunction(
     MaglevCallSiteInfo* call_site, bool is_small) {
@@ -182,6 +250,25 @@ MaglevInliner::InliningResult MaglevInliner::BuildInlineFunction(
     // removed. Do not try to inline the call.
     TRACE_INLINING(TraceSkip(shared)
                    << "The block containing the call is unreachable.");
+    return InliningResult::kFail;
+  }
+
+  ValueNode* function = call_node->TargetInput().node()->Unwrap();
+  if (!IsMatchingTarget(broker(), function, call_site->feedback_cell, shared)) {
+    TRACE_INLINING(TraceSkip(shared)
+                   << "Target does not match call site; truncating block.");
+    // The preceding CheckInstanceType / CheckValue in call_block will
+    // unconditionally eager-deopt before reaching call_node, so call_node and
+    // the remainder of call_block are unreachable.
+    call_block->TruncateAt(call_node);
+    call_block->OverwriteControlWithAbort(AbortReason::kUnreachable);
+    graph_->set_may_have_unreachable_blocks(true);
+    return InliningResult::kDone;
+  }
+
+  if (graph_->HasReachedMaxInliningId()) {
+    graph_->compilation_info()->set_could_not_inline_all_candidates();
+    TRACE_INLINING(TraceSkip(shared) << "Maximum inlining ids reached.");
     return InliningResult::kFail;
   }
 
@@ -216,8 +303,9 @@ MaglevInliner::InliningResult MaglevInliner::BuildInlineFunction(
       call_block->Split(call_node, zone());
 
   // Create a new compilation unit.
+  ValueNode* context = call_node->ContextInput().node()->Unwrap();
   MaglevCompilationUnit* inner_unit = MaglevCompilationUnit::NewInner(
-      zone(), caller_unit, shared, call_site->feedback_cell);
+      zone(), caller_unit, shared, call_site->feedback_cell, context, function);
 
   const int start_node_count = graph_->total_nodes();
 
@@ -232,12 +320,6 @@ MaglevInliner::InliningResult MaglevInliner::BuildInlineFunction(
   LocalIsolate* local_isolate = broker()->local_isolate_or_isolate();
   MaglevGraphBuilder inner_graph_builder(local_isolate, inner_unit, graph_,
                                          &call_site->caller_details);
-
-  // Make sure the arguments identities and conversions are unwrapped, so they
-  // don't leak to the graph builder, nor to the interpreter frame state.
-  for (ValueNode*& node : call_site->caller_details.arguments) {
-    node = node->Unwrap();
-  }
 
   // Update caller deopt frame with inlined arguments.
   caller_details->deopt_frame =
@@ -258,9 +340,7 @@ MaglevInliner::InliningResult MaglevInliner::BuildInlineFunction(
   // remove the uses from the call node_inputs when overwriting the returned
   // value.
   ReduceResult result = inner_graph_builder.BuildInlineFunction(
-      caller_deopt_frame->GetSourcePosition(),
-      call_node->ContextInput().node()->Unwrap(),
-      call_node->TargetInput().node()->Unwrap(),
+      caller_deopt_frame->GetSourcePosition(), context, function,
       call_node->NewTargetInput().node()->Unwrap());
 
   // Budget accounting. We distinguish between small and regular function
@@ -405,7 +485,7 @@ ProcessResult ReturnedValueRepresentationSelector::Process(
     return ProcessResult::kRemove;
   }
   // TODO(victorgomes): Use KNA to create better conversion nodes?
-  ValueNode* input = node->input(0).node()->UnwrapIdentities();
+  ValueNode* input = node->input(0).node()->UnwrapAliases();
   switch (input->value_representation()) {
     case ValueRepresentation::kInt32:
       node->OverwriteWith<Int32ToNumber>()->SetMode(
@@ -440,7 +520,7 @@ ProcessResult ReturnedValueRepresentationSelector::Process(
     case ValueRepresentation::kNone:
       UNREACHABLE();
   }
-  return ProcessResult::kContinue;
+  return ProcessResult::kRevisit;
 }
 
 }  // namespace v8::internal::maglev

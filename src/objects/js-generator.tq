@@ -9,6 +9,8 @@ const kGeneratorClosed:
     constexpr int31 generates 'JSGeneratorObject::kGeneratorClosed';
 const kGeneratorResumeModeNext:
     constexpr int31 generates 'JSGeneratorObject::kNext';
+const kGeneratorResumeModeNextAllocSkipped:
+    constexpr int31 generates 'JSGeneratorObject::kNextAllocSkipped';
 const kGeneratorResumeModeThrow:
     constexpr int31 generates 'JSGeneratorObject::kThrow';
 
@@ -18,11 +20,9 @@ extern class JSGeneratorObject extends JSObject {
   context: Context;
   receiver: JSAny;
 
-  // For executing generators: the most recent input value.
-  // For suspended generators: debug information (bytecode offset).
-  // There is currently no need to remember the most recent input value for a
-  // suspended generator.
-  input_or_debug_pos: Object;
+  // Input value passed to the generator on resume; cleared to undefined by
+  // ResumeGenerator.
+  input: JSAny;
 
   // The most recent resume mode.
   resume_mode: Smi;
@@ -34,8 +34,6 @@ extern class JSGeneratorObject extends JSObject {
 
   // Saved interpreter register file.
   parameters_and_registers: FixedArray;
-
-  yielded_value: JSAny;
 }
 
 @cppObjectLayoutDefinition
@@ -51,7 +49,7 @@ extern class JSAsyncFunctionObject extends JSGeneratorObject {
 extern class JSAsyncGeneratorObject extends JSGeneratorObject {
   // Pointer to the head of a singly linked list of AsyncGeneratorRequest, or
   // undefined.
-  queue: HeapObject;
+  queue: AsyncGeneratorRequest|Undefined;
   // Whether or not the generator is currently awaiting.
   is_awaiting: Smi;
 }

@@ -29,25 +29,28 @@
 
 #include "src/logging/log.h"
 
+#include <array>
 #include <unordered_set>
 #include <vector>
 
 #include "include/v8-function.h"
 #include "src/api/api-inl.h"
 #include "src/base/strings.h"
+#include "src/base/unique-array.h"
 #include "src/builtins/builtins.h"
 #include "src/codegen/compilation-cache.h"
 #include "src/execution/vm-state-inl.h"
 #include "src/init/v8.h"
 #include "src/logging/log-file.h"
+#include "src/objects/cpp-heap-object-wrapper-inl.h"
 #include "src/objects/objects-inl.h"
 #include "src/profiler/cpu-profiler.h"
+#include "src/sandbox/cppheap-pointer-tag.h"
 #include "src/utils/ostreams.h"
 #include "src/utils/version.h"
 #include "test/unittests/test-utils.h"
 #include "testing/gtest/include/gtest/gtest.h"
 
-using v8::base::EmbeddedVector;
 using v8::internal::Address;
 using v8::internal::V8FileLogger;
 
@@ -57,11 +60,11 @@ namespace {
 class LogTest : public TestWithIsolate {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.log = true;
-    i::v8_flags.prof = true;
-    i::v8_flags.log_code = true;
-    i::v8_flags.logfile = i::LogFile::kLogToTemporaryFile;
-    i::v8_flags.logfile_per_isolate = false;
+    i::v8_flags.log.Set(true);
+    i::v8_flags.prof.Set(true);
+    i::v8_flags.log_code.Set(true);
+    i::v8_flags.logfile.Set(i::LogFile::kLogToTemporaryFile);
+    i::v8_flags.logfile_per_isolate.Set(false);
     TestWithIsolate::SetUpTestSuite();
   }
 };
@@ -291,7 +294,7 @@ class TestCodeEventHandler : public v8::CodeEventHandler {
 }  // namespace
 
 // Test for issue http://crbug.com/23768 in Chromium.
-// Heap can contain scripts with already disposed external sources.
+// Heap can contain scripts with a missing external string resource.
 // We need to verify that LogCompiledFunctions doesn't crash on them.
 namespace {
 
@@ -299,7 +302,7 @@ class SimpleExternalString : public v8::String::ExternalStringResource {
  public:
   explicit SimpleExternalString(const char* source) {
     size_t len = strlen(source);
-    utf_source_ = base::OwnedVector<uint16_t>::NewForOverwrite(len);
+    utf_source_ = base::UniqueArray<uint16_t>::NewForOverwrite(len);
     std::copy(source, source + len, utf_source_.data());
   }
   ~SimpleExternalString() override = default;
@@ -307,7 +310,7 @@ class SimpleExternalString : public v8::String::ExternalStringResource {
   const uint16_t* data() const override { return utf_source_.begin(); }
 
  private:
-  v8::base::OwnedVector<uint16_t> utf_source_;
+  v8::base::UniqueArray<uint16_t> utf_source_;
 };
 
 }  // namespace
@@ -317,9 +320,9 @@ TEST_F(TestWithIsolate, Issue23768) {
   v8::Local<v8::Context> env = v8::Context::New(isolate());
   env->Enter();
 
-  SimpleExternalString source_ext_str("(function ext() {})();");
   v8::Local<v8::String> source =
-      v8::String::NewExternalTwoByte(isolate(), &source_ext_str)
+      v8::String::NewExternalTwoByte(
+          isolate(), new SimpleExternalString("(function ext() {})();"))
           .ToLocalChecked();
   // Script needs to have a name in order to trigger InitLineEnds execution.
   v8::Local<v8::String> origin =
@@ -330,9 +333,11 @@ TEST_F(TestWithIsolate, Issue23768) {
   i::DirectHandle<i::ExternalTwoByteString> i_source(
       i::Cast<i::ExternalTwoByteString>(*v8::Utils::OpenDirectHandle(*source)),
       i_isolate());
-  // This situation can happen if source was an external string disposed
-  // by its owner.
-  i_source->SetResource(i_isolate(), nullptr);
+  // Simulate a missing external string resource (possible via sandbox
+  // corruption of the wrapper handle).
+  i::CppHeapObjectWrapper(*i_source).SetCppHeapWrappable(
+      i_isolate(), nullptr, i::kExternalStringResourceTag);
+  CHECK_NULL(i_source->resource());
 
   // Must not crash.
   i_isolate()->v8_file_logger()->LogCompiledFunctions();
@@ -370,11 +375,11 @@ TEST_F(LogTest, LogCallbacks) {
 #if USES_FUNCTION_DESCRIPTORS
     ObjMethod1_entry = *FUNCTION_ENTRYPOINT_ADDRESS(ObjMethod1_entry);
 #endif
-    v8::base::EmbeddedVector<char, 100> suffix_buffer;
+    std::array<char, 100> suffix_buffer;
     v8::base::SNPrintF(suffix_buffer, ",0x%" V8PRIxPTR ",1,method1",
                        ObjMethod1_entry);
     CHECK(logger.ContainsLine(
-        {"code-creation,Callback,-2,", std::string(suffix_buffer.begin())}));
+        {"code-creation,Callback,-2,", std::string(suffix_buffer.data())}));
   }
 }
 
@@ -407,31 +412,31 @@ TEST_F(LogTest, LogAccessorCallbacks) {
 #if USES_FUNCTION_DESCRIPTORS
     Prop1Getter_entry = *FUNCTION_ENTRYPOINT_ADDRESS(Prop1Getter_entry);
 #endif
-    v8::base::EmbeddedVector<char, 100> prop1_getter_record;
+    std::array<char, 100> prop1_getter_record;
     v8::base::SNPrintF(prop1_getter_record, ",0x%" V8PRIxPTR ",1,get prop1",
                        Prop1Getter_entry);
     CHECK(logger.ContainsLine({"code-creation,Callback,-2,",
-                               std::string(prop1_getter_record.begin())}));
+                               std::string(prop1_getter_record.data())}));
 
     Address Prop1Setter_entry = reinterpret_cast<Address>(Prop1Setter);
 #if USES_FUNCTION_DESCRIPTORS
     Prop1Setter_entry = *FUNCTION_ENTRYPOINT_ADDRESS(Prop1Setter_entry);
 #endif
-    v8::base::EmbeddedVector<char, 100> prop1_setter_record;
+    std::array<char, 100> prop1_setter_record;
     v8::base::SNPrintF(prop1_setter_record, ",0x%" V8PRIxPTR ",1,set prop1",
                        Prop1Setter_entry);
     CHECK(logger.ContainsLine({"code-creation,Callback,-2,",
-                               std::string(prop1_setter_record.begin())}));
+                               std::string(prop1_setter_record.data())}));
 
     Address Prop2Getter_entry = reinterpret_cast<Address>(Prop2Getter);
 #if USES_FUNCTION_DESCRIPTORS
     Prop2Getter_entry = *FUNCTION_ENTRYPOINT_ADDRESS(Prop2Getter_entry);
 #endif
-    v8::base::EmbeddedVector<char, 100> prop2_getter_record;
+    std::array<char, 100> prop2_getter_record;
     v8::base::SNPrintF(prop2_getter_record, ",0x%" V8PRIxPTR ",1,get prop2",
                        Prop2Getter_entry);
     CHECK(logger.ContainsLine({"code-creation,Callback,-2,",
-                               std::string(prop2_getter_record.begin())}));
+                               std::string(prop2_getter_record.data())}));
   }
 }
 
@@ -440,12 +445,12 @@ TEST_F(LogTest, LogVersion) {
     ScopedLoggerInitializer logger(isolate());
     logger.StopLogging();
 
-    v8::base::EmbeddedVector<char, 100> line_buffer;
+    std::array<char, 100> line_buffer;
     v8::base::SNPrintF(line_buffer, "%d,%d,%d,%d,%d", i::Version::GetMajor(),
                        i::Version::GetMinor(), i::Version::GetBuild(),
                        i::Version::GetPatch(), i::Version::IsCandidate());
     CHECK(
-        logger.ContainsLine({"v8-version,", std::string(line_buffer.begin())}));
+        logger.ContainsLine({"v8-version,", std::string(line_buffer.data())}));
   }
 }
 
@@ -491,11 +496,11 @@ TEST_F(LogTest, Issue539892) {
 class LogAllTest : public LogTest {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.log_all = true;
-    i::v8_flags.log_deopt = true;
-    i::v8_flags.turbo_inlining = false;
-    i::v8_flags.log_timer_events = true;
-    i::v8_flags.allow_natives_syntax = true;
+    i::v8_flags.log_all.Set(true);
+    i::v8_flags.log_deopt.Set(true);
+    i::v8_flags.turbo_inlining.Set(false);
+    i::v8_flags.log_timer_events.Set(true);
+    i::v8_flags.allow_natives_syntax.Set(true);
     LogTest::SetUpTestSuite();
   }
 };
@@ -547,7 +552,7 @@ TEST_F(LogAllTest, LogAll) {
 class LogInterpretedFramesNativeStackTest : public LogTest {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.interpreted_frames_native_stack = true;
+    i::v8_flags.interpreted_frames_native_stack.Set(true);
     LogTest::SetUpTestSuite();
   }
 };
@@ -576,12 +581,12 @@ class LogInterpretedFramesNativeStackWithSerializationTest
       : array_buffer_allocator_(
             v8::ArrayBuffer::Allocator::NewDefaultAllocator()) {}
   static void SetUpTestSuite() {
-    i::v8_flags.log = true;
-    i::v8_flags.prof = true;
-    i::v8_flags.log_code = true;
-    i::v8_flags.logfile = i::LogFile::kLogToTemporaryFile;
-    i::v8_flags.logfile_per_isolate = false;
-    i::v8_flags.interpreted_frames_native_stack = true;
+    i::v8_flags.log.Set(true);
+    i::v8_flags.prof.Set(true);
+    i::v8_flags.log_code.Set(true);
+    i::v8_flags.logfile.Set(i::LogFile::kLogToTemporaryFile);
+    i::v8_flags.logfile_per_isolate.Set(false);
+    i::v8_flags.interpreted_frames_native_stack.Set(true);
     TestWithPlatform::SetUpTestSuite();
   }
 
@@ -665,8 +670,8 @@ TEST_F(LogInterpretedFramesNativeStackWithSerializationTest,
 class LogExternalLogEventListenerTest : public TestWithIsolate {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.log = false;
-    i::v8_flags.prof = false;
+    i::v8_flags.log.Set(false);
+    i::v8_flags.prof.Set(false);
     TestWithIsolate::SetUpTestSuite();
   }
 };
@@ -720,8 +725,8 @@ class LogExternalLogEventListenerInnerFunctionTest : public TestWithPlatform {
       : array_buffer_allocator_(
             v8::ArrayBuffer::Allocator::NewDefaultAllocator()) {}
   static void SetUpTestSuite() {
-    i::v8_flags.log = false;
-    i::v8_flags.prof = false;
+    i::v8_flags.log.Set(false);
+    i::v8_flags.prof.Set(false);
     TestWithPlatform::SetUpTestSuite();
   }
 
@@ -803,9 +808,9 @@ TEST_F(LogExternalLogEventListenerInnerFunctionTest,
 class LogExternalInterpretedFramesNativeStackTest : public TestWithIsolate {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.log = false;
-    i::v8_flags.prof = false;
-    i::v8_flags.interpreted_frames_native_stack = true;
+    i::v8_flags.log.Set(false);
+    i::v8_flags.prof.Set(false);
+    i::v8_flags.interpreted_frames_native_stack.Set(true);
     TestWithIsolate::SetUpTestSuite();
   }
 };
@@ -859,7 +864,7 @@ TEST_F(LogExternalInterpretedFramesNativeStackTest,
 class LogMapsTest : public LogTest {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.log_maps = true;
+    i::v8_flags.log_maps.Set(true);
     LogTest::SetUpTestSuite();
   }
 };
@@ -960,8 +965,8 @@ TEST_F(LogMapsTest, LogMapsDetailsStartup) {
 class LogMapsCodeTest : public LogTest {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.retain_maps_for_n_gc = 0xFFFFFFF;
-    i::v8_flags.log_maps = true;
+    i::v8_flags.retain_maps_for_n_gc.Set(0xFFFFFFF);
+    i::v8_flags.log_maps.Set(true);
     LogTest::SetUpTestSuite();
   }
 };
@@ -1085,7 +1090,7 @@ TEST_F(LogMapsTest, LogMapsDetailsContexts) {
 class LogTimerTest : public LogTest {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.log_timer_events = true;
+    i::v8_flags.log_timer_events.Set(true);
     LogTest::SetUpTestSuite();
   }
 };
@@ -1129,7 +1134,7 @@ TEST_F(LogTimerTest, ConsoleTimeEvents) {
 class LogFunctionEventsTest : public LogTest {
  public:
   static void SetUpTestSuite() {
-    i::v8_flags.log_function_events = true;
+    i::v8_flags.log_function_events.Set(true);
     LogTest::SetUpTestSuite();
   }
 };
@@ -1214,7 +1219,7 @@ TEST_F(LogTest, BuiltinsNotLoggedAsLazyCompile) {
     i::Isolate* i_isolate = logger.i_isolate();
     i::DirectHandle<i::Code> builtin =
         BUILTIN_CODE(i_isolate, BooleanConstructor);
-    v8::base::EmbeddedVector<char, 100> buffer;
+    std::array<char, 100> buffer;
 
     // Should only be logged as "Builtin" with a name, never as "Function".
     v8::base::SNPrintF(buffer, ",0x%" V8PRIxPTR ",%d,BooleanConstructor",
@@ -1223,13 +1228,13 @@ TEST_F(LogTest, BuiltinsNotLoggedAsLazyCompile) {
     static_assert(static_cast<int>(i::CodeKind::BUILTIN) == 3,
                   "Update ',3,' below to proper value");
     CHECK(logger.ContainsLine(
-        {"code-creation,Builtin,3,", std::string(buffer.begin())}));
+        {"code-creation,Builtin,3,", std::string(buffer.data())}));
 
     v8::base::SNPrintF(buffer, ",0x%" V8PRIxPTR ",%d,",
                        builtin->instruction_start(),
                        builtin->instruction_size());
     CHECK(!logger.ContainsLine(
-        {"code-creation,JS,3,", std::string(buffer.begin())}));
+        {"code-creation,JS,3,", std::string(buffer.data())}));
   }
 }
 }  // namespace v8

@@ -48,6 +48,7 @@ class ElementAccessInfo final {
 
   void AddTransitionSource(MapRef map) {
     CHECK_EQ(lookup_start_object_maps_.size(), 1);
+    CHECK(!is_proxy_on_prototype());
     transition_sources_.push_back(map);
   }
 
@@ -261,7 +262,7 @@ class PropertyAccessInfo final {
 };
 
 // Factory class for {ElementAccessInfo}s and {PropertyAccessInfo}s.
-class AccessInfoFactory final {
+class V8_EXPORT_PRIVATE AccessInfoFactory final {
  public:
   AccessInfoFactory(JSHeapBroker* broker, Zone* zone);
 
@@ -295,6 +296,8 @@ class AccessInfoFactory final {
       ZoneVector<PropertyAccessInfo> infos, AccessMode access_mode) const;
 
  private:
+  friend class AccessInfoFactoryTester;
+
   enum class KeyType { kString, kIndex };
 
   std::optional<ElementAccessInfo> ConsolidateElementLoad(

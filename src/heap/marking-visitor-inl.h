@@ -17,7 +17,7 @@
 #include "src/heap/marking-state-inl.h"
 #include "src/heap/marking-worklist-inl.h"
 #include "src/heap/marking.h"
-#include "src/heap/pretenuring-handler-inl.h"
+#include "src/heap/memory-chunk-layout.h"
 #include "src/heap/spaces.h"
 #include "src/objects/casting.h"
 #include "src/objects/compressed-slots.h"
@@ -32,8 +32,8 @@
 #include "src/objects/string.h"
 #include "src/sandbox/check.h"
 #include "src/sandbox/external-pointer-inl.h"
-#include "src/sandbox/indirect-pointer-tag.h"
 #include "src/sandbox/js-dispatch-table-inl.h"
+#include "src/sandbox/trusted-pointer-tag.h"
 
 // Has to be the last include (doesn't have include guards):
 #include "src/objects/object-macros.h"
@@ -60,9 +60,9 @@ bool MarkingVisitorBase<ConcreteVisitor>::MarkObject(
 
 template <typename ConcreteVisitor>
 template <typename THeapObjectSlot>
-void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObject(
-    Tagged<HeapObject> host, THeapObjectSlot slot,
-    Tagged<HeapObject> heap_object) {
+void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObjectImpl(
+    Tagged<HeapObject> host, MemoryChunk* host_chunk, bool record_slots,
+    THeapObjectSlot slot, Tagged<HeapObject> heap_object) {
   // The general sequence for making sure that only published objects are
   // accessed for marking is as follows:
   // 0. Smi check and HeapObject cast (done by the caller of this method)
@@ -82,21 +82,21 @@ void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObject(
   if (!target_worklist) {
     return;
   }
-  // TODO(chromium:1495151): Remove after diagnosing.
-  if (V8_UNLIKELY(!MemoryChunk::FromHeapObject(heap_object)->IsMarking() &&
-                  IsFreeSpaceOrFiller(heap_object))) {
-    heap_->isolate()->PushParamsAndDie(
-        "marking non-marking free space or filler",
-        reinterpret_cast<void*>(host->map().ptr()),
-        reinterpret_cast<void*>(host->address()),
-        reinterpret_cast<void*>(slot.address()),
-        reinterpret_cast<void*>(
-            BasePage::FromHeapObject(heap_->isolate(), heap_object)
-                ->owner()
-                ->identity()));
-  }
   MarkObject(host, heap_object, target_worklist.value());
-  concrete_visitor()->RecordSlot(host, slot, heap_object);
+  if (record_slots) {
+    concrete_visitor()->RecordSlot(host_chunk, slot, heap_object);
+  }
+}
+
+template <typename ConcreteVisitor>
+template <typename THeapObjectSlot>
+void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObject(
+    Tagged<HeapObject> host, THeapObjectSlot slot,
+    Tagged<HeapObject> heap_object) {
+  MemoryChunk* const host_chunk = MemoryChunk::FromHeapObject(host);
+  ProcessStrongHeapObjectImpl<THeapObjectSlot>(
+      host, host_chunk, !host_chunk->ShouldSkipEvacuationSlotRecording(), slot,
+      heap_object);
 }
 
 // static
@@ -153,7 +153,11 @@ template <typename ConcreteVisitor>
 template <typename TSlot>
 void MarkingVisitorBase<ConcreteVisitor>::VisitPointersImpl(
     Tagged<HeapObject> host, TSlot start, TSlot end) {
+  if (start >= end) return;
   using THeapObjectSlot = typename TSlot::THeapObjectSlot;
+  MemoryChunk* const host_chunk = MemoryChunk::FromHeapObject(host);
+  const bool record_slots = !host_chunk->ShouldSkipEvacuationSlotRecording();
+
   for (TSlot slot = start; slot < end; ++slot) {
     typename TSlot::TObject object;
     if constexpr (SlotHoldsTrustedPointerV<TSlot>) {
@@ -172,7 +176,8 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitPointersImpl(
       // If the reference changes concurrently from strong to weak, the write
       // barrier will treat the weak reference as strong, so we won't miss the
       // weak reference.
-      ProcessStrongHeapObject(host, THeapObjectSlot(slot), heap_object);
+      ProcessStrongHeapObjectImpl<THeapObjectSlot>(
+          host, host_chunk, record_slots, THeapObjectSlot(slot), heap_object);
     } else if (TSlot::kCanBeWeak && object.GetHeapObjectIfWeak(&heap_object)) {
       ProcessWeakHeapObject(host, THeapObjectSlot(slot), heap_object);
     }
@@ -237,33 +242,24 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitExternalPointer(
     Tagged<HeapObject> host, ExternalPointerSlot slot) {
 #ifdef V8_COMPRESS_POINTERS
   DCHECK(!slot.tag_range().IsEmpty());
-  if (!slot.HasExternalPointerHandle()) {
-    return;
-  }
   const ExternalPointerHandle handle = slot.Relaxed_LoadHandle();
   ExternalPointerTable* table;
   ExternalPointerTable::Space* space;
   if (IsSharedExternalPointerType(slot.tag_range())) {
+    // Client isolates do not sweep `shared_external_pointer_space()`. Live
+    // client `ExternalString` entries are marked during the shared GC atomic
+    // pause via `external_string_table_` while client heaps are stopped.
+    if (!heap_->isolate()->owns_shareable_data()) {
+      DCHECK(!HeapLayout::InWritableSharedSpace(host));
+      return;
+    }
     table = shared_external_pointer_table_;
     space = shared_external_pointer_space_;
   } else {
     table = external_pointer_table_;
-    if constexpr (v8_flags.sticky_mark_bits.value()) {
-      // Everything is considered old during major GC.
-      DCHECK(!HeapLayout::InYoungGeneration(host));
-      if (handle == kNullExternalPointerHandle) return;
-      // The object may either be in young or old EPT.
-      if (table->Contains(heap_->young_external_pointer_space(), handle)) {
-        space = heap_->young_external_pointer_space();
-      } else {
-        DCHECK(table->Contains(heap_->old_external_pointer_space(), handle));
-        space = heap_->old_external_pointer_space();
-      }
-    } else {
-      space = HeapLayout::InYoungGeneration(host)
-                  ? heap_->young_external_pointer_space()
-                  : heap_->old_external_pointer_space();
-    }
+    space = HeapLayout::InYoungGeneration(host)
+                ? heap_->young_external_pointer_space()
+                : heap_->old_external_pointer_space();
   }
   table->Mark(space, handle, slot.address(), slot.tag_range());
   if (slot.tag_range() != kArrayBufferExtensionTag) {
@@ -279,7 +275,6 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitExternalPointer(
   if (maybe_extension) {
     ArrayBufferExtension* extension =
         reinterpret_cast<ArrayBufferExtension*>(maybe_extension);
-    extension->InitializationBarrier();
 #ifdef V8_COMPRESS_POINTERS
     SBXCHECK_EQ(space == heap_->young_external_pointer_space()
                     ? ArrayBufferExtension::Age::kYoung
@@ -308,17 +303,23 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitCppHeapPointer(
   Address cpp_heap_pointer = slot.load();
 #endif  // !V8_COMPRESS_POINTERS
   if (cpp_heap_pointer) {
-    local_marking_worklists_->cpp_marking_state()->MarkAndPush(
-        reinterpret_cast<void*>(cpp_heap_pointer));
+    if (local_marking_worklists_->cpp_marking_state()) {
+      local_marking_worklists_->cpp_marking_state()->MarkAndPush(
+          reinterpret_cast<void*>(cpp_heap_pointer));
+    } else {
+      // CppHeap is not participating in this major GC (JS-only major GC with
+      // stack when conservative stack scanning is unsupported). The CHPT entry
+      // was still marked above.
+      DCHECK(!heap_->CanCollectCppHeapWithStack());
+    }
   }
 }
 
 template <typename ConcreteVisitor>
-void MarkingVisitorBase<ConcreteVisitor>::VisitIndirectPointer(
-    Tagged<HeapObject> host, IndirectPointerSlot slot,
-    IndirectPointerMode mode) {
+void MarkingVisitorBase<ConcreteVisitor>::VisitTrustedPointer(
+    Tagged<HeapObject> host, TrustedPointerSlot slot, TrustedPointerMode mode) {
 #ifdef V8_ENABLE_SANDBOX
-  if (mode == IndirectPointerMode::kStrong) {
+  if (mode == TrustedPointerMode::kStrong) {
     // Load the referenced object (if the slot is initialized) and mark it as
     // alive if necessary. Indirect pointers never have to be added to a
     // remembered set because the referenced object will update the pointer
@@ -343,7 +344,7 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitIndirectPointer(
 
 template <typename ConcreteVisitor>
 void MarkingVisitorBase<ConcreteVisitor>::VisitTrustedPointerTableEntry(
-    Tagged<HeapObject> host, IndirectPointerSlot slot) {
+    Tagged<HeapObject> host, TrustedPointerSlot slot) {
   concrete_visitor()->MarkPointerTableEntry(host, slot);
 }
 
@@ -384,7 +385,7 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitJSDispatchTableEntry(
   }
 
   Tagged<Code> code = UncheckedCast<Code>(host->raw_code(kAcquireLoad));
-  if (code->IsWeakObjectInOptimizedCode(handle)) {
+  if (code->IsWeakObject(handle)) {
     local_weak_objects_->weak_dispatch_handles_in_code_local.Push(
         DispatchHandleAndCode{handle, code});
     return;
@@ -481,12 +482,12 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitSharedFunctionInfo(
     // If the SharedFunctionInfo doesn't have old bytecode visit the function
     // data strongly.
 #ifdef V8_ENABLE_SANDBOX
-    VisitIndirectPointer(
+    VisitTrustedPointer(
         shared_info,
-        shared_info->RawIndirectPointerField(
+        shared_info->RawTrustedPointerField(
             offsetof(SharedFunctionInfo, trusted_function_data_),
-            SharedFunctionInfo::kTrustedDataIndirectPointerRange),
-        IndirectPointerMode::kStrong);
+            SharedFunctionInfo::kTrustedDataTrustedPointerRange),
+        TrustedPointerMode::kStrong);
 #else
     VisitPointer(shared_info, shared_info->RawField(offsetof(
                                   SharedFunctionInfo, trusted_function_data_)));
@@ -653,7 +654,8 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitFixedArrayWithProgressTracker(
       }
     }
     concrete_visitor()
-        ->template VisitMapPointerIfNeeded<VisitorId::kVisitFixedArray>(object);
+        ->template VisitMapPointerIfNeeded<VisitorId::kVisitFixedArray>(object,
+                                                                        map);
     start = FixedArray::BodyDescriptor::kStartOffset;
     end = std::min(size, MarkingProgressTracker::kChunkSize);
   } else {
@@ -674,22 +676,34 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitFixedArrayWithProgressTracker(
     VisitPointers(object,
                   Cast<HeapObject>(object)->RawField(static_cast<int>(start)),
                   Cast<HeapObject>(object)->RawField(static_cast<int>(end)));
+    return end - start;
   }
 
-  return end - start;
+  return 0;
 }
 
 template <typename ConcreteVisitor>
 size_t MarkingVisitorBase<ConcreteVisitor>::VisitFixedArray(
     Tagged<Map> map, Tagged<FixedArray> object,
     MaybeObjectSize maybe_object_size) {
-  MarkingProgressTracker& progress_tracker =
-      MutablePage::FromHeapObject(heap_->isolate(), object)
-          ->marking_progress_tracker();
-  return concrete_visitor()->CanUpdateValuesInHeap() &&
-                 progress_tracker.IsEnabled()
-             ? VisitFixedArrayWithProgressTracker(map, object, progress_tracker)
-             : Base::VisitFixedArray(map, object, maybe_object_size);
+  if constexpr (ConcreteVisitor::CanUpdateValuesInHeap()) {
+    const bool maybe_large_object =
+        MemoryChunkLayout::MaybeIsLargeDataObject(object);
+    DCHECK_IMPLIES(!maybe_large_object,
+                   !MutablePage::FromHeapObject(heap_->isolate(), object)
+                        ->marking_progress_tracker()
+                        .IsEnabled());
+    if (maybe_large_object) [[unlikely]] {
+      MarkingProgressTracker& progress_tracker =
+          MutablePage::FromHeapObject(heap_->isolate(), object)
+              ->marking_progress_tracker();
+      if (progress_tracker.IsEnabled()) {
+        return VisitFixedArrayWithProgressTracker(map, object,
+                                                  progress_tracker);
+      }
+    }
+  }
+  return Base::VisitFixedArray(map, object, maybe_object_size);
 }
 
 // ===========================================================================
@@ -818,7 +832,7 @@ template <typename ConcreteVisitor>
 size_t MarkingVisitorBase<ConcreteVisitor>::VisitDescriptorArray(
     Tagged<Map> map, Tagged<DescriptorArray> array, MaybeObjectSize) {
   this->template VisitMapPointerIfNeeded<VisitorId::kVisitDescriptorArray>(
-      array);
+      array, map);
   const int size = DescriptorArray::BodyDescriptor::SizeOf(map, array);
   VisitPointers(array, array->GetFirstPointerSlot(),
                 array->GetDescriptorSlot(0));
@@ -826,15 +840,6 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitDescriptorArray(
                 MaybeObjectSlot(array->GetDescriptorSlot(
                     array->number_of_all_descriptors())));
   return size;
-}
-
-template <typename ConcreteVisitor>
-size_t MarkingVisitorBase<ConcreteVisitor>::VisitMap(
-    Tagged<Map> meta_map, Tagged<Map> map, MaybeObjectSize maybe_object_size) {
-  // Mark the pointer fields of the Map. If there is a transitions array, it has
-  // been marked already, so it is fine that one of these fields contains a
-  // pointer to it.
-  return Base::VisitMap(meta_map, map, maybe_object_size);
 }
 
 template <typename ConcreteVisitor>
@@ -847,15 +852,15 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitTransitionArray(
 
 template <typename ConcreteVisitor>
 void FullMarkingVisitorBase<ConcreteVisitor>::MarkPointerTableEntry(
-    Tagged<HeapObject> host, IndirectPointerSlot slot) {
+    Tagged<HeapObject> host, TrustedPointerSlot slot) {
 #ifdef V8_ENABLE_SANDBOX
-  IndirectPointerTagRange tag_range = slot.tag_range();
+  TrustedPointerTagRange tag_range = slot.tag_range();
 
-  IndirectPointerHandle handle = slot.Relaxed_LoadHandle();
+  TrustedPointerHandle handle = slot.Relaxed_LoadHandle();
 
   // We must not see an uninitialized 'self' indirect pointer as we might
   // otherwise fail to mark the table entry as alive.
-  DCHECK_NE(handle, kNullIndirectPointerHandle);
+  DCHECK_NE(handle, kNullTrustedPointerHandle);
 
   const bool use_shared_table = IsSharedTrustedPointerType(tag_range);
   DCHECK_EQ(use_shared_table, HeapLayout::InWritableSharedSpace(host));

@@ -461,6 +461,7 @@ Isolate* ObjectStats::isolate() { return heap()->isolate(); }
 class ObjectStatsCollectorImpl {
  public:
   enum Phase {
+    kPhase0,
     kPhase1,
     kPhase2,
   };
@@ -747,7 +748,7 @@ void ObjectStatsCollectorImpl::RecordVirtualJSObjectDetails(
   } else if (IsJSArray(object)) {
     if (elements != ReadOnlyRoots(heap_).empty_fixed_array()) {
       const uint32_t elements_object_size = elements->SafeSize().value();
-      const uint32_t elements_len = elements->ulength().value();
+      const uint32_t elements_len = elements->length().value();
       DCHECK_GE(elements_object_size, FixedArrayBase::kHeaderSize);
       const size_t element_size =
           (elements_object_size - FixedArrayBase::kHeaderSize) / elements_len;
@@ -879,15 +880,22 @@ void ObjectStatsCollectorImpl::CollectStatistics(
   DisallowGarbageCollection no_gc;
   Tagged<Map> map = obj->map();
   InstanceType instance_type = map->instance_type();
+  SBXCHECK_IMPLIES(InstanceTypeChecker::IsTrustedObject(instance_type),
+                   OutsideSandboxOrInReadonlySpace(obj));
   switch (phase) {
+    case kPhase0:
+      if (InstanceTypeChecker::IsAllocationSite(instance_type)) {
+        RecordVirtualAllocationSiteDetails(Cast<AllocationSite>(obj));
+      }
+      break;
     case kPhase1:
       if (InstanceTypeChecker::IsFeedbackVector(instance_type)) {
         RecordVirtualFeedbackVectorDetails(Cast<FeedbackVector>(obj));
       } else if (InstanceTypeChecker::IsMap(instance_type)) {
         RecordVirtualMapDetails(Cast<Map>(obj));
-      } else if (Is<BytecodeArray>(obj)) {
+      } else if (InstanceTypeChecker::IsBytecodeArray(instance_type)) {
         RecordVirtualBytecodeArrayDetails(TrustedCast<BytecodeArray>(obj));
-      } else if (Is<InstructionStream>(obj)) {
+      } else if (InstanceTypeChecker::IsInstructionStream(instance_type)) {
         RecordVirtualCodeDetails(TrustedCast<InstructionStream>(obj));
       } else if (InstanceTypeChecker::IsFunctionTemplateInfo(instance_type)) {
         RecordVirtualFunctionTemplateInfoDetails(
@@ -940,14 +948,6 @@ void ObjectStatsCollectorImpl::CollectStatistics(
 }
 
 void ObjectStatsCollectorImpl::CollectGlobalStatistics() {
-  // Iterate boilerplates first to disambiguate them from regular JS objects.
-  Tagged<Object> list = heap_->allocation_sites_list();
-  Tagged<AllocationSiteWithWeakNext> site;
-  while (TryCast(list, &site)) {
-    RecordVirtualAllocationSiteDetails(site);
-    list = site->weak_next();
-  }
-
   // FixedArray.
   RecordSimpleVirtualObjectStats({}, heap_->serialized_objects(),
                                  StatsEnum::SERIALIZED_OBJECTS_TYPE);
@@ -1029,7 +1029,7 @@ void ObjectStatsCollectorImpl::RecordVirtualMapDetails(Tagged<Map> map) {
   if (Tagged<DescriptorArray> array;
       map->owns_descriptors() &&
 #if V8_ENABLE_WEBASSEMBLY
-      !IsWasmObjectMap(map) &&
+      !IsAnyWasmObjectMap(map) &&
 #endif  // V8_ENABLE_WEBASSEMBLY
       (array = map->instance_descriptors()) !=
           ReadOnlyRoots(heap_).empty_descriptor_array()) {
@@ -1083,7 +1083,7 @@ void ObjectStatsCollectorImpl::RecordVirtualScriptDetails(
     // them manually. The on-heap String object is recorded independently in
     // the normal pass.
     Tagged<ExternalString> string = Cast<ExternalString>(raw_source);
-    Address resource = string->resource_as_address(isolate());
+    Address resource = reinterpret_cast<Address>(string->resource(isolate()));
     size_t off_heap_size = string->ExternalPayloadSize();
     RecordExternalResourceStats(
         resource,
@@ -1105,7 +1105,7 @@ void ObjectStatsCollectorImpl::RecordVirtualExternalStringDetails(
     Tagged<ExternalString> string) {
   // Track the external string resource size in a separate category.
 
-  Address resource = string->resource_as_address(isolate());
+  Address resource = reinterpret_cast<Address>(string->resource(isolate()));
   size_t off_heap_size = string->ExternalPayloadSize();
   RecordExternalResourceStats(
       resource,
@@ -1139,7 +1139,7 @@ void ObjectStatsCollectorImpl::
   if (!RecordSimpleVirtualObjectStats(parent, object, type)) return;
   if (IsFixedArrayExact(object)) {
     Tagged<FixedArray> array = Cast<FixedArray>(object);
-    const uint32_t array_len = array->ulength().value();
+    const uint32_t array_len = array->length().value();
     for (uint32_t i = 0; i < array_len; i++) {
       Tagged<Object> entry = array->get(i);
       if (!IsHeapObject(entry)) continue;
@@ -1156,7 +1156,7 @@ void ObjectStatsCollectorImpl::RecordVirtualBytecodeArrayDetails(
   // FixedArrays on constant pool are used for holding descriptor information.
   // They are shared with optimized code.
   Tagged<TrustedFixedArray> constant_pool = bytecode->constant_pool();
-  const uint32_t constant_pool_len = constant_pool->ulength().value();
+  const uint32_t constant_pool_len = constant_pool->length().value();
   for (uint32_t i = 0; i < constant_pool_len; i++) {
     Tagged<Object> entry = constant_pool->get(i);
     if (IsFixedArrayExact(entry)) {
@@ -1206,7 +1206,7 @@ void ObjectStatsCollectorImpl::RecordVirtualCodeDetails(
     RecordSimpleVirtualObjectStats(istream, code->deoptimization_data(),
                                    StatsEnum::DEOPTIMIZATION_DATA_TYPE);
     Tagged<DeoptimizationData> input_data = code->deoptimization_data();
-    if (input_data->ulength().value() > 0) {
+    if (input_data->length().value() > 0) {
       RecordSimpleVirtualObjectStats(code->deoptimization_data(),
                                      input_data->LiteralArray(),
                                      StatsEnum::OPTIMIZED_CODE_LITERALS_TYPE);

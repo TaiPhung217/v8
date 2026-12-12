@@ -28,12 +28,14 @@
 #include "src/execution/isolate-inl.h"
 #include "src/execution/isolate-utils-inl.h"
 #include "src/execution/isolate-utils.h"
+#include "src/execution/messages.h"
 #include "src/execution/microtask-queue.h"
 #include "src/execution/protectors-inl.h"
 #include "src/heap/factory-inl.h"
 #include "src/heap/heap-inl.h"
 #include "src/heap/local-factory-inl.h"
 #include "src/heap/read-only-heap.h"
+#include "src/interpreter/bytecode-array-iterator.h"
 #include "src/logging/counters.h"
 #include "src/logging/log.h"
 #include "src/objects/allocation-site-inl.h"
@@ -47,7 +49,6 @@
 #include "src/objects/debug-objects-inl.h"
 #include "src/objects/dictionary.h"
 #include "src/objects/elements.h"
-#include "src/objects/embedder-data-array-inl.h"
 #include "src/objects/field-index-inl.h"
 #include "src/objects/field-index.h"
 #include "src/objects/field-type.h"
@@ -69,7 +70,6 @@
 #include "src/objects/lookup-inl.h"
 #include "src/objects/map-inl.h"
 #include "src/objects/map.h"
-#include "src/objects/megadom-handler-inl.h"
 #include "src/objects/microtask-inl.h"
 #include "src/objects/module-inl.h"
 #include "src/objects/object-conversions-inl.h"
@@ -231,14 +231,18 @@ DirectHandle<FieldType> Object::OptimalType(Tagged<Object> obj,
   return FieldType::Any(isolate);
 }
 
-Handle<UnionOf<JSAny, Hole>> Object::NewStorageFor(
-    Isolate* isolate, Handle<UnionOf<JSAny, Hole>> object,
+Handle<UnionOf<JSAny, Hole, UninitializedHeapNumber>> Object::NewStorageFor(
+    Isolate* isolate,
+    Handle<UnionOf<JSAny, Hole, UninitializedHeapNumber>> object,
     Representation representation) {
   if (!representation.IsDouble()) return object;
-  Handle<HeapNumber> result = isolate->factory()->NewHeapNumberWithHoleNaN();
+  DCHECK(!IsUninitializedHeapNumber(*object));
+  if (IsUninitializedHeapNumber(*object)) return object;
   if (IsUninitializedHole(*object)) {
-    result->set_value_as_bits(kHoleNanInt64);
-  } else if (IsHeapNumber(*object)) {
+    return isolate->factory()->NewUninitializedHeapNumber();
+  }
+  Handle<HeapNumber> result = isolate->factory()->NewHeapNumberFromBits(0);
+  if (IsHeapNumber(*object)) {
     // Ensure that all bits of the double value are preserved.
     result->set_value_as_bits(Cast<HeapNumber>(*object)->value_as_bits());
   } else {
@@ -410,17 +414,14 @@ template <template <typename> typename HandleType>
 typename HandleType<Number>::MaybeType Object::ConvertToUint32(
     Isolate* isolate, HandleType<Object> input) {
   ASSIGN_RETURN_ON_EXCEPTION(isolate, input, ConvertToNumber(isolate, input));
-  if (IsSmi(*input)) {
-    return typename HandleType<Number>::MaybeType(
-        Smi::ToUint32Smi(Cast<Smi>(*input)), isolate);
-  }
+  if (IsSmi(*input) && Smi::ToInt(*input) >= 0) return Cast<Smi>(input);
   return isolate->factory()->NewNumberFromUint(
-      DoubleToUint32(Cast<HeapNumber>(*input)->value()));
+      DoubleToUint32(Object::NumberValue(Cast<Number>(*input))));
 }
 
-template MaybeDirectHandle<Number> Object::ConvertToUint32(
+template V8_EXPORT_PRIVATE MaybeDirectHandle<Number> Object::ConvertToUint32(
     Isolate* isolate, DirectHandle<Object> input);
-template MaybeIndirectHandle<Number> Object::ConvertToUint32(
+template V8_EXPORT_PRIVATE MaybeIndirectHandle<Number> Object::ConvertToUint32(
     Isolate* isolate, IndirectHandle<Object> input);
 
 // static
@@ -480,14 +481,7 @@ typename HandleType<String>::MaybeType Object::ConvertToString(
     Isolate* isolate, HandleType<Object> input) {
   while (true) {
 #if V8_ENABLE_WEBASSEMBLY
-    // We generally don't let the WasmNull escape into the JavaScript world,
-    // but some builtins may encounter it when called directly from Wasm code.
-    // This must be checked first, because WasmNull is entirely inaccessible,
-    // even its map, so we have to compare it by pointer before loading
-    // anything from it.
-    if (IsWasmNull(*input)) {
-      return isolate->factory()->null_string();
-    }
+    DCHECK(!IsWasmNull(*input));
 #endif
     if (IsOddball(*input)) {
       HandleType<String> result(Cast<Oddball>(input)->to_string(), isolate);
@@ -614,7 +608,10 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
           JSWrappedFunction::ToString(isolate, Cast<JSWrappedFunction>(input));
     } else {
       DCHECK(IsJSFunction(*input));
-      fun_str = JSFunction::ToString(isolate, Cast<JSFunction>(input));
+      if (!JSFunction::ToString(isolate, Cast<JSFunction>(input), kDontThrow)
+               .ToHandle(&fun_str)) {
+        return {};
+      }
     }
 
     if (fun_str->length() > 128) {
@@ -669,19 +666,11 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
       DirectHandle<Object> ctor = JSReceiver::GetDataProperty(
           isolate, receiver, isolate->factory()->constructor_string());
       if (IsJSFunctionOrBoundFunctionOrWrappedFunction(*ctor)) {
-        auto ClearExceptionIfNeeded = [isolate]() {
-          if (isolate->has_exception() &&
-              isolate->is_catchable_by_javascript(isolate->exception())) {
-            isolate->clear_exception();
-          }
-        };
-
         DirectHandle<String> ctor_name;
         if (DirectHandle<JSBoundFunction> bound_fun;
             TryCast<JSBoundFunction>(ctor, &bound_fun)) {
-          if (!JSBoundFunction::GetName(isolate, bound_fun)
+          if (!JSBoundFunction::GetName(isolate, bound_fun, kDontThrow)
                    .ToHandle(&ctor_name)) {
-            ClearExceptionIfNeeded();
             return {};
           }
         } else if (DirectHandle<JSFunction> js_fun;
@@ -689,9 +678,8 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
           ctor_name = JSFunction::GetName(isolate, js_fun);
         } else if (DirectHandle<JSWrappedFunction> wrapped_fun;
                    TryCast<JSWrappedFunction>(ctor, &wrapped_fun)) {
-          if (!JSWrappedFunction::GetName(isolate, wrapped_fun)
+          if (!JSWrappedFunction::GetName(isolate, wrapped_fun, kDontThrow)
                    .ToHandle(&ctor_name)) {
-            ClearExceptionIfNeeded();
             return {};
           }
         } else {
@@ -701,13 +689,13 @@ MaybeDirectHandle<String> Object::NoSideEffectsToMaybeString(
         if (ctor_name->length() != 0) {
           IncrementalStringBuilder builder(isolate);
           builder.AppendCStringLiteral("#<");
-          builder.AppendString(ctor_name);
+          // This threshold must be sufficiently far below String::kMaxLength
+          // that the {builder}'s result can never exceed that limit.
+          constexpr uint32_t kMaxPrintedStringLength = 1000;
+          builder.AppendStringCapped(ctor_name, kMaxPrintedStringLength);
           builder.AppendCharacter('>');
 
-          DirectHandle<String> result;
-          if (builder.Finish().ToHandle(&result)) return result;
-          ClearExceptionIfNeeded();
-          return {};
+          return builder.Finish().ToHandleChecked();
         }
       }
     }
@@ -1090,7 +1078,7 @@ MaybeHandle<Object> Object::OrdinaryHasInstance(Isolate* isolate,
   if (IsJSBoundFunction(*callable)) {
     // Since there is a mutual recursion here, we might run out of stack
     // space for long chains of bound functions.
-    STACK_CHECK(isolate, MaybeHandle<Object>());
+    STACK_CHECK(isolate);
     DirectHandle<JSCallable> bound_callable(
         Cast<JSBoundFunction>(callable)->bound_target_function(), isolate);
     return Object::InstanceOf(isolate, object, bound_callable);
@@ -1132,8 +1120,8 @@ MaybeHandle<Object> Object::InstanceOf(Isolate* isolate,
   DirectHandle<Object> inst_of_handler;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, inst_of_handler,
-      Object::GetMethod(isolate, Cast<JSReceiver>(callable),
-                        isolate->factory()->has_instance_symbol()));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(callable),
+                            isolate->factory()->has_instance_symbol()));
   if (!IsUndefined(*inst_of_handler)) {
     // Call the {inst_of_handler} on the {callable}.
     DirectHandle<Object> result;
@@ -1158,13 +1146,15 @@ MaybeHandle<Object> Object::InstanceOf(Isolate* isolate,
   return result;
 }
 
-// static
-MaybeDirectHandle<Object> Object::GetMethod(Isolate* isolate,
-                                            DirectHandle<JSReceiver> receiver,
-                                            DirectHandle<Name> name) {
-  Handle<Object> func;
+namespace {
+
+MaybeDirectHandle<Object> GetMethodImpl(Isolate* isolate,
+                                        DirectHandle<JSAny> receiver,
+                                        DirectHandle<Name> name) {
+  DCHECK(!IsNullOrUndefined(*receiver));
+  DirectHandle<Object> func;
   ASSIGN_RETURN_ON_EXCEPTION(isolate, func,
-                             JSReceiver::GetProperty(isolate, receiver, name));
+                             Object::GetProperty(isolate, receiver, name));
   if (IsNullOrUndefined(*func)) {
     return isolate->factory()->undefined_value();
   }
@@ -1173,6 +1163,28 @@ MaybeDirectHandle<Object> Object::GetMethod(Isolate* isolate,
                                           func, name, receiver));
   }
   return func;
+}
+
+}  // namespace
+
+// static
+MaybeDirectHandle<Object> Object::GetMethod(Isolate* isolate,
+                                            DirectHandle<JSAny> receiver,
+                                            DirectHandle<Name> name) {
+  if (IsNullOrUndefined(*receiver)) {
+    // Object::GetProperty aborts in LookupIterator::GetRootForNonJSReceiver()
+    // on null/undefined instead of throwing.
+    ErrorUtils::ThrowLoadFromNullOrUndefined(isolate, receiver, name);
+    return MaybeDirectHandle<Object>();
+  }
+  return GetMethodImpl(isolate, receiver, name);
+}
+
+// static
+MaybeDirectHandle<Object> JSReceiver::GetMethod(
+    Isolate* isolate, DirectHandle<JSReceiver> receiver,
+    DirectHandle<Name> name) {
+  return GetMethodImpl(isolate, receiver, name);
 }
 
 namespace {
@@ -1280,42 +1292,6 @@ MaybeDirectHandle<Object> Object::GetLengthFromArrayLike(
   return Object::ToLength(isolate, val);
 }
 
-MaybeHandle<Object> Object::InstantiateIfLazyClosure(
-    LookupIterator* it, DirectHandle<Object> value) {
-  DirectHandle<SharedFunctionInfo> shared;
-  if (TryCast<SharedFunctionInfo>(value, &shared)) {
-    DirectHandle<JSObject> holder = it->GetHolder<JSObject>();
-    DCHECK(holder->map()->is_prototype_map());
-    if (Tagged<PrototypeSharedClosureInfo> closure_info;
-        holder->map()->TryGetPrototypeSharedClosureInfo(&closure_info)) {
-      int current_slot = shared->feedback_slot();
-
-      DirectHandle<FeedbackCell> feedback_cell(
-          closure_info->closure_feedback_cell_array()->get(current_slot),
-          it->isolate());
-      auto val = Factory::JSFunctionBuilder{it->isolate(), shared,
-                                            DirectHandle<Context>::New(
-                                                closure_info->context(),
-                                                it->isolate())}
-                     .set_feedback_cell(feedback_cell)
-                     .set_allocation_type(AllocationType::kYoung)
-                     .Build();
-      LookupIterator it2(it->isolate(), holder, it->GetName(),
-                         LookupIterator::OWN_SKIP_INTERCEPTOR);
-      DCHECK_EQ(it2.state(), LookupIterator::DATA);
-      bool result =
-          Object::SetProperty(&it2, val, StoreOrigin::kNamed).ToChecked();
-      CHECK(result);  // This store must not throw and must not fail.
-      return val;
-    } else {
-      // If there is still and SFI stored as property at this stage,
-      // there should be a closure info for it.
-      UNREACHABLE();
-    }
-  }
-  return MaybeHandle<Object>();
-}
-
 // static
 MaybeHandle<Object> Object::GetProperty(LookupIterator* it,
                                         bool is_global_reference) {
@@ -1375,20 +1351,8 @@ MaybeHandle<Object> Object::GetProperty(LookupIterator* it,
         return GetPropertyWithAccessor(it);
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
         return it->isolate()->factory()->undefined_value();
-      case LookupIterator::DATA: {
-        if (!v8_flags.proto_assign_seq_lazy_func_opt) {
-          return it->GetDataValue();
-        } else {
-          DirectHandle<Object> value = it->GetDataValue();
-          MaybeHandle<Object> ret = InstantiateIfLazyClosure(it, value);
-          if (!ret.IsEmpty()) {
-            return ret;
-          }
-
-          return indirect_handle(value, it->isolate());
-        }
-      }
-
+      case LookupIterator::DATA:
+        return it->GetDataValue();
       case LookupIterator::STRING_LOOKUP_START_OBJECT:
         return it->GetStringPropertyValue();
       case LookupIterator::NOT_FOUND:
@@ -1427,7 +1391,7 @@ MaybeHandle<JSAny> JSProxy::GetProperty(Isolate* isolate,
   *was_found = true;
 
   DCHECK(!name->IsAnyPrivate());
-  STACK_CHECK(isolate, kNullMaybeHandle);
+  STACK_CHECK(isolate);
   DirectHandle<Name> trap_name = isolate->factory()->get_string();
   // 1. Assert: IsPropertyKey(P) is true.
   // 2. Let handler be the value of the [[ProxyHandler]] internal slot of O.
@@ -1444,7 +1408,7 @@ MaybeHandle<JSAny> JSProxy::GetProperty(Isolate* isolate,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then
   if (IsUndefined(*trap)) {
     // 7.a Return target.[[Get]](P, Receiver).
@@ -1461,10 +1425,10 @@ MaybeHandle<JSAny> JSProxy::GetProperty(Isolate* isolate,
       isolate, trap_result,
       Execution::Call(isolate, trap, handler, base::VectorOf(args)));
 
-  MaybeHandle<JSAny> result =
+  MaybeDirectHandle<JSAny> result =
       JSProxy::CheckGetSetTrapResult(isolate, name, target, trap_result, kGet);
   if (result.is_null()) {
-    return result;
+    return {};
   }
 
   // 11. Return trap_result
@@ -1472,7 +1436,7 @@ MaybeHandle<JSAny> JSProxy::GetProperty(Isolate* isolate,
 }
 
 // static
-MaybeHandle<JSAny> JSProxy::CheckGetSetTrapResult(
+MaybeDirectHandle<JSAny> JSProxy::CheckGetSetTrapResult(
     Isolate* isolate, DirectHandle<Name> name, DirectHandle<JSReceiver> target,
     DirectHandle<Object> trap_result, AccessKind access_kind) {
   // 9. Let targetDesc be ? target.[[GetOwnProperty]](P).
@@ -1527,7 +1491,7 @@ MaybeHandle<JSAny> JSProxy::CheckGetSetTrapResult(
       }
     }
   }
-  return isolate->factory()->undefined_value();
+  return Cast<JSAny>(trap_result);
 }
 
 // static
@@ -1554,7 +1518,7 @@ MaybeDirectHandle<JSPrototype> JSProxy::GetPrototype(
   Isolate* isolate = Isolate::Current();
   DirectHandle<String> trap_name = isolate->factory()->getPrototypeOf_string();
 
-  STACK_CHECK(isolate, {});
+  STACK_CHECK(isolate);
 
   // 1. Let handler be the value of the [[ProxyHandler]] internal slot.
   // 2. If handler is null, throw a TypeError exception.
@@ -1569,8 +1533,8 @@ MaybeDirectHandle<JSPrototype> JSProxy::GetPrototype(
 
   // 5. Let trap be ? GetMethod(handler, "getPrototypeOf").
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   // 6. If trap is undefined, then return target.[[GetPrototypeOf]]().
   if (IsUndefined(*trap)) {
     return JSReceiver::GetPrototype(isolate, target);
@@ -1606,6 +1570,26 @@ MaybeDirectHandle<JSPrototype> JSProxy::GetPrototype(
   return handler_proto;
 }
 
+MaybeHandle<JSAny> Object::GetPropertyWithAccessor(
+    LookupIterator* it, DirectHandle<AccessorInfo> info) {
+  Isolate* isolate = it->isolate();
+  DirectHandle<Name> name = it->GetName();
+
+  if (!info->has_getter(isolate)) {
+    return isolate->factory()->undefined_value();
+  }
+
+  PropertyCallbackArguments args(isolate, it->GetHolderForApi());
+  DirectHandle<JSAny> result = args.CallAccessorGetter(isolate, info, name);
+  RETURN_EXCEPTION_IF_EXCEPTION(isolate);
+  Handle<JSAny> reboxed_result(*result, isolate);
+  if (info->replace_on_access()) {
+    RETURN_ON_EXCEPTION(isolate, Accessors::ReplaceAccessorWithDataProperty(
+                                     isolate, args.holder(), name, result));
+  }
+  return reboxed_result;
+}
+
 MaybeHandle<JSAny> Object::GetPropertyWithAccessor(LookupIterator* it) {
   Isolate* isolate = it->isolate();
   DirectHandle<Object> structure = it->GetAccessors();
@@ -1616,22 +1600,7 @@ MaybeHandle<JSAny> Object::GetPropertyWithAccessor(LookupIterator* it) {
 
   // API style callbacks.
   if (IsAccessorInfo(*structure)) {
-    DirectHandle<Name> name = it->GetName();
-    auto info = Cast<AccessorInfo>(structure);
-
-    if (!info->has_getter(isolate)) {
-      return isolate->factory()->undefined_value();
-    }
-
-    PropertyCallbackArguments args(isolate, it->GetHolderForApi());
-    DirectHandle<JSAny> result = args.CallAccessorGetter(isolate, info, name);
-    RETURN_EXCEPTION_IF_EXCEPTION(isolate);
-    Handle<JSAny> reboxed_result(*result, isolate);
-    if (info->replace_on_access()) {
-      RETURN_ON_EXCEPTION(isolate, Accessors::ReplaceAccessorWithDataProperty(
-                                       isolate, args.holder(), name, result));
-    }
-    return reboxed_result;
+    return GetPropertyWithAccessor(it, Cast<AccessorInfo>(structure));
   }
 
   auto accessor_pair = Cast<AccessorPair>(structure);
@@ -1667,10 +1636,37 @@ MaybeHandle<JSAny> Object::GetPropertyWithAccessor(LookupIterator* it) {
 }
 
 Maybe<bool> Object::SetPropertyWithAccessor(LookupIterator* it,
+                                            DirectHandle<AccessorInfo> info,
                                             DirectHandle<Object> value,
                                             Maybe<ShouldThrow> should_throw) {
   Isolate* isolate = it->isolate();
-  DirectHandle<Object> structure = it->GetAccessors();
+  DirectHandle<Name> name = it->GetName();
+
+  if (!info->has_setter(isolate)) {
+    // TODO(verwaest): We should not get here anymore once all AccessorInfos
+    // are marked as special_data_property. They cannot both be writable and
+    // not have a setter.
+    return Just(true);
+  }
+
+  PropertyCallbackArguments args(isolate, it->GetHolderForApi(), should_throw);
+  bool result = args.CallAccessorSetter(isolate, info, name, value);
+  RETURN_VALUE_IF_EXCEPTION(isolate, Nothing<bool>());
+  if (!result) {
+    // Make sure TypeError is thrown if necessary in case the callback
+    // failed to set the property.
+    RETURN_FAILURE(isolate, GetShouldThrow(isolate, should_throw),
+                   NewTypeError(MessageTemplate::kStrictCannotSetProperty,
+                                it->GetName(), args.holder()));
+  }
+  return Just(result);
+}
+
+Maybe<bool> Object::SetPropertyWithAccessor(LookupIterator* it,
+                                            DirectHandle<Object> structure,
+                                            DirectHandle<Object> value,
+                                            Maybe<ShouldThrow> should_throw) {
+  Isolate* isolate = it->isolate();
 
   // We should never get here to initialize a const with the hole value since a
   // const declaration would conflict with the setter.
@@ -1678,28 +1674,8 @@ Maybe<bool> Object::SetPropertyWithAccessor(LookupIterator* it,
 
   // API style callbacks.
   if (IsAccessorInfo(*structure)) {
-    DirectHandle<Name> name = it->GetName();
-    auto info = Cast<AccessorInfo>(structure);
-
-    if (!info->has_setter(isolate)) {
-      // TODO(verwaest): We should not get here anymore once all AccessorInfos
-      // are marked as special_data_property. They cannot both be writable and
-      // not have a setter.
-      return Just(true);
-    }
-
-    PropertyCallbackArguments args(isolate, it->GetHolderForApi(),
+    return SetPropertyWithAccessor(it, Cast<AccessorInfo>(structure), value,
                                    should_throw);
-    bool result = args.CallAccessorSetter(isolate, info, name, value);
-    RETURN_VALUE_IF_EXCEPTION(isolate, Nothing<bool>());
-    if (!result) {
-      // Make sure TypeError is thrown if necessary in case the callback
-      // failed to set the property.
-      RETURN_FAILURE(isolate, GetShouldThrow(isolate, should_throw),
-                     NewTypeError(MessageTemplate::kStrictCannotSetProperty,
-                                  it->GetName(), args.holder()));
-    }
-    return Just(result);
   }
 
   // Regular accessor.
@@ -2008,10 +1984,6 @@ void Tuple2::BriefPrintDetails(std::ostream& os) {
   os << " " << Brief(value1()) << ", " << Brief(value2());
 }
 
-void MegaDomHandler::BriefPrintDetails(std::ostream& os) {
-  os << " " << Brief(accessor(kAcquireLoad)) << ", " << Brief(context());
-}
-
 void ClassPositions::BriefPrintDetails(std::ostream& os) {
   os << " " << start() << ", " << end();
 }
@@ -2020,12 +1992,11 @@ void CallableTask::BriefPrintDetails(std::ostream& os) {
   os << " callable=" << Brief(callable());
 }
 
-int HeapObject::SizeFromMap(Tagged<Map> map) const {
-  int instance_size = map->instance_size();
-  if (instance_size != kVariableSizeSentinel) return instance_size;
+int HeapObject::SizeFromMapSlow(Tagged<Map> map) const {
+  DCHECK_EQ(map->instance_size(), kVariableSizeSentinel);
   // Only inline the most frequent cases.
   InstanceType instance_type = map->instance_type();
-  if (InstanceTypeChecker::IsMap(instance_type)) {
+  if (instance_type == MAP_TYPE) {
     return UncheckedCast<Map>(this)->AllocatedSize();
   }
   if (base::IsInRange(instance_type, FIRST_FIXED_ARRAY_TYPE,
@@ -2112,10 +2083,6 @@ int HeapObject::SizeFromMap(Tagged<Map> map) const {
     return SmallOrderedNameDictionary::SizeFor(
         UncheckedCast<SmallOrderedNameDictionary>(this)->Capacity());
   }
-  if (instance_type == SWISS_NAME_DICTIONARY_TYPE) {
-    return SwissNameDictionary::SizeFor(
-        UncheckedCast<SwissNameDictionary>(this)->Capacity());
-  }
   if (instance_type == PROPERTY_ARRAY_TYPE) {
     return PropertyArray::SizeFor(
         UncheckedCast<PropertyArray>(this)->length(kAcquireLoad).value());
@@ -2147,11 +2114,11 @@ int HeapObject::SizeFromMap(Tagged<Map> map) const {
         UncheckedCast<WasmTypeInfo>(this)->supertypes_length());
   }
   if (instance_type == WASM_STRUCT_TYPE) {
-    return WasmStruct::GcSafeSize(map);
+    return WasmStruct::DecodeInstanceSizeFromMap(map);
   }
   if (instance_type == WASM_CUSTOM_MAP_TYPE) {
     // Not a typo: WasmCustomMap reuses some WasmStruct infrastructure.
-    return WasmStruct::GcSafeSize(map);
+    return WasmStruct::DecodeInstanceSizeFromMap(map);
   }
   if (instance_type == WASM_ARRAY_TYPE) {
     return WasmArray::SizeFor(map, UncheckedCast<WasmArray>(this)->length());
@@ -2172,10 +2139,6 @@ int HeapObject::SizeFromMap(Tagged<Map> map) const {
     return DoubleStringCache::SizeFor(
         UncheckedCast<DoubleStringCache>(this)->capacity());
   }
-  if (instance_type == EMBEDDER_DATA_ARRAY_TYPE) {
-    return EmbedderDataArray::SizeFor(
-        UncheckedCast<EmbedderDataArray>(this)->length());
-  }
   if (instance_type == HOLE_TYPE) {
     return sizeof(Hole);
   }
@@ -2192,14 +2155,6 @@ int HeapObject::SizeFromMap(Tagged<Map> map) const {
         UncheckedCast<TurboshaftFloat64SetType>(this)->set_size());
   }
   UNREACHABLE();
-}
-
-SafeHeapObjectSize HeapObject::SafeSizeFromMap(Tagged<Map> map) const {
-  const int unsafe_size = SizeFromMap(map);
-  // The uint32_t cast may convert a negative number into any index within 4G.
-  // Subsequently converting this size to other unsigned sizes is safe as
-  // there's just extensions with zeros.
-  return SafeHeapObjectSize(static_cast<uint32_t>(unsafe_size));
 }
 
 bool HeapObject::NeedsRehashing() const {
@@ -2226,7 +2181,6 @@ bool HeapObject::NeedsRehashing(InstanceType instance_type) const {
     case SMALL_ORDERED_HASH_MAP_TYPE:
     case SMALL_ORDERED_HASH_SET_TYPE:
     case SMALL_ORDERED_NAME_DICTIONARY_TYPE:
-    case SWISS_NAME_DICTIONARY_TYPE:
     case JS_MAP_TYPE:
     case JS_SET_TYPE:
       return true;
@@ -2253,7 +2207,6 @@ bool HeapObject::CanBeRehashed() const {
     case GLOBAL_DICTIONARY_TYPE:
     case NUMBER_DICTIONARY_TYPE:
     case SIMPLE_NUMBER_DICTIONARY_TYPE:
-    case SWISS_NAME_DICTIONARY_TYPE:
       return true;
     case DESCRIPTOR_ARRAY_TYPE:
       return true;
@@ -2275,31 +2228,28 @@ template <typename IsolateT>
 void HeapObject::RehashBasedOnMap(IsolateT* isolate) {
   switch (map()->instance_type()) {
     case HASH_TABLE_TYPE:
-      Cast<ObjectHashTable>(this)->Rehash();
+      Cast<ObjectHashTable>(this)->Rehash(isolate);
       break;
     case NAME_DICTIONARY_TYPE:
-      Cast<NameDictionary>(this)->Rehash();
+      Cast<NameDictionary>(this)->Rehash(isolate);
       break;
     case NAME_TO_INDEX_HASH_TABLE_TYPE:
-      Cast<NameToIndexHashTable>(this)->Rehash();
+      Cast<NameToIndexHashTable>(this)->Rehash(isolate);
       break;
     case REGISTERED_SYMBOL_TABLE_TYPE:
-      Cast<RegisteredSymbolTable>(this)->Rehash();
-      break;
-    case SWISS_NAME_DICTIONARY_TYPE:
-      Cast<SwissNameDictionary>(this)->Rehash(isolate);
+      Cast<RegisteredSymbolTable>(this)->Rehash(isolate);
       break;
     case GLOBAL_DICTIONARY_TYPE:
-      Cast<GlobalDictionary>(this)->Rehash();
+      Cast<GlobalDictionary>(this)->Rehash(isolate);
       break;
     case NUMBER_DICTIONARY_TYPE:
-      Cast<NumberDictionary>(this)->Rehash();
+      Cast<NumberDictionary>(this)->Rehash(isolate);
       break;
     case SIMPLE_NAME_DICTIONARY_TYPE:
-      Cast<SimpleNameDictionary>(this)->Rehash();
+      Cast<SimpleNameDictionary>(this)->Rehash(isolate);
       break;
     case SIMPLE_NUMBER_DICTIONARY_TYPE:
-      Cast<SimpleNumberDictionary>(this)->Rehash();
+      Cast<SimpleNumberDictionary>(this)->Rehash(isolate);
       break;
     case DESCRIPTOR_ARRAY_TYPE:
       DCHECK_LE(1, Cast<DescriptorArray>(this)->number_of_descriptors());
@@ -2347,10 +2297,12 @@ void HeapObject::RehashBasedOnMap(IsolateT* isolate) {
 template void HeapObject::RehashBasedOnMap(Isolate* isolate);
 template void HeapObject::RehashBasedOnMap(LocalIsolate* isolate);
 
-bool HeapObject::CheckRequiredAlignment() const {
+bool HeapObject::CheckRequiredAlignment(const Isolate* isolate) const {
   const InSharedSpace in_shared_space{HeapLayout::InWritableSharedSpace(this)};
+  const InTrustedSpace in_trusted_space{
+      TrustedHeapLayout::InTrustedSpace(isolate, this)};
   AllocationAlignment alignment =
-      HeapObject::RequiredAlignment(in_shared_space, map());
+      HeapObject::RequiredAlignment(in_shared_space, in_trusted_space, map());
   CHECK_EQ(0, MainAllocator::GetFillToAlign(address(), alignment));
   return true;
 }
@@ -2505,7 +2457,7 @@ Maybe<bool> Object::SetPropertyInternal(LookupIterator* it,
           *found = false;
           return Nothing<bool>();
         }
-        return SetPropertyWithAccessor(it, value, should_throw);
+        return SetPropertyWithAccessor(it, accessors, value, should_throw);
       }
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND: {
         // IntegerIndexedElementSet converts value to a Number/BigInt prior to
@@ -2645,15 +2597,17 @@ Maybe<bool> Object::SetSuperProperty(LookupIterator* it,
         }
         continue;
 
-      case LookupIterator::ACCESSOR:
-        if (IsAccessorInfo(*own_lookup.GetAccessors())) {
+      case LookupIterator::ACCESSOR: {
+        DirectHandle<Object> accessors = own_lookup.GetAccessors();
+        if (IsAccessorInfo(*accessors)) {
           if (own_lookup.IsReadOnly()) {
             return WriteToReadOnlyProperty(&own_lookup, value, should_throw);
           }
-          return Object::SetPropertyWithAccessor(&own_lookup, value,
-                                                 should_throw);
+          return Object::SetPropertyWithAccessor(
+              &own_lookup, Cast<AccessorInfo>(accessors), value, should_throw);
         }
         [[fallthrough]];
+      }
       case LookupIterator::TYPED_ARRAY_INDEX_NOT_FOUND:
         return RedefineIncompatibleProperty(isolate, it->GetName(), value,
                                             should_throw);
@@ -2706,8 +2660,13 @@ Maybe<bool> Object::SetSuperProperty(LookupIterator* it,
                                store_origin);
 
       case LookupIterator::WASM_OBJECT:
+#if V8_ENABLE_WEBASSEMBLY
+        if (v8_flags.wasm_custom_descriptors) continue;
         RETURN_FAILURE(it->isolate(), kThrowOnError,
                        NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
+#else
+        UNREACHABLE();
+#endif  // V8_ENABLE_WEBASSEMBLY
 
       case LookupIterator::MODULE_NAMESPACE: {
         PropertyDescriptor desc;
@@ -2832,19 +2791,12 @@ Maybe<bool> Object::SetDataProperty(LookupIterator* it,
   }
 
   DCHECK(!IsWasmObject(*receiver));
-  if (V8_UNLIKELY(IsJSSharedStruct(*receiver) || IsJSSharedArray(*receiver))) {
-    // Shared structs can only point to primitives or shared values.
-    ASSIGN_RETURN_ON_EXCEPTION(
-        isolate, to_assign, Object::Share(isolate, to_assign, kThrowOnError));
-    it->WriteDataValue(to_assign, false);
-  } else {
-    // Possibly migrate to the most up-to-date map that will be able to store
-    // |value| under it->name().
-    it->PrepareForDataProperty(to_assign);
+  // Possibly migrate to the most up-to-date map that will be able to store
+  // |value| under it->name().
+  it->PrepareForDataProperty(to_assign);
 
-    // Write the property value.
-    it->WriteDataValue(to_assign, false);
-  }
+  // Write the property value.
+  it->WriteDataValue(to_assign, false);
 
 #if VERIFY_HEAP
   if (v8_flags.verify_heap) {
@@ -2886,21 +2838,18 @@ Maybe<bool> Object::AddDataProperty(LookupIterator* it,
   Isolate* isolate = it->isolate();
 
   if (it->ExtendingNonExtensible(receiver)) {
-    if (IsWasmObject(*receiver)) {
+    DCHECK(!it->GetName()->IsPrivateBrand());
+#if V8_ENABLE_WEBASSEMBLY
+    if (IsWasmObject(*receiver) && !v8_flags.wasm_custom_descriptors) {
       RETURN_FAILURE(it->isolate(), kThrowOnError,
                      NewTypeError(MessageTemplate::kWasmObjectsAreOpaque));
     }
-    bool is_shared_object = IsAlwaysSharedSpaceJSObject(*receiver);
-    RETURN_FAILURE(
-        isolate, GetShouldThrow(it->isolate(), should_throw),
-        NewTypeError(
-            semantics == EnforceDefineSemantics::kDefine
-                ? (is_shared_object
-                       ? MessageTemplate::kDefineDisallowedFixedLayout
-                       : MessageTemplate::kDefineDisallowed)
-                : (is_shared_object ? MessageTemplate::kObjectFixedLayout
-                                    : MessageTemplate::kObjectNotExtensible),
-            it->GetName()));
+#endif  // V8_ENABLE_WEBASSEMBLY
+    RETURN_FAILURE(isolate, GetShouldThrow(it->isolate(), should_throw),
+                   NewTypeError(semantics == EnforceDefineSemantics::kDefine
+                                    ? MessageTemplate::kDefineDisallowed
+                                    : MessageTemplate::kObjectNotExtensible,
+                                it->GetName()));
   }
 
   if (it->IsElement(*receiver)) {
@@ -2998,7 +2947,7 @@ template <class T>
 int AppendUniqueCallbacks(Isolate* isolate, DirectHandle<ArrayList> callbacks,
                           DirectHandle<typename T::Array> array,
                           int valid_descriptors) {
-  uint32_t nof_callbacks = callbacks->ulength().value();
+  const uint32_t nof_callbacks = callbacks->length().value();
 
   // Fill in new callback descriptors.  Process the callbacks from
   // back to front so that the last callback with a given name takes
@@ -3043,8 +2992,8 @@ int AccessorInfo::AppendUnique(Isolate* isolate,
                                int valid_descriptors) {
   auto callbacks = Cast<ArrayList>(descriptors);
   DCHECK_GE(
-      array->ulength().value(),
-      callbacks->ulength().value() + static_cast<uint32_t>(valid_descriptors));
+      array->length().value(),
+      callbacks->length().value() + static_cast<uint32_t>(valid_descriptors));
   return AppendUniqueCallbacks<FixedArrayAppender>(isolate, callbacks, array,
                                                    valid_descriptors);
 }
@@ -3089,7 +3038,7 @@ Maybe<bool> JSProxy::IsArray(DirectHandle<JSProxy> proxy) {
 Maybe<bool> JSProxy::HasProperty(Isolate* isolate, DirectHandle<JSProxy> proxy,
                                  DirectHandle<Name> name) {
   DCHECK(!name->IsAnyPrivate());
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   // 1. (Assert)
   // 2. Let handler be the value of the [[ProxyHandler]] internal slot of O.
   DirectHandle<Object> handler(proxy->handler(), isolate);
@@ -3106,8 +3055,8 @@ Maybe<bool> JSProxy::HasProperty(Isolate* isolate, DirectHandle<JSProxy> proxy,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler),
-                        isolate->factory()->has_string()));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler),
+                            isolate->factory()->has_string()));
   // 7. If trap is undefined, then
   if (IsUndefined(*trap)) {
     // 7a. Return target.[[HasProperty]](P).
@@ -3164,7 +3113,7 @@ Maybe<bool> JSProxy::SetProperty(DirectHandle<JSProxy> proxy,
                                  Maybe<ShouldThrow> should_throw) {
   DCHECK(!name->IsAnyPrivate());
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->set_string();
 
@@ -3177,8 +3126,8 @@ Maybe<bool> JSProxy::SetProperty(DirectHandle<JSProxy> proxy,
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     PropertyKey key(isolate, name);
     LookupIterator it(isolate, receiver, key, target);
@@ -3198,7 +3147,7 @@ Maybe<bool> JSProxy::SetProperty(DirectHandle<JSProxy> proxy,
                                 trap_name, name));
   }
 
-  MaybeDirectHandle<Object> result =
+  MaybeDirectHandle<JSAny> result =
       JSProxy::CheckGetSetTrapResult(isolate, name, target, value, kSet);
 
   if (result.is_null()) {
@@ -3214,7 +3163,7 @@ Maybe<bool> JSProxy::DeletePropertyOrElement(DirectHandle<JSProxy> proxy,
   ShouldThrow should_throw =
       is_sloppy(language_mode) ? kDontThrow : kThrowOnError;
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->deleteProperty_string();
 
@@ -3227,8 +3176,8 @@ Maybe<bool> JSProxy::DeletePropertyOrElement(DirectHandle<JSProxy> proxy,
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     return JSReceiver::DeletePropertyOrElement(isolate, target, name,
                                                language_mode);
@@ -3518,7 +3467,7 @@ Maybe<bool> JSProxy::DefineOwnProperty(Isolate* isolate,
                                        DirectHandle<Object> key,
                                        PropertyDescriptor* desc,
                                        Maybe<ShouldThrow> should_throw) {
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   if (IsSymbol(*key) && Cast<Symbol>(key)->IsPrivateInternal()) {
     return JSProxy::SetPrivateSymbol(isolate, proxy, Cast<Symbol>(key), desc,
                                      should_throw);
@@ -3541,7 +3490,7 @@ Maybe<bool> JSProxy::DefineOwnProperty(Isolate* isolate,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then:
   if (IsUndefined(*trap)) {
     // 7a. Return target.[[DefineOwnProperty]](P, Desc).
@@ -3666,20 +3615,12 @@ Maybe<bool> JSProxy::SetPrivateSymbol(Isolate* isolate,
 
   PropertyDetails details(PropertyKind::kData, DONT_ENUM,
                           PropertyConstness::kMutable);
-  if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    DirectHandle<SwissNameDictionary> dict(proxy->property_dictionary_swiss(),
-                                           isolate);
-    DirectHandle<SwissNameDictionary> result =
-        SwissNameDictionary::Add(isolate, dict, private_name, value, details);
-    if (!dict.is_identical_to(result)) proxy->SetProperties(*result);
-  } else {
-    DirectHandle<NameDictionary> dict(proxy->property_dictionary(), isolate);
-    DirectHandle<NameDictionary> result;
-    ASSIGN_RETURN_ON_EXCEPTION(
-        isolate, result,
-        NameDictionary::Add(isolate, dict, private_name, value, details));
-    if (!dict.is_identical_to(result)) proxy->SetProperties(*result);
-  }
+  DirectHandle<NameDictionary> dict(proxy->property_dictionary(), isolate);
+  DirectHandle<NameDictionary> result;
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, result,
+      NameDictionary::Add(isolate, dict, private_name, value, details));
+  if (!dict.is_identical_to(result)) proxy->SetProperties(*result);
   return Just(true);
 }
 
@@ -3690,7 +3631,7 @@ Maybe<bool> JSProxy::GetOwnPropertyDescriptor(Isolate* isolate,
                                               DirectHandle<Name> name,
                                               PropertyDescriptor* desc) {
   DCHECK(!name->IsAnyPrivate());
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
 
   DirectHandle<String> trap_name =
       isolate->factory()->getOwnPropertyDescriptor_string();
@@ -3710,7 +3651,7 @@ Maybe<bool> JSProxy::GetOwnPropertyDescriptor(Isolate* isolate,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then
   if (IsUndefined(*trap)) {
     // 7a. Return target.[[GetOwnProperty]](P).
@@ -3812,7 +3753,7 @@ Maybe<bool> JSProxy::GetOwnPropertyDescriptor(Isolate* isolate,
 Maybe<bool> JSProxy::PreventExtensions(DirectHandle<JSProxy> proxy,
                                        ShouldThrow should_throw) {
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->preventExtensions_string();
 
@@ -3825,8 +3766,8 @@ Maybe<bool> JSProxy::PreventExtensions(DirectHandle<JSProxy> proxy,
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     return JSReceiver::PreventExtensions(isolate, target, should_throw);
   }
@@ -3855,7 +3796,7 @@ Maybe<bool> JSProxy::PreventExtensions(DirectHandle<JSProxy> proxy,
 
 Maybe<bool> JSProxy::IsExtensible(DirectHandle<JSProxy> proxy) {
   Isolate* isolate = Isolate::Current();
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   Factory* factory = isolate->factory();
   DirectHandle<String> trap_name = factory->isExtensible_string();
 
@@ -3868,8 +3809,8 @@ Maybe<bool> JSProxy::IsExtensible(DirectHandle<JSProxy> proxy) {
   DirectHandle<JSReceiver> handler(Cast<JSReceiver>(proxy->handler()), isolate);
 
   DirectHandle<Object> trap;
-  ASSIGN_RETURN_ON_EXCEPTION(isolate, trap,
-                             Object::GetMethod(isolate, handler, trap_name));
+  ASSIGN_RETURN_ON_EXCEPTION(
+      isolate, trap, JSReceiver::GetMethod(isolate, handler, trap_name));
   if (IsUndefined(*trap)) {
     return JSReceiver::IsExtensible(isolate, target);
   }
@@ -3894,21 +3835,38 @@ Maybe<bool> JSProxy::IsExtensible(DirectHandle<JSProxy> proxy) {
 
 DirectHandle<DescriptorArray> DescriptorArray::CopyUpTo(
     Isolate* isolate, DirectHandle<DescriptorArray> desc, int enumeration_index,
-    int slack) {
-  return DescriptorArray::CopyUpToAddAttributes(isolate, desc,
-                                                enumeration_index, NONE, slack);
+    int slack, bool replace_source) {
+  return DescriptorArray::CopyUpToAddAttributes(
+      isolate, desc, enumeration_index, NONE, slack, replace_source);
 }
 
 DirectHandle<DescriptorArray> DescriptorArray::CopyUpToAddAttributes(
     Isolate* isolate, DirectHandle<DescriptorArray> source_handle,
-    int enumeration_index, PropertyAttributes attributes, int slack) {
+    int enumeration_index, PropertyAttributes attributes, int slack,
+    bool replace_source) {
   if (enumeration_index + slack == 0) {
     return isolate->factory()->empty_descriptor_array();
   }
 
   int size = enumeration_index;
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+  bool reuse_lookup_table = false;
+  if (replace_source && enumeration_index > kMaxElementsForLinearSearch) {
+    DCHECK_EQ(enumeration_index, source_handle->number_of_descriptors());
+    Tagged<DescriptorLookupTable> source_table =
+        Cast<DescriptorLookupTable>(source_handle->lookup_table());
+    if (DescriptorLookupTable::CapacityFor(enumeration_index + slack) <=
+        source_table->capacity()) {
+      reuse_lookup_table = true;
+    }
+  }
+  DirectHandle<DescriptorArray> copy_handle = DescriptorArray::Allocate(
+      isolate, size, slack, AllocationType::kYoung, !reuse_lookup_table);
+#else
+  USE(replace_source);
   DirectHandle<DescriptorArray> copy_handle =
       DescriptorArray::Allocate(isolate, size, slack);
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
 
   DisallowGarbageCollection no_gc;
   Tagged<DescriptorArray> source = *source_handle;
@@ -3940,7 +3898,19 @@ DirectHandle<DescriptorArray> DescriptorArray::CopyUpToAddAttributes(
     }
   }
 
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+  if (reuse_lookup_table) {
+    copy->set_lookup_table(source->lookup_table());
+  } else {
+    copy->CopyFromOrRebuildLookupTable(source);
+  }
+  if (replace_source && !IsUndefined(source->lookup_table())) {
+    source->set_lookup_table(ReadOnlyRoots(isolate).undefined_value(),
+                             SKIP_WRITE_BARRIER);
+  }
+#else
   if (source->number_of_descriptors() != enumeration_index) copy->Sort();
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
 
   return copy_handle;
 }
@@ -4066,18 +4036,58 @@ template <typename IsolateT>
 Handle<DescriptorArray> DescriptorArray::Allocate(IsolateT* isolate,
                                                   int nof_descriptors,
                                                   int slack,
-                                                  AllocationType allocation) {
+                                                  AllocationType allocation
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+                                                  ,
+                                                  bool allocate_lookup_table
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+) {
   return nof_descriptors + slack == 0
              ? isolate->factory()->empty_descriptor_array()
              : isolate->factory()->NewDescriptorArray(nof_descriptors, slack,
-                                                      allocation);
+                                                      allocation
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+                                                      ,
+                                                      allocate_lookup_table
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+               );
 }
 template Handle<DescriptorArray> DescriptorArray::Allocate(
-    Isolate* isolate, int nof_descriptors, int slack,
-    AllocationType allocation);
+    Isolate* isolate, int nof_descriptors, int slack, AllocationType allocation
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+    ,
+    bool allocate_lookup_table
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+);
 template Handle<DescriptorArray> DescriptorArray::Allocate(
     LocalIsolate* isolate, int nof_descriptors, int slack,
-    AllocationType allocation);
+    AllocationType allocation
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+    ,
+    bool allocate_lookup_table
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+);
+
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+template <typename IsolateT>
+void DescriptorArray::EnsureLookupTable(IsolateT* isolate,
+                                        DirectHandle<DescriptorArray> array) {
+  if (!IsUndefined(array->lookup_table())) return;
+  AllocationType allocation = HeapLayout::InYoungGeneration(*array)
+                                  ? AllocationType::kYoung
+                                  : AllocationType::kOld;
+
+  DirectHandle<DescriptorLookupTable> table =
+      DescriptorLookupTable::NewUninitialized(
+          isolate, array->number_of_all_descriptors(), allocation);
+  array->set_lookup_table(*table);
+  array->RebuildLookupTable(array->number_of_descriptors());
+}
+template void DescriptorArray::EnsureLookupTable(
+    Isolate* isolate, DirectHandle<DescriptorArray> array);
+template void DescriptorArray::EnsureLookupTable(
+    LocalIsolate* isolate, DirectHandle<DescriptorArray> array);
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
 
 void DescriptorArray::Initialize(Tagged<EnumCache> empty_enum_cache,
                                  Tagged<HeapObject> undefined_value,
@@ -4088,7 +4098,11 @@ void DescriptorArray::Initialize(Tagged<EnumCache> empty_enum_cache,
   set_number_of_all_descriptors(nof_descriptors + slack, kReleaseStore);
   set_number_of_descriptors(nof_descriptors);
   set_enum_cache(empty_enum_cache, SKIP_WRITE_BARRIER);
-  set_flags(FastIterableBits::encode(FastIterableState::kUnknown),
+#ifdef V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+  set_lookup_table(UncheckedCast<Undefined>(undefined_value),
+                   SKIP_WRITE_BARRIER);
+#endif  // V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+  set_flags(Flags().with_fast_iterable(FastIterableState::kUnknown),
             kRelaxedStore);
   MemsetTagged(GetDescriptorSlot(0), undefined_value,
                number_of_all_descriptors() * kEntrySize);
@@ -4099,7 +4113,9 @@ void DescriptorArray::ClearEnumCache() {
 }
 
 void DescriptorArray::Replace(InternalIndex index, Descriptor* descriptor) {
+#ifndef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
   descriptor->SetSortedKeyIndex(GetSortedKeyIndex(index.as_int()));
+#endif  // !V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
   Set(index, descriptor);
   // Resetting the fast iterable state is bottlenecked in SetKey().
   DCHECK_NE(fast_iterable(), FastIterableState::kJsonFast);
@@ -4121,15 +4137,15 @@ void DescriptorArray::InitializeOrChangeEnumCache(
   }
 }
 
-void DescriptorArray::CopyFrom(InternalIndex index,
-                               Tagged<DescriptorArray> src) {
-  PropertyDetails details = src->GetDetails(index);
-  Set(index, src->GetKey(index), src->GetValue(index), details);
-}
-
 void DescriptorArray::SortImpl(const int len) {
-  // In-place heap sort.
   DCHECK_EQ(len, number_of_descriptors());
+#ifdef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
+  if (len > kMaxElementsForLinearSearch) {
+    RebuildLookupTable(len);
+  }
+  DCHECK(VerifyLookupTable());
+#else
+  // In-place heap sort.
   // Reset sorting since the descriptor array might contain invalid pointers.
   for (int i = 0; i < len; ++i) SetSortedKey(i, i);
   // Bottom-up max-heap construction.
@@ -4179,8 +4195,10 @@ void DescriptorArray::SortImpl(const int len) {
     }
   }
   DCHECK(IsSortedNoDuplicates());
+#endif  // V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
 }
 
+#ifndef V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
 void DescriptorArray::CheckNameCollisionDuringInsertion(Descriptor* desc,
                                                         uint32_t desc_hash,
                                                         int insertion_index) {
@@ -4195,6 +4213,7 @@ void DescriptorArray::CheckNameCollisionDuringInsertion(Descriptor* desc,
     CHECK(current_key != *desc->GetKey());
   }
 }
+#endif  // !V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE
 
 DirectHandle<AccessorPair> AccessorPair::Copy(Isolate* isolate,
                                               DirectHandle<AccessorPair> pair) {
@@ -4347,8 +4366,8 @@ void WriteChunkListToFlat(Tagged<FixedArray> chunk_list_head,
   while (true) {
     Tagged<Object> maybe_next_chunk = chunk->get(0);
     bool is_last_chunk = IsUndefined(maybe_next_chunk);
-    uint32_t chunk_len = chunk->ulength().value();
-    uint32_t length = is_last_chunk ? last_chunk_length : chunk_len;
+    const uint32_t chunk_len = chunk->length().value();
+    const uint32_t length = is_last_chunk ? last_chunk_length : chunk_len;
     CHECK_GT(length, 0);
     CHECK_LE(length, chunk_len);
 
@@ -4377,7 +4396,7 @@ void WriteChunkListToFlat(Tagged<FixedArray> chunk_list_head,
           // Repeat is only possible when the previous element is not special.
           DCHECK_GE(i, 1);
           DCHECK(IsString(last_element));
-          DCHECK_IMPLIES(i == 1, prev_chunk->get(prev_chunk->ulength().value() -
+          DCHECK_IMPLIES(i == 1, prev_chunk->get(prev_chunk->length().value() -
                                                  1) == last_element);
           DCHECK_IMPLIES(i > 1, chunk->get(i - 1) == last_element);
         }
@@ -4503,25 +4522,6 @@ Address JSArray::ArrayJoinConcatToSequentialString(
 
 END_PROHIBIT_SIGN_CONVERSION()
 
-void Oddball::Initialize(Isolate* isolate, DirectHandle<Oddball> oddball,
-                         const char* to_string, DirectHandle<Number> to_number,
-                         const char* type_of, uint8_t kind) {
-  DirectHandle<String> internalized_to_string =
-      isolate->factory()->InternalizeUtf8String(to_string);
-  DirectHandle<String> internalized_type_of =
-      isolate->factory()->InternalizeUtf8String(type_of);
-  if (IsHeapNumber(*to_number)) {
-    oddball->set_to_number_raw_as_bits(
-        Cast<HeapNumber>(to_number)->value_as_bits());
-  } else {
-    oddball->set_to_number_raw(Object::NumberValue(*to_number));
-  }
-  oddball->set_to_number(*to_number);
-  oddball->set_to_string(*internalized_to_string);
-  oddball->set_type_of(*internalized_type_of);
-  oddball->set_kind(kind);
-}
-
 
 
 // static
@@ -4547,7 +4547,7 @@ Maybe<bool> JSProxy::SetPrototype(Isolate* isolate, DirectHandle<JSProxy> proxy,
                                   DirectHandle<JSPrototype> value,
                                   bool from_javascript,
                                   ShouldThrow should_throw) {
-  STACK_CHECK(isolate, Nothing<bool>());
+  STACK_CHECK(isolate);
   DirectHandle<Name> trap_name = isolate->factory()->setPrototypeOf_string();
   // 1. Assert: Either Type(V) is Object or Type(V) is Null.
   DCHECK(IsJSReceiver(*value) || IsNull(*value));
@@ -4566,7 +4566,7 @@ Maybe<bool> JSProxy::SetPrototype(Isolate* isolate, DirectHandle<JSProxy> proxy,
   DirectHandle<Object> trap;
   ASSIGN_RETURN_ON_EXCEPTION(
       isolate, trap,
-      Object::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
+      JSReceiver::GetMethod(isolate, Cast<JSReceiver>(handler), trap_name));
   // 7. If trap is undefined, then return target.[[SetPrototypeOf]]().
   if (IsUndefined(*trap)) {
     return JSReceiver::SetPrototype(isolate, target, value, from_javascript,
@@ -4611,7 +4611,7 @@ Maybe<bool> JSProxy::SetPrototype(Isolate* isolate, DirectHandle<JSProxy> proxy,
 
 bool JSArray::SetLengthWouldNormalize(uint32_t new_length) {
   if (!HasFastElements()) return false;
-  uint32_t capacity = elements()->ulength().value();
+  const uint32_t capacity = elements()->length().value();
   uint32_t new_capacity;
   return JSArray::SetLengthWouldNormalize(Isolate::Current()->heap(),
                                           new_length) &&
@@ -4619,50 +4619,9 @@ bool JSArray::SetLengthWouldNormalize(uint32_t new_length) {
                                      &new_capacity);
 }
 
-void AllocationSite::ResetPretenureDecision() {
-  set_pretenure_decision(kUndecided);
-  set_memento_found_count(0);
-  set_memento_create_count(0);
-}
-
-AllocationType AllocationSite::GetAllocationType() const {
-  PretenureDecision mode = pretenure_decision();
-  // Zombie objects "decide" to be untenured.
-  return mode == kTenure ? AllocationType::kOld : AllocationType::kYoung;
-}
-
-bool AllocationSite::IsNested() {
-  DCHECK(v8_flags.trace_track_allocation_sites);
-  Tagged<Object> current = Isolate::Current()->heap()->allocation_sites_list();
-  while (IsAllocationSite(current)) {
-    Tagged<AllocationSiteWithWeakNext> current_site =
-        Cast<AllocationSiteWithWeakNext>(current);
-    if (current_site->nested_site() == this) {
-      return true;
-    }
-    current = current_site->weak_next();
-  }
-  return false;
-}
-
 bool AllocationSite::ShouldTrack(ElementsKind from, ElementsKind to) {
   if (!V8_ALLOCATION_SITE_TRACKING_BOOL) return false;
   return IsMoreGeneralElementsKindTransition(from, to);
-}
-
-const char* AllocationSite::PretenureDecisionName(PretenureDecision decision) {
-  switch (decision) {
-    case kUndecided:
-      return "undecided";
-    case kDontTenure:
-      return "don't tenure";
-    case kMaybeTenure:
-      return "maybe tenure";
-    case kTenure:
-      return "tenure";
-    default:
-      UNREACHABLE();
-  }
 }
 
 bool JSArray::WouldChangeReadOnlyLength(DirectHandle<JSArray> array,
@@ -4683,14 +4642,13 @@ const char* Symbol::PrivateSymbolToName() const {
 }
 
 v8::Promise::PromiseState JSPromise::status() const {
-  int value = flags() & StatusBits::kMask;
+  v8::Promise::PromiseState value = flags().status();
   DCHECK(value == 0 || value == 1 || value == 2);
-  return static_cast<v8::Promise::PromiseState>(value);
+  return value;
 }
 
 void JSPromise::set_status(Promise::PromiseState status) {
-  int value = flags() & ~StatusBits::kMask;
-  set_flags(value | status);
+  set_flags(flags().with_status(status));
 }
 
 // static
@@ -4758,18 +4716,22 @@ static void MoveMessageToPromise(Isolate* isolate,
 }
 
 // static
-Handle<Object> JSPromise::Reject(DirectHandle<JSPromise> promise,
-                                 DirectHandle<Object> reason,
-                                 bool debug_event) {
+MaybeHandle<Object> JSPromise::Reject(DirectHandle<JSPromise> promise,
+                                      DirectHandle<Object> reason,
+                                      bool debug_event) {
   Isolate* const isolate = Isolate::Current();
   DCHECK(
       !reinterpret_cast<v8::Isolate*>(isolate)->GetCurrentContext().IsEmpty());
 
   MoveMessageToPromise(isolate, promise);
 
-  if (debug_event) isolate->debug()->OnPromiseReject(promise, reason);
+  if (debug_event) {
+    isolate->debug()->OnPromiseReject(promise, reason);
+    if (isolate->CheckTerminationAfterCallback()) return kNullMaybeHandle;
+  }
   isolate->RunAllPromiseHooks(PromiseHookType::kResolve, promise,
                               isolate->factory()->undefined_value());
+  if (isolate->CheckTerminationAfterCallback()) return kNullMaybeHandle;
 
   // 1. Assert: The value of promise.[[PromiseState]] is "pending".
   CHECK_EQ(Promise::kPending, promise->status());
@@ -4789,6 +4751,7 @@ Handle<Object> JSPromise::Reject(DirectHandle<JSPromise> promise,
   //    HostPromiseRejectionTracker(promise, "reject").
   if (!promise->has_handler()) {
     isolate->ReportPromiseReject(promise, reason, kPromiseRejectWithNoHandler);
+    if (isolate->CheckTerminationAfterCallback()) return kNullMaybeHandle;
   }
 
   // 8. Return TriggerPromiseReactions(reactions, reason).
@@ -4806,6 +4769,7 @@ MaybeHandle<Object> JSPromise::Resolve(DirectHandle<JSPromise> promise,
 
   isolate->RunPromiseHook(PromiseHookType::kResolve, promise,
                           isolate->factory()->undefined_value());
+  if (isolate->CheckTerminationAfterCallback()) return kNullMaybeHandle;
 
   // 7. If SameValue(resolution, promise) is true, then
   if (promise.is_identical_to(resolution_obj)) {
@@ -5062,19 +5026,19 @@ MaybeHandle<JSPromise> JSPromise::PerformPromiseAll(
     DirectHandle<JSArray> empty_array =
         factory->NewJSArrayWithElements(factory->empty_fixed_array());
     DirectHandle<Object> resolve_args[] = {empty_array};
-    Execution::Call(isolate, capability_resolve, factory->undefined_value(),
-                    base::VectorOf(resolve_args))
-        .ToHandleChecked();
+    RETURN_ON_EXCEPTION(isolate, Execution::Call(isolate, capability_resolve,
+                                                 factory->undefined_value(),
+                                                 base::VectorOf(resolve_args)));
     return capability_promise;
   }
 
   if (length >= static_cast<int>(PropertyArray::HashField::kMax)) {
     DirectHandle<Object> error = factory->NewRangeError(
-        MessageTemplate::kTooManyElementsInPromiseCombinator,
-        factory->NewStringFromAsciiChecked("all"));
-    Execution::Call(isolate, capability_reject, factory->undefined_value(),
-                    base::VectorOf(&error, 1))
-        .ToHandleChecked();
+        MessageTemplate::kTooManyElements,
+        factory->NewStringFromAsciiChecked("Promise.all"));
+    RETURN_ON_EXCEPTION(isolate, Execution::Call(isolate, capability_reject,
+                                                 factory->undefined_value(),
+                                                 base::VectorOf(&error, 1)));
     return capability_promise;
   }
 
@@ -5098,19 +5062,9 @@ MaybeHandle<JSPromise> JSPromise::PerformPromiseAll(
                                                         i + 1);
     DirectHandle<Object> args[] = {resolve_element, capability_reject,
                                    factory->undefined_value()};
-    if (V8_UNLIKELY(Execution::CallBuiltin(isolate,
-                                           isolate->perform_promise_then(),
-                                           promise, base::VectorOf(args))
-                        .is_null())) {
-      CHECK(isolate->has_exception());
-      DirectHandle<Object> reject_args[] = {
-          direct_handle(isolate->exception(), isolate)};
-      isolate->clear_exception();
-      Execution::Call(isolate, capability_reject, factory->undefined_value(),
-                      base::VectorOf(reject_args))
-          .ToHandleChecked();
-      return capability_promise;
-    }
+    RETURN_ON_EXCEPTION(isolate, Execution::CallBuiltin(
+                                     isolate, isolate->perform_promise_then(),
+                                     promise, base::VectorOf(args)));
     // For catch prediction, mark that rejections here are
     // semantically handled by the combined Promise.
     if (isolate->debug()->is_active()) {
@@ -5138,7 +5092,7 @@ void HashTable<Derived, Shape>::IteratePrefix(ObjectVisitor* v) {
 template <typename Derived, typename Shape>
 void HashTable<Derived, Shape>::IterateElements(ObjectVisitor* v) {
   BodyDescriptorBase::IteratePointers(
-      this, kElementsStartOffset, SizeFor(static_cast<int>(ulength().value())),
+      this, kElementsStartOffset, SizeFor(static_cast<int>(length().value())),
       v);
 }
 
@@ -5209,7 +5163,9 @@ Handle<Derived> HashTable<Derived, Shape>::NewInternal(
 }
 
 template <typename Derived, typename Shape>
-void HashTable<Derived, Shape>::Rehash(Tagged<Derived> new_table) {
+template <typename IsolateT>
+void HashTable<Derived, Shape>::Rehash(IsolateT* isolate,
+                                       Tagged<Derived> new_table) {
   DisallowGarbageCollection no_gc;
   WriteBarrierModeScope mode = new_table->GetWriteBarrierMode(no_gc);
 
@@ -5229,7 +5185,7 @@ void HashTable<Derived, Shape>::Rehash(Tagged<Derived> new_table) {
     uint32_t hash = TodoShape::HashForObject(roots, k);
     uint32_t insertion_index =
         EntryToIndex(new_table->FindInsertionEntry(roots, hash));
-    new_table->set_key(insertion_index, get(from_index), *mode);
+    new_table->set_key(isolate, insertion_index, get(from_index), *mode);
     for (int j = 1; j < TodoShape::kEntrySize; j++) {
       new_table->set(insertion_index + j, get(from_index + j), *mode);
     }
@@ -5254,7 +5210,9 @@ InternalIndex HashTable<Derived, Shape>::EntryForProbe(ReadOnlyRoots roots,
 }
 
 template <typename Derived, typename Shape>
-void HashTable<Derived, Shape>::Swap(InternalIndex entry1, InternalIndex entry2,
+template <typename IsolateT>
+void HashTable<Derived, Shape>::Swap(IsolateT* isolate, InternalIndex entry1,
+                                     InternalIndex entry2,
                                      WriteBarrierMode mode) {
   int index1 = EntryToIndex(entry1);
   int index2 = EntryToIndex(entry2);
@@ -5263,18 +5221,19 @@ void HashTable<Derived, Shape>::Swap(InternalIndex entry1, InternalIndex entry2,
   for (int j = 0; j < TodoShape::kEntrySize; j++) {
     temp[j] = get(index1 + j);
   }
-  self->set_key(index1, get(index2), mode);
+  self->set_key(isolate, index1, get(index2), mode);
   for (int j = 1; j < TodoShape::kEntrySize; j++) {
     set(index1 + j, get(index2 + j), mode);
   }
-  self->set_key(index2, temp[0], mode);
+  self->set_key(isolate, index2, temp[0], mode);
   for (int j = 1; j < TodoShape::kEntrySize; j++) {
     set(index2 + j, temp[j], mode);
   }
 }
 
 template <typename Derived, typename Shape>
-void HashTable<Derived, Shape>::Rehash() {
+template <typename IsolateT>
+void HashTable<Derived, Shape>::Rehash(IsolateT* isolate) {
   DisallowGarbageCollection no_gc;
   WriteBarrierModeScope mode = GetWriteBarrierMode(no_gc);
   EarlyReadOnlyRoots roots = ReadOnlyHeap::EarlyGetReadOnlyRoots(this);
@@ -5300,7 +5259,7 @@ void HashTable<Derived, Shape>::Rehash() {
       if (!IsKey(roots, target_key) ||
           EntryForProbe(roots, target_key, probe, target) != target) {
         // Put the current element into the correct position.
-        Swap(current, target, *mode);
+        Swap(isolate, current, target, *mode);
         // The other element will be processed on the next iteration,
         // so don't advance {current} here!
       } else {
@@ -5317,7 +5276,7 @@ void HashTable<Derived, Shape>::Rehash() {
   Derived* self = static_cast<Derived*>(this);
   for (InternalIndex current : InternalIndex::Range(capacity)) {
     if (KeyAt(current) == the_hole) {
-      self->set_key(EntryToIndex(current) + kEntryKeyIndex, undefined,
+      self->set_key(isolate, EntryToIndex(current) + kEntryKeyIndex, undefined,
                     SKIP_WRITE_BARRIER);
     }
   }
@@ -5335,14 +5294,14 @@ HandleType<Derived> HashTable<Derived, Shape>::EnsureCapacity(
   int capacity = table->Capacity();
   int new_nof = table->NumberOfElements() + n;
 
-  bool should_pretenure = allocation == AllocationType::kOld ||
-                          ((capacity > kMinCapacityForPretenure) &&
-                           !HeapLayout::InYoungGeneration(*table));
+  bool use_old_space = allocation == AllocationType::kOld ||
+                       ((capacity > kMinCapacityForOldGrowth) &&
+                        !HeapLayout::InYoungGeneration(*table));
   HandleType<Derived> new_table = HashTable::New(
       isolate, new_nof,
-      should_pretenure ? AllocationType::kOld : AllocationType::kYoung);
+      use_old_space ? AllocationType::kOld : AllocationType::kYoung);
 
-  table->Rehash(*new_table);
+  table->Rehash(isolate, *new_table);
   return new_table;
 }
 
@@ -5358,18 +5317,18 @@ HashTable<Derived, Shape>::TryEnsureCapacity(IsolateT* isolate,
   int capacity = table->Capacity();
   int new_nof = table->NumberOfElements() + n;
 
-  bool should_pretenure = allocation == AllocationType::kOld ||
-                          ((capacity > kMinCapacityForPretenure) &&
-                           !HeapLayout::InYoungGeneration(*table));
+  bool use_old_space = allocation == AllocationType::kOld ||
+                       ((capacity > kMinCapacityForOldGrowth) &&
+                        !HeapLayout::InYoungGeneration(*table));
   HandleType<Derived> new_table;
   if (!HashTable::TryNew(
            isolate, new_nof,
-           should_pretenure ? AllocationType::kOld : AllocationType::kYoung)
+           use_old_space ? AllocationType::kOld : AllocationType::kYoung)
            .To(&new_table)) {
     return {};
   }
 
-  table->Rehash(*new_table);
+  table->Rehash(isolate, *new_table);
   return new_table;
 }
 
@@ -5425,14 +5384,14 @@ HandleType<Derived> HashTable<Derived, Shape>::Shrink(Isolate* isolate,
   if (new_capacity == table->Capacity()) return table;
   DCHECK_GE(new_capacity, Derived::kMinShrinkCapacity);
 
-  bool pretenure = (new_capacity > kMinCapacityForPretenure) &&
-                   !HeapLayout::InYoungGeneration(*table);
-  HandleType<Derived> new_table =
-      HashTable::New(isolate, new_capacity,
-                     pretenure ? AllocationType::kOld : AllocationType::kYoung,
-                     USE_CUSTOM_MINIMUM_CAPACITY);
+  bool use_old_space = (new_capacity > kMinCapacityForOldGrowth) &&
+                       !HeapLayout::InYoungGeneration(*table);
+  HandleType<Derived> new_table = HashTable::New(
+      isolate, new_capacity,
+      use_old_space ? AllocationType::kOld : AllocationType::kYoung,
+      USE_CUSTOM_MINIMUM_CAPACITY);
 
-  table->Rehash(*new_table);
+  table->Rehash(isolate, *new_table);
   return new_table;
 }
 
@@ -5546,7 +5505,7 @@ int BaseNameDictionary<Derived, Shape>::NextEnumerationIndex(
     // If not, we generate new indices for the properties.
     DirectHandle<FixedArray> iteration_order =
         IterationIndices(isolate, dictionary);
-    uint32_t length = iteration_order->ulength().value();
+    const uint32_t length = iteration_order->length().value();
     DCHECK_LE(length, dictionary->NumberOfElements());
 
     // Iterate over the dictionary using the enumeration order and update
@@ -5676,8 +5635,7 @@ HandleType<Derived>::MaybeType BaseNameDictionary<Derived, Shape>::Add(
 }
 
 template <typename Derived, typename Shape>
-template <typename IsolateT, template <typename> typename HandleType,
-          AllocationType key_allocation>
+template <typename IsolateT, template <typename> typename HandleType>
   requires(std::is_convertible_v<HandleType<Derived>, DirectHandle<Derived>>)
 HandleType<Derived> Dictionary<Derived, Shape>::Add(
     IsolateT* isolate, HandleType<Derived> dictionary, Key key,
@@ -5691,8 +5649,7 @@ HandleType<Derived> Dictionary<Derived, Shape>::Add(
   dictionary = Derived::EnsureCapacity(isolate, dictionary);
 
   // Compute the key object.
-  DirectHandle<Object> k =
-      TodoShape::template AsHandle<key_allocation>(isolate, key);
+  DirectHandle<Object> k = TodoShape::AsHandle(isolate, key);
 
   InternalIndex entry = dictionary->FindInsertionEntry(roots, hash);
   dictionary->SetEntry(entry, *k, *value, details);
@@ -5704,8 +5661,7 @@ HandleType<Derived> Dictionary<Derived, Shape>::Add(
 }
 
 template <typename Derived, typename Shape>
-template <typename IsolateT, template <typename> typename HandleType,
-          AllocationType key_allocation>
+template <typename IsolateT, template <typename> typename HandleType>
   requires(std::is_convertible_v<HandleType<Derived>, DirectHandle<Derived>>)
 void Dictionary<Derived, Shape>::UncheckedAdd(IsolateT* isolate,
                                               HandleType<Derived> dictionary,
@@ -5719,8 +5675,7 @@ void Dictionary<Derived, Shape>::UncheckedAdd(IsolateT* isolate,
   DCHECK(dictionary->HasSufficientCapacityToAdd(1));
 
   // Compute the key object.
-  DirectHandle<Object> k =
-      TodoShape::template AsHandle<key_allocation>(isolate, key);
+  DirectHandle<Object> k = TodoShape::AsHandle(isolate, key);
 
   InternalIndex entry = dictionary->FindInsertionEntry(roots, hash);
   dictionary->SetEntry(entry, *k, *value, details);
@@ -5816,7 +5771,7 @@ void NumberDictionary::CopyValuesTo(Tagged<FixedArray> elements) {
       elements->set(pos++, this->ValueAt(i), *mode);
     }
   }
-  DCHECK_EQ(pos, elements->ulength().value());
+  DCHECK_EQ(pos, elements->length().value());
 }
 
 template <typename Derived, typename Shape>
@@ -5886,7 +5841,7 @@ template <typename Derived, typename Shape>
 void ObjectHashTableBase<Derived, Shape>::FillEntriesWithHoles(
     DirectHandle<Derived> table) {
   auto roots = GetReadOnlyRoots();
-  uint32_t length = table->ulength().value();
+  const uint32_t length = table->length().value();
   for (uint32_t i = Derived::EntryToIndex(InternalIndex(0)); i < length; i++) {
     table->set_the_hole(roots, i);
   }
@@ -5976,7 +5931,7 @@ void RehashObjectHashTableAndGCIfNeeded(Isolate* isolate, HandleType<T> table) {
   // Rehash if more than 33% of the entries are deleted entries.
   // TODO(verwaest): Consider to shrink the fixed array in place.
   if ((table->NumberOfDeletedElements() << 1) > table->NumberOfElements()) {
-    table->Rehash();
+    table->Rehash(isolate);
   }
   // If we're out of luck, we didn't get a GC recently, and so rehashing
   // isn't enough to avoid a crash.
@@ -5988,7 +5943,7 @@ void RehashObjectHashTableAndGCIfNeeded(Isolate* isolate, HandleType<T> table) {
         isolate->heap()->CollectAllGarbage(
             GCFlag::kNoFlags, GarbageCollectionReason::kFullHashtable);
       }
-      table->Rehash();
+      table->Rehash(isolate);
     }
   }
 }
@@ -6015,7 +5970,8 @@ Handle<Derived> ObjectHashTableBase<Derived, Shape>::Put(
 
   // Check whether the hash table should be extended.
   table = Derived::EnsureCapacity(isolate, table);
-  table->AddEntry(table->FindInsertionEntry(isolate, hash), *key, *value);
+  table->AddEntry(isolate, table->FindInsertionEntry(isolate, hash), *key,
+                  *value);
   return table;
 }
 
@@ -6053,11 +6009,12 @@ Handle<Derived> ObjectHashTableBase<Derived, Shape>::Remove(
 }
 
 template <typename Derived, typename Shape>
-void ObjectHashTableBase<Derived, Shape>::AddEntry(InternalIndex entry,
+void ObjectHashTableBase<Derived, Shape>::AddEntry(Isolate* isolate,
+                                                   InternalIndex entry,
                                                    Tagged<Object> key,
                                                    Tagged<Object> value) {
   Derived* self = static_cast<Derived*>(this);
-  self->set_key(Derived::EntryToIndex(entry), key);
+  self->set_key(isolate, Derived::EntryToIndex(entry), key);
   self->set(Derived::EntryToValueIndex(entry), value);
   self->ElementAdded();
 }
@@ -6284,14 +6241,42 @@ void PropertyCell::ClearAndInvalidate(Isolate* isolate) {
 }
 
 // static
+void PropertyCell::InvalidateCachedPropertyIfNeeded(
+    Isolate* isolate, DirectHandle<GlobalDictionary> dictionary,
+    PropertyDetails original_details, DirectHandle<Object> original_value) {
+  if (original_details.kind() != PropertyKind::kAccessor) return;
+  Tagged<AccessorPair> accessor_pair;
+  if (!TryCast<AccessorPair>(*original_value, &accessor_pair)) return;
+  std::optional<Tagged<Name>> maybe_cached_name =
+      FunctionTemplateInfo::TryGetCachedPropertyName(isolate,
+                                                     accessor_pair->getter());
+  if (!maybe_cached_name.has_value()) return;
+  InternalIndex cached_entry = dictionary->FindEntry(
+      isolate, direct_handle(*maybe_cached_name, isolate));
+  if (cached_entry.is_not_found()) return;
+  DirectHandle<PropertyCell> cached_cell(dictionary->CellAt(cached_entry),
+                                         isolate);
+  if (IsPropertyCellHole(cached_cell->value())) return;
+  if (cached_cell->property_details().kind() != PropertyKind::kData) return;
+  Handle<PropertyCell> new_cached_cell = isolate->factory()->NewPropertyCell(
+      direct_handle(cached_cell->name(), isolate),
+      cached_cell->property_details(),
+      direct_handle(cached_cell->value(), isolate));
+  dictionary->ValueAtPut(cached_entry, *new_cached_cell);
+  cached_cell->ClearAndInvalidate(isolate);
+}
+
+// static
 Handle<PropertyCell> PropertyCell::InvalidateAndReplaceEntry(
     Isolate* isolate, DirectHandle<GlobalDictionary> dictionary,
     InternalIndex entry, PropertyDetails new_details,
     DirectHandle<Object> new_value) {
   DirectHandle<PropertyCell> cell(dictionary->CellAt(entry), isolate);
   DirectHandle<Name> name(cell->name(), isolate);
-  DCHECK(cell->property_details().IsConfigurable());
-  DCHECK(!IsAnyHole(cell->value()));
+  PropertyDetails original_details = cell->property_details();
+  DirectHandle<Object> original_value(cell->value(), isolate);
+  DCHECK(original_details.IsConfigurable());
+  DCHECK(!IsAnyHole(*original_value));
 
   // Swap with a new property cell.
   Handle<PropertyCell> new_cell =
@@ -6299,6 +6284,8 @@ Handle<PropertyCell> PropertyCell::InvalidateAndReplaceEntry(
   dictionary->ValueAtPut(entry, *new_cell);
 
   cell->ClearAndInvalidate(isolate);
+  InvalidateCachedPropertyIfNeeded(isolate, dictionary, original_details,
+                                   original_value);
   return new_cell;
 }
 
@@ -6373,6 +6360,7 @@ Handle<PropertyCell> PropertyCell::PrepareForAndSetValue(
     cell = PropertyCell::InvalidateAndReplaceEntry(isolate, dictionary, entry,
                                                    details, value);
   } else {
+    DirectHandle<Object> original_value(cell->value(), isolate);
     cell->Transition(details, value);
     // Deopt when transitioning from a constant type or when making a writable
     // property read-only. Making a read-only property writable again is not
@@ -6384,6 +6372,8 @@ Handle<PropertyCell> PropertyCell::PrepareForAndSetValue(
       DependentCode::DeoptimizeDependencyGroups(
           isolate, *cell, DependentCode::kPropertyCellChangedGroup);
     }
+    InvalidateCachedPropertyIfNeeded(isolate, dictionary, original_details,
+                                     original_value);
   }
   return cell;
 }
@@ -6397,6 +6387,14 @@ void PropertyCell::InvalidateProtector(Isolate* isolate) {
     DependentCode::DeoptimizeDependencyGroups(
         isolate, Tagged<PropertyCell>(this),
         DependentCode::kPropertyCellChangedGroup);
+  }
+}
+
+void PropertyCell::ResetProtectorForReprl() {
+  if (value() != Smi::FromInt(Protectors::kProtectorValid)) {
+    DCHECK_EQ(value(), Smi::FromInt(Protectors::kProtectorInvalid));
+    set_value(Smi::FromInt(Protectors::kProtectorValid), kReleaseStore,
+              SKIP_WRITE_BARRIER);
   }
 }
 
@@ -6446,27 +6444,21 @@ bool PropertyCell::CanTransitionTo(PropertyDetails new_details,
 }
 #endif  // DEBUG
 
-int JSGeneratorObject::code_offset() const {
-  DCHECK(IsSmi(input_or_debug_pos()));
-  int code_offset = Smi::ToInt(input_or_debug_pos());
-
-  // The stored bytecode offset is relative to a different base than what
-  // is used in the source position table, hence the subtraction.
-  code_offset -= BytecodeArray::kHeaderSize - kHeapObjectTag;
-  return code_offset;
+int JSGeneratorObject::code_offset(Tagged<BytecodeArray> bytecode) const {
+  int suspend_id = continuation();
+  // Checks is_suspended() without loading continuation() a second time.
+  CHECK_GE(suspend_id, 0);
+  return interpreter::BytecodeArrayIterator::GetGeneratorResumeOffset(
+      bytecode, suspend_id);
 }
 
-int JSGeneratorObject::source_position() const {
-  CHECK(is_suspended());
-  DCHECK(function()->shared()->HasBytecodeArray());
-  Isolate* isolate = Isolate::Current();
-  DCHECK(function()
-             ->shared()
-             ->GetBytecodeArray(isolate)
-             ->HasSourcePositionTable());
-  Tagged<BytecodeArray> bytecode =
-      function()->shared()->GetBytecodeArray(isolate);
-  return bytecode->SourcePosition(code_offset());
+int JSGeneratorObject::source_position(Isolate* isolate) const {
+  DisallowGarbageCollection no_gc;
+  Tagged<SharedFunctionInfo> shared = function()->shared();
+  DCHECK(shared->HasBytecodeArray());
+  Tagged<BytecodeArray> bytecode = shared->GetBytecodeArray(isolate);
+  DCHECK(bytecode->HasSourcePositionTable());
+  return bytecode->SourcePosition(code_offset(bytecode));
 }
 
 // static
@@ -6595,6 +6587,11 @@ bool MapWord::IsMapOrForwarded(Tagged<Map> map) {
 #define EXTERN_DEFINE_HASH_TABLE(DERIVED, SHAPE)                               \
   template class EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)                     \
       HashTable<DERIVED, SHAPE>;                                               \
+                                                                               \
+  template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE) void                      \
+  HashTable<DERIVED, SHAPE>::Rehash(Isolate*);                                 \
+  template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE) void                      \
+  HashTable<DERIVED, SHAPE>::Rehash(LocalIsolate*);                            \
                                                                                \
   template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE) MaybeHandle<DERIVED>      \
   HashTable<DERIVED, SHAPE>::TryNew(Isolate*, uint32_t, AllocationType,        \
@@ -6740,18 +6737,6 @@ EXTERN_DEFINE_MULTI_OBJECT_BASE_HASH_TABLE(ObjectTwoHashTable, 2)
 EXTERN_DEFINE_DICTIONARY(SimpleNumberDictionary, SimpleNumberDictionaryShape)
 EXTERN_DEFINE_DICTIONARY(NumberDictionary, NumberDictionaryShape)
 EXTERN_DEFINE_DICTIONARY(SimpleNameDictionary, SimpleNameDictionaryShape)
-
-template V8_EXPORT_PRIVATE void
-Dictionary<NumberDictionary, NumberDictionaryShape>::UncheckedAdd<
-    Isolate, Handle, AllocationType::kSharedOld>(Isolate*,
-                                                 Handle<NumberDictionary>,
-                                                 uint32_t, DirectHandle<Object>,
-                                                 PropertyDetails);
-template V8_EXPORT_PRIVATE void
-Dictionary<NumberDictionary, NumberDictionaryShape>::UncheckedAdd<
-    Isolate, DirectHandle, AllocationType::kSharedOld>(
-    Isolate*, DirectHandle<NumberDictionary>, uint32_t, DirectHandle<Object>,
-    PropertyDetails);
 
 EXTERN_DEFINE_BASE_NAME_DICTIONARY(NameDictionary, NameDictionaryShape)
 template V8_EXPORT_PRIVATE Handle<NameDictionary> NameDictionary::New(

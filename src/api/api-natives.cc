@@ -189,12 +189,12 @@ MaybeHandle<JSObject> ConfigureInstance(Isolate* isolate, Handle<JSObject> obj,
   AccessCheckDisableScope access_check_scope(isolate, obj);
 
   // Walk the inheritance chain and copy all accessors to current object.
-  int max_number_of_properties = 0;
+  uint32_t max_number_of_properties = 0;
   Tagged<TemplateInfoT> info = *data;
   while (!info.is_null()) {
     Tagged<Object> props = info->property_accessors();
     if (!IsUndefined(props)) {
-      max_number_of_properties += Cast<ArrayList>(props)->length();
+      max_number_of_properties += Cast<ArrayList>(props)->length().value();
     }
     info = info->GetParent(isolate);
   }
@@ -240,11 +240,11 @@ MaybeHandle<JSObject> ConfigureInstance(Isolate* isolate, Handle<JSObject> obj,
   //  - <name, intrinsic marker, property details, property value>
   //    (intrinsic data property).
   // See ApiNatives::AddDataProperty()/AddAccessorProperty() for details.
-  int properties_length = properties->length();
+  const uint32_t properties_length = properties->length().value();
   if (properties_length == 0) return obj;
 
   int properties_count = 0;
-  for (int i = 0; i < properties_length;) {
+  for (uint32_t i = 0; i < properties_length;) {
     auto name = direct_handle(Cast<Name>(properties->get(i++)), isolate);
     Tagged<Object> bit = properties->get(i++);
     if (IsSmi(bit)) {
@@ -400,12 +400,12 @@ MaybeHandle<JSFunction> InstantiateFunction(
   RCS_SCOPE(isolate, RuntimeCallCounterId::kInstantiateFunction);
   bool should_cache = info->is_cacheable();
   if (should_cache) {
-    Handle<JSObject> result;
-    if (TemplateInfo::ProbeInstantiationsCache<JSObject>(
+    Handle<JSFunction> result;
+    if (TemplateInfo::ProbeInstantiationsCache<JSFunction>(
             isolate, native_context, info,
             TemplateInfo::CachingMode::kUnlimited)
             .ToHandle(&result)) {
-      return Cast<JSFunction>(result);
+      return result;
     }
   }
   DirectHandle<Object> prototype;
@@ -639,8 +639,7 @@ Handle<JSFunction> ApiNatives::CreateApiFunction(
   DCHECK(result->has_prototype_slot());
 
   if (obj->read_only_prototype()) {
-    result->set_map(isolate,
-                    *isolate->sloppy_function_with_readonly_prototype_map());
+    result->set_map(isolate, *isolate->function_with_readonly_prototype_map());
   }
 
   if (IsTheHole(*prototype)) {
@@ -691,7 +690,18 @@ Handle<JSFunction> ApiNatives::CreateApiFunction(
       map->set_indexed_interceptor(info);
       if (v8_flags.fast_api_iterable_to_list &&
           info->has_indexed_iterable_to_list()) {
-        map->set_supports_fast_iterable_to_list(true);
+        bool is_valid =
+            !obj->needs_access_check() &&
+            IsObjectTemplateInfo(obj->GetPrototypeTemplate()) &&
+            IsArrayList(Cast<ObjectTemplateInfo>(obj->GetPrototypeTemplate())
+                            ->property_list());
+        DCHECK(!obj->needs_access_check());
+        DCHECK(IsObjectTemplateInfo(obj->GetPrototypeTemplate()));
+        DCHECK(IsArrayList(Cast<ObjectTemplateInfo>(obj->GetPrototypeTemplate())
+                               ->property_list()));
+        if (is_valid) {
+          map->set_supports_fast_iterable_to_list(true);
+        }
       }
     } else {
       map->set_indexed_interceptor(
@@ -733,12 +743,6 @@ Handle<JSFunction> ApiNatives::CreateApiFunction(
   if (immutable_proto) map->set_is_immutable_proto(true);
 
   JSFunction::SetInitialMap(isolate, result, map, Cast<JSObject>(prototype));
-  if (map->supports_fast_iterable_to_list()) {
-    // %CheckFastIterableToListPrototype() relies on the constness tracking
-    // which requires the prototype to be in fast mode.
-    DirectHandle<Map> proto_map(Cast<JSObject>(prototype)->map(), isolate);
-    Map::SetShouldBeFastPrototypeMap(proto_map, true, isolate);
-  }
 
   return result;
 }

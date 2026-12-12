@@ -28,17 +28,18 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
   switch (instr->arch_opcode()) {
     case kArm64Ldr:
     case kArm64Ldrb:
-    case kArm64LdrD:
     case kArm64Ldrh:
-    case kArm64LdrS:
-    case kArm64LdrH:
     case kArm64Ldrsb:
     case kArm64LdrsbW:
     case kArm64Ldrsh:
     case kArm64LdrshW:
     case kArm64Ldrsw:
     case kArm64LdrW:
-    case kArm64LdrQ:
+    case kArm64LdrVb:
+    case kArm64LdrVh:
+    case kArm64LdrVs:
+    case kArm64LdrVd:
+    case kArm64LdrVq:
     case kArm64LdrDecompressTaggedSigned:
     case kArm64LdrDecompressTagged:
     case kArm64LdrDecompressProtected:
@@ -56,22 +57,25 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
       return ArchInstResource::kLoad;
 #endif  // V8_ENABLE_SIMD128
 
+    case kArm64ClaimPoke:
+    case kArm64ClaimPokePair:
     case kArm64Poke:
     case kArm64PokePair:
     case kArm64Str:
     case kArm64StrPair:
     case kArm64Strb:
-    case kArm64StrD:
     case kArm64Strh:
-    case kArm64StrQ:
-    case kArm64StrS:
-    case kArm64StrH:
     case kArm64StrW:
+    case kArm64StrVb:
+    case kArm64StrVh:
+    case kArm64StrVs:
+    case kArm64StrVd:
+    case kArm64StrVq:
     case kArm64StrWPair:
     case kArm64StrCompressTagged:
     case kArm64Word64AtomicStoreWord64:
     case kArm64StlrCompressTagged:
-    case kArm64StrIndirectPointer:
+    case kArm64StrTrustedPointer:
     case kArm64StrEncodeSandboxedPointer:
     case kArm64DmbIsh:
     case kArm64DsbIsb:
@@ -137,8 +141,9 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
     case kArm64S128LowUnzipRight:
     case kArm64Ssra:
     case kArm64Usra:
-    case kArm64S32x4Shuffle:
-    case kArm64I8x16Swizzle:
+    case kArm64Shadd:
+    case kArm64Uhadd:
+    case kArm64S128Tbl1:
     case kArm64I8x16Shuffle:
     case kArm64S128Extract:
     case kArm64S128MoveLane:
@@ -149,10 +154,18 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
     case kArm64Sqxtn2:
     case kArm64Sqxtun:
     case kArm64Sqxtun2:
+    case kArm64Addhn:
+    case kArm64Addhn2:
+    case kArm64Subhn:
+    case kArm64Subhn2:
     case kArm64Sxtl:
     case kArm64Sxtl2:
     case kArm64Uxtl:
     case kArm64Uxtl2:
+    case kArm64Sshll:
+    case kArm64Sshll2:
+    case kArm64Ushll:
+    case kArm64Ushll2:
     case kArm64FSplat:
     case kArm64FAbs:
     case kArm64FSqrt:
@@ -166,6 +179,7 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
     case kArm64IReplaceLane:
     case kArm64IShl:
     case kArm64IShll:
+    case kArm64IShll2:
     case kArm64IShrS:
     case kArm64IShrU:
     case kArm64SShl:
@@ -174,6 +188,7 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
     case kArm64I32x4UConvertF32x4:
     case kArm64I32x4BitMask:
     case kArm64I32x4DotI8x16AddS:
+    case kArm64I32x4DotI8x16AddU:
     case kArm64IAddv:
     case kArm64IAddp:
     case kArm64IAddpScalar:
@@ -392,6 +407,8 @@ ArchInstResource InstructionScheduler::GetInstructionResource(
     case kArm64Float32RoundTiesEven:
     case kArm64Float64RoundTiesEven:
     case kArm64Float64SilenceNaN:
+    case kArm64Float16ToFloat32:
+    case kArm64Float32ToFloat16:
     case kArm64Float32ToFloat64:
     case kArm64Float64ToFloat32:
     case kArm64Float64ToFloat16RawBits:
@@ -556,6 +573,8 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64Float32RoundTiesEven:
     case kArm64Float32RoundTruncate:
     case kArm64Float32RoundUp:
+    case kArm64Float16ToFloat32:
+    case kArm64Float32ToFloat16:
     case kArm64Float32ToFloat64:
     case kArm64Float64ToFloat32:
     case kArm64Float64ToFloat16RawBits:
@@ -580,7 +599,6 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64Float64ExtractHighWord32:
     case kArm64Float64InsertLowWord32:
     case kArm64Float64InsertHighWord32:
-    case kArm64Float64Mod:
     case kArm64Float64MoveU64:
     case kArm64Float64Move:
     case kArm64U64MoveFloat64:
@@ -654,6 +672,7 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64Mla:
     case kArm64Mls:
     case kArm64IShll:
+    case kArm64IShll2:
     case kArm64IShl:
     case kArm64IShrS:
     case kArm64IShrU:
@@ -666,13 +685,22 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64Sqxtn2:
     case kArm64Sqxtun:
     case kArm64Sqxtun2:
+    case kArm64Addhn:
+    case kArm64Addhn2:
+    case kArm64Subhn:
+    case kArm64Subhn2:
     case kArm64Sxtl:
     case kArm64Sxtl2:
     case kArm64Uxtl:
     case kArm64Uxtl2:
+    case kArm64Sshll:
+    case kArm64Sshll2:
+    case kArm64Ushll:
+    case kArm64Ushll2:
     case kArm64I32x4UConvertF32x4:
     case kArm64I32x4BitMask:
     case kArm64I32x4DotI8x16AddS:
+    case kArm64I32x4DotI8x16AddU:
     case kArm64IAddv:
     case kArm64IAddp:
     case kArm64IAddpScalar:
@@ -708,10 +736,11 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64S128LowUnzipRight:
     case kArm64Ssra:
     case kArm64Usra:
+    case kArm64Shadd:
+    case kArm64Uhadd:
     case kArm64S128MoveLane:
     case kArm64S128MoveReg:
-    case kArm64S32x4Shuffle:
-    case kArm64I8x16Swizzle:
+    case kArm64S128Tbl1:
     case kArm64I8x16Shuffle:
     case kArm64S128Extract:
     case kArm64S128ExtractNarrow:
@@ -746,19 +775,20 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64CompareAndBranch:
       return kNoOpcodeFlags;
 
-    case kArm64LdrH:
-    case kArm64LdrS:
-    case kArm64LdrD:
-    case kArm64LdrQ:
+    case kArm64Ldr:
     case kArm64Ldrb:
+    case kArm64Ldrh:
     case kArm64Ldrsb:
     case kArm64LdrsbW:
-    case kArm64Ldrh:
     case kArm64Ldrsh:
     case kArm64LdrshW:
     case kArm64Ldrsw:
     case kArm64LdrW:
-    case kArm64Ldr:
+    case kArm64LdrVb:
+    case kArm64LdrVh:
+    case kArm64LdrVs:
+    case kArm64LdrVd:
+    case kArm64LdrVq:
     case kArm64LdrDecompressTaggedSigned:
     case kArm64LdrDecompressTagged:
     case kArm64LdrDecompressProtected:
@@ -774,12 +804,15 @@ int InstructionScheduler::GetTargetInstructionFlags(
       return kIsLoadOperation;
 
     case kArm64Claim:
+    case kArm64ClaimPoke:
+    case kArm64ClaimPokePair:
     case kArm64Poke:
     case kArm64PokePair:
-    case kArm64StrH:
-    case kArm64StrS:
-    case kArm64StrD:
-    case kArm64StrQ:
+    case kArm64StrVb:
+    case kArm64StrVh:
+    case kArm64StrVs:
+    case kArm64StrVd:
+    case kArm64StrVq:
     case kArm64Strb:
     case kArm64Strh:
     case kArm64StrW:
@@ -788,10 +821,11 @@ int InstructionScheduler::GetTargetInstructionFlags(
     case kArm64StrPair:
     case kArm64StrCompressTagged:
     case kArm64StlrCompressTagged:
-    case kArm64StrIndirectPointer:
+    case kArm64StrTrustedPointer:
     case kArm64StrEncodeSandboxedPointer:
     case kArm64DmbIsh:
     case kArm64DsbIsb:
+    case kArm64Float64Mod:
 #if V8_ENABLE_WEBASSEMBLY
     case kArm64Cpy:
     case kArm64Set:
@@ -838,7 +872,6 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
   constexpr int kScalarFPConversionLatency = 4;
   constexpr int kCheckedScalarFPConversionLatency = 6;
   constexpr int kVeryLongScalarFPLatency = 12;
-  constexpr int kScalarFPLoadLatency = 4;
 
 #ifdef V8_ENABLE_SIMD128
   constexpr int kDefaultSimdLatency = 2;
@@ -927,6 +960,8 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64Float32RoundTiesEven:
     case kArm64Float64RoundTiesEven:
     case kArm64Float64SilenceNaN:
+    case kArm64Float16ToFloat32:
+    case kArm64Float32ToFloat16:
     case kArm64Float32ToFloat64:
     case kArm64Float64ToFloat32:
     case kArm64Float64ExtractLowWord32:
@@ -1003,13 +1038,23 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64S128LowUnzipRight:
     case kArm64Ssra:
     case kArm64Usra:
+    case kArm64Shadd:
+    case kArm64Uhadd:
     case kArm64S128ExtractNarrow:
     case kArm64S128MoveLane:
     case kArm64S128MoveReg:
+    case kArm64Addhn:
+    case kArm64Addhn2:
+    case kArm64Subhn:
+    case kArm64Subhn2:
     case kArm64Sxtl:
     case kArm64Sxtl2:
     case kArm64Uxtl:
     case kArm64Uxtl2:
+    case kArm64Sshll:
+    case kArm64Sshll2:
+    case kArm64Ushll:
+    case kArm64Ushll2:
     case kArm64FSplat:
     case kArm64FAbs:
     case kArm64FNeg:
@@ -1018,6 +1063,7 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64INeg:
     case kArm64IShl:
     case kArm64IShll:
+    case kArm64IShll2:
     case kArm64IShrS:
     case kArm64IShrU:
     case kArm64SShl:
@@ -1070,6 +1116,7 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64Bcax:
     case kArm64Eor3:
     case kArm64Xar:
+    case kArm64S128Tbl1:
       return kDefaultSimdLatency;
 
     // pmin/pmax lower to compare plus bitselect.
@@ -1099,6 +1146,7 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64Mla:
     case kArm64Mls:
     case kArm64I32x4DotI8x16AddS:
+    case kArm64I32x4DotI8x16AddU:
       return kSimdMultiplyLatency;
 
     case kArm64IAddv:
@@ -1146,8 +1194,6 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64F16x8DemoteF64x2Zero:
     case kArm64I32x4BitMask:
     case kArm64I64x2BitMask:
-    case kArm64I8x16Swizzle:
-    case kArm64S32x4Shuffle:
     case kArm64I8x16Shuffle:
       return kLongSimdLatency;
 
@@ -1167,15 +1213,15 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
       return kSimdLoadLatency + 3;
 #endif  // V8_ENABLE_SIMD128
 
+    case kArm64Ldr:
     case kArm64Ldrb:
+    case kArm64Ldrh:
     case kArm64Ldrsb:
     case kArm64LdrsbW:
-    case kArm64Ldrh:
     case kArm64Ldrsh:
     case kArm64LdrshW:
     case kArm64Ldrsw:
     case kArm64LdrW:
-    case kArm64Ldr:
     case kArm64LdrDecompressTaggedSigned:
     case kArm64LdrDecompressTagged:
     case kArm64LdrDecompressProtected:
@@ -1185,12 +1231,11 @@ int InstructionScheduler::GetInstructionLatency(const Instruction* instr) {
     case kArm64Peek:
       return kScalarLoadLatency;
 
-    case kArm64LdrH:
-    case kArm64LdrS:
-    case kArm64LdrD:
-      return kScalarFPLoadLatency;
-
-    case kArm64LdrQ:
+    case kArm64LdrVb:
+    case kArm64LdrVh:
+    case kArm64LdrVs:
+    case kArm64LdrVd:
+    case kArm64LdrVq:
       return kSimdLoadLatency;
 
     default:

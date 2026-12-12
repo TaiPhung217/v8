@@ -13,10 +13,10 @@
 #include "src/base/macros.h"
 #include "src/base/platform/mutex.h"
 #include "src/base/strong-alias.h"
+#include "src/base/synchronization-point-support.h"
 #include "src/builtins/builtins.h"
 #include "src/codegen/optimized-compilation-info.h"
 #include "src/common/globals.h"
-#include "src/common/synchronization-point-support.h"
 #include "src/handles/handles-inl.h"
 #include "src/heap/heap-write-barrier-inl.h"
 #include "src/objects/abstract-code.h"
@@ -31,6 +31,7 @@
 #include "src/objects/oddball-predicates-inl.h"
 #include "src/objects/scope-info-inl.h"
 #include "src/objects/script-inl.h"
+#include "src/objects/slots-inl.h"
 #include "src/objects/string.h"
 #include "src/objects/templates-inl.h"
 
@@ -42,6 +43,18 @@
 #include "src/objects/object-macros.h"
 
 namespace v8::internal {
+
+PreparseData::PreparseData(const AllocationWitness& witness, int data_length,
+                           int children_length)
+    : HeapObject(witness.roots().preparse_data_map()),
+      data_length_(data_length),
+      children_length_(children_length) {
+  DCHECK_LE(0, data_length);
+  DCHECK_LE(0, children_length);
+  MemsetTagged(ObjectSlot(children()), witness.roots().null_value(),
+               children_length);
+  clear_padding();
+}
 
 // static
 int PreparseData::SizeFor(int data_length, int children_length) {
@@ -202,9 +215,9 @@ bool SharedFunctionInfo::HasUnpublishedTrustedData(
 
 bool SharedFunctionInfo::HasUntrustedData() const { return !HasTrustedData(); }
 
-template <typename T, IndirectPointerTagRange tag_range>
+template <typename T, TrustedPointerTagRange tag_range>
 Tagged<T> SharedFunctionInfo::GetTrustedData(IsolateForSandbox isolate) const {
-  static_assert(tag_range != kAllIndirectPointerTags);
+  static_assert(tag_range != kAllTrustedPointerTags);
   return Cast<T>(TrustedPointerField::ReadTrustedPointerField<tag_range>(
       Tagged<HeapObject>(this),
       offsetof(SharedFunctionInfo, trusted_function_data_), isolate,
@@ -278,11 +291,17 @@ void SharedFunctionInfo::set_expected_nof_properties(uint8_t value) {
 }
 int32_t SharedFunctionInfo::unique_id() const { return unique_id_; }
 void SharedFunctionInfo::set_unique_id(int32_t value) { unique_id_ = value; }
-uint16_t SharedFunctionInfo::feedback_slot() const {
-  return feedback_slot_.load(std::memory_order_relaxed);
+bool SharedFunctionInfo::has_feedback_slot() const {
+  return feedback_slot_ != kNoFeedbackSlot;
 }
-void SharedFunctionInfo::set_feedback_slot(uint16_t value) {
-  feedback_slot_.store(value, std::memory_order_relaxed);
+uint16_t SharedFunctionInfo::feedback_slot() const {
+  CHECK(has_feedback_slot());
+  return feedback_slot_ - 1;
+}
+void SharedFunctionInfo::set_feedback_slot(int slot) {
+  DCHECK(!has_feedback_slot());
+  DCHECK(base::IsInRange(slot, 0, kMaxFeedbackSlot));
+  feedback_slot_ = static_cast<uint16_t>(slot + 1);
 }
 
 uint16_t SharedFunctionInfo::internal_formal_parameter_count_with_receiver()
@@ -330,11 +349,11 @@ void SharedFunctionInfo::set_raw_function_token_offset(uint16_t value) {
   set_function_token_offset(value);
 }
 
-int32_t SharedFunctionInfo::flags(RelaxedLoadTag) const {
-  return static_cast<int32_t>(flags_.load(std::memory_order_relaxed));
+SharedFunctionInfo::Flags SharedFunctionInfo::flags(RelaxedLoadTag) const {
+  return flags_.load(std::memory_order_relaxed);
 }
-void SharedFunctionInfo::set_flags(int32_t value, RelaxedStoreTag) {
-  flags_.store(static_cast<uint32_t>(value), std::memory_order_relaxed);
+void SharedFunctionInfo::set_flags(Flags value, RelaxedStoreTag) {
+  flags_.store(value, std::memory_order_relaxed);
 }
 int32_t SharedFunctionInfo::function_literal_id(RelaxedLoadTag) const {
   return function_literal_id_.load(std::memory_order_relaxed);
@@ -343,15 +362,17 @@ void SharedFunctionInfo::set_function_literal_id(int32_t value,
                                                  RelaxedStoreTag) {
   function_literal_id_.store(value, std::memory_order_relaxed);
 }
-int32_t SharedFunctionInfo::relaxed_flags() const {
+SharedFunctionInfo::Flags SharedFunctionInfo::relaxed_flags() const {
   return flags(kRelaxedLoad);
 }
-void SharedFunctionInfo::set_relaxed_flags(int32_t flags) {
+void SharedFunctionInfo::set_relaxed_flags(Flags flags) {
   return set_flags(flags, kRelaxedStore);
 }
 
-uint8_t SharedFunctionInfo::flags2() const { return flags2_; }
-void SharedFunctionInfo::set_flags2(uint8_t value) { flags2_ = value; }
+SharedFunctionInfo::Flags2 SharedFunctionInfo::flags2() const {
+  return flags2_;
+}
+void SharedFunctionInfo::set_flags2(Flags2 value) { flags2_ = value; }
 
 bool SharedFunctionInfo::HasSharedName() const {
   Tagged<Object> value = name_or_scope_info(kAcquireLoad);
@@ -362,14 +383,9 @@ bool SharedFunctionInfo::HasSharedName() const {
 }
 
 Tagged<String> SharedFunctionInfo::Name() const {
-  if (!HasSharedName()) return GetReadOnlyRoots().empty_string();
   Tagged<Object> value = name_or_scope_info(kAcquireLoad);
-  if (IsScopeInfo(value)) {
-    if (Cast<ScopeInfo>(value)->HasFunctionName()) {
-      return Cast<String>(Cast<ScopeInfo>(value)->FunctionName());
-    }
-    return GetReadOnlyRoots().empty_string();
-  }
+  if (IsScopeInfo(value)) value = Cast<ScopeInfo>(value)->FunctionName();
+  if (value == kNoSharedNameSentinel) return GetReadOnlyRoots().empty_string();
   return Cast<String>(value);
 }
 
@@ -465,52 +481,55 @@ SharedFunctionInfo::Inlineability SharedFunctionInfo::GetInlineability(
 }
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, flags2, class_scope_has_private_brand,
-                    SharedFunctionInfo::ClassScopeHasPrivateBrandBit)
+                    SharedFunctionInfo::Flags2::ClassScopeHasPrivateBrandBit)
 
-BIT_FIELD_ACCESSORS(SharedFunctionInfo, flags2,
-                    has_static_private_methods_or_accessors,
-                    SharedFunctionInfo::HasStaticPrivateMethodsOrAccessorsBit)
+BIT_FIELD_ACCESSORS(
+    SharedFunctionInfo, flags2, has_static_private_methods_or_accessors,
+    SharedFunctionInfo::Flags2::HasStaticPrivateMethodsOrAccessorsBit)
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, flags2, is_sparkplug_compiling,
-                    SharedFunctionInfo::IsSparkplugCompilingBit)
+                    SharedFunctionInfo::Flags2::IsSparkplugCompilingBit)
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, flags2, maglev_compilation_failed,
-                    SharedFunctionInfo::MaglevCompilationFailedBit)
+                    SharedFunctionInfo::Flags2::MaglevCompilationFailedBit)
 
-BIT_FIELD_ACCESSORS(SharedFunctionInfo, flags2,
-                    function_context_independent_compiled,
-                    SharedFunctionInfo::FunctionContextIndependentCompiledBit)
+BIT_FIELD_ACCESSORS(
+    SharedFunctionInfo, flags2, function_context_independent_compiled,
+    SharedFunctionInfo::Flags2::FunctionContextIndependentCompiledBit)
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags, syntax_kind,
-                    SharedFunctionInfo::FunctionSyntaxKindBits)
+                    SharedFunctionInfo::Flags::FunctionSyntaxKindBits)
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags, allows_lazy_compilation,
-                    SharedFunctionInfo::AllowLazyCompilationBit)
+                    SharedFunctionInfo::Flags::AllowLazyCompilationBit)
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags, has_duplicate_parameters,
-                    SharedFunctionInfo::HasDuplicateParametersBit)
+                    SharedFunctionInfo::Flags::HasDuplicateParametersBit)
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags, native,
-                    SharedFunctionInfo::IsNativeBit)
-BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags,
-                    requires_instance_members_initializer,
-                    SharedFunctionInfo::RequiresInstanceMembersInitializerBit)
+                    SharedFunctionInfo::Flags::IsNativeBit)
+BIT_FIELD_ACCESSORS(
+    SharedFunctionInfo, relaxed_flags, requires_instance_members_initializer,
+    SharedFunctionInfo::Flags::RequiresInstanceMembersInitializerBit)
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags,
                     name_should_print_as_anonymous,
-                    SharedFunctionInfo::NameShouldPrintAsAnonymousBit)
+                    SharedFunctionInfo::Flags::NameShouldPrintAsAnonymousBit)
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags,
                     has_reported_binary_coverage,
-                    SharedFunctionInfo::HasReportedBinaryCoverageBit)
+                    SharedFunctionInfo::Flags::HasReportedBinaryCoverageBit)
 
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags, is_toplevel,
-                    SharedFunctionInfo::IsTopLevelBit)
+                    SharedFunctionInfo::Flags::IsTopLevelBit)
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags, properties_are_final,
-                    SharedFunctionInfo::PropertiesAreFinalBit)
-BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags,
-                    private_name_lookup_skips_outer_class,
-                    SharedFunctionInfo::PrivateNameLookupSkipsOuterClassBit)
+                    SharedFunctionInfo::Flags::PropertiesAreFinalBit)
+BIT_FIELD_ACCESSORS(
+    SharedFunctionInfo, relaxed_flags, private_name_lookup_skips_outer_class,
+    SharedFunctionInfo::Flags::PrivateNameLookupSkipsOuterClassBit)
 BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags, is_hoisted_in_context,
-                    SharedFunctionInfo::IsHoistedInContextBit)
+                    SharedFunctionInfo::Flags::IsHoistedInContextBit)
+BIT_FIELD_ACCESSORS(SharedFunctionInfo, relaxed_flags,
+                    class_initializer_allows_await,
+                    SharedFunctionInfo::Flags::ClassInitializerAllowsAwaitBit)
 
 bool SharedFunctionInfo::optimization_disabled(CodeKind kind) const {
   switch (kind) {
@@ -528,12 +547,12 @@ bool SharedFunctionInfo::all_optimization_disabled() const {
 }
 
 BailoutReason SharedFunctionInfo::disabled_optimization_reason() const {
-  return DisabledOptimizationReasonBits::decode(flags(kRelaxedLoad));
+  return flags(kRelaxedLoad).disabled_optimization_reason();
 }
 
 LanguageMode SharedFunctionInfo::language_mode() const {
   static_assert(LanguageModeSize == 2);
-  return construct_language_mode(IsStrictBit::decode(flags(kRelaxedLoad)));
+  return construct_language_mode(flags(kRelaxedLoad).is_strict());
 }
 
 void SharedFunctionInfo::set_language_mode(LanguageMode language_mode) {
@@ -541,22 +560,20 @@ void SharedFunctionInfo::set_language_mode(LanguageMode language_mode) {
   // We only allow language mode transitions that set the same language mode
   // again or go up in the chain:
   DCHECK(is_sloppy(this->language_mode()) || is_strict(language_mode));
-  int hints = flags(kRelaxedLoad);
-  hints = IsStrictBit::update(hints, is_strict(language_mode));
-  set_flags(hints, kRelaxedStore);
-  UpdateFunctionMapIndex();
+  set_flags(flags(kRelaxedLoad).with_is_strict(is_strict(language_mode)),
+            kRelaxedStore);
 }
 
 FunctionKind SharedFunctionInfo::kind() const {
-  static_assert(FunctionKindBits::kSize == kFunctionKindBitSize);
-  return FunctionKindBits::decode(flags(kRelaxedLoad));
+  static_assert(Flags::FunctionKindBits::kSize == kFunctionKindBitSize);
+  return flags(kRelaxedLoad).function_kind();
 }
 
 void SharedFunctionInfo::set_kind(FunctionKind kind) {
-  int hints = flags(kRelaxedLoad);
-  hints = FunctionKindBits::update(hints, kind);
-  hints = IsClassConstructorBit::update(hints, IsClassConstructor(kind));
-  set_flags(hints, kRelaxedStore);
+  set_flags(flags(kRelaxedLoad)
+                .with_function_kind(kind)
+                .with_is_class_constructor(IsClassConstructor(kind)),
+            kRelaxedStore);
   UpdateFunctionMapIndex();
 }
 
@@ -565,7 +582,7 @@ bool SharedFunctionInfo::is_wrapped() const {
 }
 
 bool SharedFunctionInfo::construct_as_builtin() const {
-  return ConstructAsBuiltinBit::decode(flags(kRelaxedLoad));
+  return flags(kRelaxedLoad).construct_as_builtin();
 }
 
 void SharedFunctionInfo::CalculateConstructAsBuiltin() {
@@ -583,9 +600,9 @@ void SharedFunctionInfo::CalculateConstructAsBuiltin() {
     uses_builtins_construct_stub = true;
   }
 
-  int f = flags(kRelaxedLoad);
-  f = ConstructAsBuiltinBit::update(f, uses_builtins_construct_stub);
-  set_flags(f, kRelaxedStore);
+  set_flags(flags(kRelaxedLoad)
+                .with_construct_as_builtin(uses_builtins_construct_stub),
+            kRelaxedStore);
 }
 
 uint16_t SharedFunctionInfo::age() const {
@@ -606,24 +623,23 @@ uint16_t SharedFunctionInfo::CompareExchangeAge(uint16_t expected_age,
 int SharedFunctionInfo::function_map_index() const {
   // Note: Must be kept in sync with the FastNewClosure builtin.
   int index = Context::FIRST_FUNCTION_MAP_INDEX +
-              FunctionMapIndexBits::decode(flags(kRelaxedLoad));
+              flags(kRelaxedLoad).function_map_index();
   DCHECK_LE(index, Context::LAST_FUNCTION_MAP_INDEX);
   return index;
 }
 
 void SharedFunctionInfo::set_function_map_index(int index) {
   static_assert(Context::LAST_FUNCTION_MAP_INDEX <=
-                Context::FIRST_FUNCTION_MAP_INDEX + FunctionMapIndexBits::kMax);
+                Context::FIRST_FUNCTION_MAP_INDEX +
+                    Flags::FunctionMapIndexBits::kMax);
   DCHECK_LE(Context::FIRST_FUNCTION_MAP_INDEX, index);
   DCHECK_LE(index, Context::LAST_FUNCTION_MAP_INDEX);
   index -= Context::FIRST_FUNCTION_MAP_INDEX;
-  set_flags(FunctionMapIndexBits::update(flags(kRelaxedLoad), index),
-            kRelaxedStore);
+  set_flags(flags(kRelaxedLoad).with_function_map_index(index), kRelaxedStore);
 }
 
 void SharedFunctionInfo::UpdateFunctionMapIndex() {
-  int map_index =
-      Context::FunctionMapIndex(language_mode(), kind(), HasSharedName());
+  int map_index = Context::FunctionMapIndex(kind(), HasSharedName());
   set_function_map_index(map_index);
 }
 
@@ -685,6 +701,7 @@ void SharedFunctionInfo::SetScopeInfo(Tagged<ScopeInfo> scope_info,
   // Move the existing name onto the ScopeInfo.
   Tagged<NameOrScopeInfoT> name_or_scope_info =
       this->name_or_scope_info(kAcquireLoad);
+  if (name_or_scope_info == scope_info) return;
   Tagged<UnionOf<Smi, String>> name;
   if (IsScopeInfo(name_or_scope_info)) {
     name = Cast<ScopeInfo>(name_or_scope_info)->FunctionName();
@@ -707,9 +724,56 @@ void SharedFunctionInfo::SetScopeInfo(Tagged<ScopeInfo> scope_info,
   set_name_or_scope_info(scope_info, kReleaseStore, mode);
 }
 
+void SharedFunctionInfo::ReuseScopeInfo(Tagged<ScopeInfo> scope_info,
+                                        BackfillUnsetNames backfill_unset_names,
+                                        WriteBarrierMode mode) {
+  DCHECK(!scope_info->IsEmpty());
+  Tagged<NameOrScopeInfoT> old_name_or_scope = name_or_scope_info(kAcquireLoad);
+  if (old_name_or_scope == scope_info) return;
+  if (backfill_unset_names.value()) {
+    // A reused ScopeInfo with no owning live SFI can still have unset name
+    // slots if a child SFI held onto it after an aborted compile before
+    // `SetScopeInfo` ran. Backfill only unset sentinel/undefined slots so we
+    // never overwrite an already-initialized name (such as
+    // `v8::Function::SetName`) or a ConsString inferred name.
+    if (scope_info->HasFunctionName() &&
+        scope_info->FunctionName() == kNoSharedNameSentinel) {
+      Tagged<UnionOf<Smi, String>> name =
+          IsScopeInfo(old_name_or_scope)
+              ? Cast<ScopeInfo>(old_name_or_scope)->FunctionName()
+              : Cast<UnionOf<Smi, String>>(old_name_or_scope);
+      if (IsString(name)) {
+        scope_info->SetFunctionName(name);
+      }
+    }
+    if (scope_info->HasInferredFunctionName() &&
+        IsUndefined(scope_info->InferredFunctionName()) && HasInferredName() &&
+        inferred_name()->length() != 0) {
+      scope_info->SetInferredFunctionName(inferred_name());
+    }
+  }
+  set_raw_scope_info(scope_info, mode);
+  UpdateFunctionMapIndex();
+}
+
+void SharedFunctionInfo::ClearOnDiscard() {
+  DCHECK(!construct_as_builtin());
+  // Preserve `script_` for both `used_new_sfis` and `planned_copies`:
+  // `FinalizeUnoptimizedCompilation` checks `shared_info->script() == *script`,
+  // skipping discarded `planned_copies` (whose `script_` remains `new_script`)
+  // and resolving discarded `used_new_sfis` to the surviving SFI in
+  // `cached_script->infos()` by literal id.
+  SetUntrustedData(Smi::FromEnum(Builtin::kCompileLazy), SKIP_WRITE_BARRIER);
+  set_raw_outer_scope_info_or_feedback_metadata(
+      GetReadOnlyRoots().the_hole_value(), SKIP_WRITE_BARRIER);
+  set_name_or_scope_info(kNoSharedNameSentinel, kReleaseStore,
+                         SKIP_WRITE_BARRIER);
+  UpdateFunctionMapIndex();
+}
+
 void SharedFunctionInfo::set_raw_scope_info(Tagged<ScopeInfo> scope_info,
                                             WriteBarrierMode mode) {
-  name_or_scope_info_.store(this, scope_info, mode);
+  set_name_or_scope_info(scope_info, kReleaseStore, mode);
 }
 
 DEF_GETTER(SharedFunctionInfo, outer_scope_info,
@@ -743,33 +807,50 @@ Tagged<ScopeInfo> SharedFunctionInfo::GetOuterScopeInfo() const {
   return Cast<ScopeInfo>(outer_scope_info());
 }
 
-Tagged<ScopeInfo> SharedFunctionInfo::TryGetScopeInfoForMerge() const {
+uint32_t SharedFunctionInfo::context_extension_count() const {
+  DCHECK(is_wrapped());
+  if (!HasOuterScopeInfo()) return 0;
+  uint32_t count = 0;
+  Tagged<ScopeInfo> scope_info = GetOuterScopeInfo();
+  while (true) {
+    DCHECK_EQ(scope_info->scope_type(), WITH_SCOPE);
+    count++;
+    if (!scope_info->HasOuterScopeInfo()) break;
+    scope_info = scope_info->OuterScopeInfo();
+  }
+  return count;
+}
+
+Tagged<ScopeInfo> SharedFunctionInfo::TryGetScopeInfoForMerge(
+    MergeScopeInfoKind* kind) const {
   Tagged<Object> maybe_scope_info = name_or_scope_info(kAcquireLoad);
   if (IsScopeInfo(maybe_scope_info)) {
+    *kind = MergeScopeInfoKind::kOwn;
     return Cast<ScopeInfo>(maybe_scope_info);
   }
+  // Always-on sync point (replacing the removed `BeforeGetOuterScopeInfo`) used
+  // by `MergeThatCompilesLazyFunctionWithOuterScopeInfo` and
+  // `ConcurrentLazyCompileDuringTryGetScopeInfoForMerge` in standard builds.
+  SYNCHRONIZATION_POINT("BeforeGetScopeInfoForMerge");
   Tagged<Object> maybe_outer_scope_info_or_feedback =
       raw_outer_scope_info_or_feedback_metadata(kAcquireLoad);
   if (IsScopeInfo(maybe_outer_scope_info_or_feedback)) {
+    *kind = MergeScopeInfoKind::kOuter;
     return Cast<ScopeInfo>(maybe_outer_scope_info_or_feedback);
   }
-  return GetReadOnlyRoots().empty_scope_info();
-}
-
-Tagged<ScopeInfo> SharedFunctionInfo::TryGetOuterScopeInfo() const {
-  if (Tagged<ScopeInfo> scope_info;
-      TryCast(name_or_scope_info(kAcquireLoad), &scope_info)) {
-    if (scope_info->HasOuterScopeInfo()) {
-      return scope_info->OuterScopeInfo();
-    }
-    return GetReadOnlyRoots().empty_scope_info();
+  // If `raw_outer_scope_info_or_feedback_metadata` transitioned to
+  // `FeedbackMetadata` due to concurrent compilation on the main thread,
+  // `SetScopeInfo(kReleaseStore)` has already completed before
+  // `set_feedback_metadata(kReleaseStore)`. Re-reading `name_or_scope_info`
+  // with `kAcquireLoad` is therefore guaranteed to observe the installed
+  // `ScopeInfo`.
+  maybe_scope_info = name_or_scope_info(kAcquireLoad);
+  if (IsScopeInfo(maybe_scope_info)) {
+    *kind = MergeScopeInfoKind::kOwn;
+    return Cast<ScopeInfo>(maybe_scope_info);
   }
-  SYNCHRONIZATION_POINT("BeforeGetOuterScopeInfo");
-  if (Tagged<ScopeInfo> outer_scope_info;
-      TryCast(raw_outer_scope_info_or_feedback_metadata(kAcquireLoad),
-              &outer_scope_info)) {
-    return outer_scope_info;
-  }
+  DCHECK(IsTheHole(maybe_outer_scope_info_or_feedback));
+  *kind = MergeScopeInfoKind::kEmpty;
   return GetReadOnlyRoots().empty_scope_info();
 }
 
@@ -905,11 +986,7 @@ bool SharedFunctionInfo::has_simple_parameters() const {
 }
 
 bool SharedFunctionInfo::CanCollectSourcePosition(Isolate* isolate) {
-  // This function is called during heap iteration and so might see
-  // dead-but-inconsistent SFIs, e.g. those referencing an unpublished trusted
-  // object, so we need to check for that here.
-  return v8_flags.enable_lazy_source_positions &&
-         !HasUnpublishedTrustedData(isolate) && HasBytecodeArray() &&
+  return v8_flags.enable_lazy_source_positions && HasBytecodeArray() &&
          !GetBytecodeArray(isolate)->HasSourcePositionTable();
 }
 
@@ -946,17 +1023,24 @@ Tagged<BytecodeArray> SharedFunctionInfo::GetBytecodeArrayForGC(
   return GetBytecodeArrayInternal(isolate);
 }
 
-Tagged<BytecodeArray> SharedFunctionInfo::GetBytecodeArrayInternal(
+SharedFunctionInfo::BytecodeArrays SharedFunctionInfo::GetBytecodeArrays(
     Isolate* isolate) const {
   DCHECK(HasBytecodeArray());
 
   std::optional<Tagged<DebugInfo>> debug_info = TryGetDebugInfo(isolate);
   if (debug_info.has_value() &&
       debug_info.value()->HasInstrumentedBytecodeArray()) {
-    return debug_info.value()->OriginalBytecodeArray(isolate);
+    return {debug_info.value()->OriginalBytecodeArray(isolate),
+            debug_info.value()->DebugBytecodeArray(isolate)};
   }
 
-  return GetActiveBytecodeArray(isolate);
+  Tagged<BytecodeArray> active = GetActiveBytecodeArray(isolate);
+  return {active, active};
+}
+
+Tagged<BytecodeArray> SharedFunctionInfo::GetBytecodeArrayInternal(
+    Isolate* isolate) const {
+  return GetBytecodeArrays(isolate).original;
 }
 
 Tagged<BytecodeArray> SharedFunctionInfo::GetActiveBytecodeArray(
@@ -1043,7 +1127,7 @@ DEF_GETTER(SharedFunctionInfo, HasBaselineCode, bool) {
 DEF_ACQUIRE_GETTER(SharedFunctionInfo, baseline_code, Tagged<Code>) {
   DCHECK(HasBaselineCode());
   IsolateForSandbox isolate = GetCurrentIsolateForSandbox();
-  auto code = GetTrustedData<Code, kCodeIndirectPointerTag>(isolate);
+  auto code = GetTrustedData<Code, kCodeTrustedPointerTag>(isolate);
   SBXCHECK_EQ(code->kind(), CodeKind::BASELINE);
   return code;
 }
@@ -1055,12 +1139,13 @@ void SharedFunctionInfo::set_baseline_code(Tagged<Code> baseline_code,
   SetTrustedData(baseline_code, mode);
 }
 
-void SharedFunctionInfo::FlushBaselineCode() {
+Tagged<Code> SharedFunctionInfo::FlushBaselineCode() {
   DCHECK(HasBaselineCode());
-  Tagged<TrustedObject> new_data =
-      baseline_code(kAcquireLoad)->bytecode_or_interpreter_data();
+  Tagged<Code> code = baseline_code(kAcquireLoad);
+  Tagged<TrustedObject> new_data = code->bytecode_or_interpreter_data();
   DCHECK(IsBytecodeArray(new_data) || IsInterpreterData(new_data));
   SetTrustedData(TrustedCast<ExposedTrustedObject>(new_data));
+  return code;
 }
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -1088,7 +1173,7 @@ DEF_GETTER(SharedFunctionInfo, wasm_function_data, Tagged<WasmFunctionData>) {
   IsolateForSandbox isolate = GetCurrentIsolateForSandbox();
   DCHECK(HasWasmFunctionData(isolate));
   return GetTrustedData<WasmFunctionData,
-                        kWasmFunctionDataIndirectPointerTagRange>(isolate);
+                        kWasmFunctionDataTrustedPointerTagRange>(isolate);
 }
 
 DEF_GETTER(SharedFunctionInfo, wasm_exported_function_data,
@@ -1096,7 +1181,7 @@ DEF_GETTER(SharedFunctionInfo, wasm_exported_function_data,
   IsolateForSandbox isolate = GetCurrentIsolateForSandbox();
   DCHECK(HasWasmExportedFunctionData(isolate));
   return GetTrustedData<WasmExportedFunctionData,
-                        kWasmExportedFunctionDataIndirectPointerTag>(isolate);
+                        kWasmExportedFunctionDataTrustedPointerTag>(isolate);
 }
 
 DEF_GETTER(SharedFunctionInfo, wasm_capi_function_data,
@@ -1104,7 +1189,7 @@ DEF_GETTER(SharedFunctionInfo, wasm_capi_function_data,
   IsolateForSandbox isolate = GetCurrentIsolateForSandbox();
   DCHECK(HasWasmCapiFunctionData(isolate));
   return GetTrustedData<WasmCapiFunctionData,
-                        kWasmCapiFunctionDataIndirectPointerTag>(isolate);
+                        kWasmCapiFunctionDataTrustedPointerTag>(isolate);
 }
 
 DEF_GETTER(SharedFunctionInfo, wasm_resume_data, Tagged<WasmResumeData>) {
@@ -1141,7 +1226,7 @@ bool SharedFunctionInfo::HasUncompiledData(IsolateForSandbox isolate) const {
 Tagged<UncompiledData> SharedFunctionInfo::uncompiled_data(
     IsolateForSandbox isolate) const {
   DCHECK(HasUncompiledData(isolate));
-  return GetTrustedData<UncompiledData, kUncompiledDataIndirectPointerTag>(
+  return GetTrustedData<UncompiledData, kUncompiledDataTrustedPointerTag>(
       isolate);
 }
 
@@ -1295,7 +1380,7 @@ bool SharedFunctionInfo::CanDiscardCompiled(
 }
 
 bool SharedFunctionInfo::is_class_constructor() const {
-  return IsClassConstructorBit::decode(flags(kRelaxedLoad));
+  return flags(kRelaxedLoad).is_class_constructor();
 }
 
 void SharedFunctionInfo::set_are_properties_final(bool value) {

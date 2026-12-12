@@ -29,12 +29,12 @@ UnoptimizedCompileFlags::UnoptimizedCompileFlags(Isolate* isolate,
       function_kind_(FunctionKind::kNormalFunction),
       function_syntax_kind_(FunctionSyntaxKind::kDeclaration),
       parsing_while_debugging_(ParsingWhileDebugging::kNo) {
-  set_coverage_enabled(!isolate->is_best_effort_code_coverage());
+  set_coverage_enabled(isolate->requires_bytecode_for_code_coverage());
   set_block_coverage_enabled(isolate->is_block_code_coverage());
   set_allow_natives_syntax(v8_flags.allow_natives_syntax);
   set_allow_lazy_compile(true);
   set_collect_source_positions(!v8_flags.enable_lazy_source_positions ||
-                               isolate->NeedsDetailedOptimizedCodeLineInfo());
+                               isolate->NeedsSourcePositionTables());
   set_post_parallel_compile_tasks_for_eager_toplevel(
       v8_flags.parallel_compile_tasks_for_eager_toplevel);
   set_post_parallel_compile_tasks_for_lazy(
@@ -51,10 +51,21 @@ UnoptimizedCompileFlags UnoptimizedCompileFlags::ForFunctionCompile(
 
   flags.SetFlagsFromFunction(shared);
   flags.SetFlagsForFunctionFromScript(script);
+  if (shared->HasBytecodeArray()) {
+    Tagged<BytecodeArray> bytecode = shared->GetBytecodeArray(isolate);
+    if (!bytecode->HasSourcePositionTable()) {
+      flags.set_coverage_enabled(
+          bytecode->coverage_enabled_for_source_positions());
+      flags.set_block_coverage_enabled(
+          bytecode->block_coverage_enabled_for_source_positions());
+    }
+  }
   flags.set_allow_lazy_parsing(true);
   flags.set_is_lazy_compile(true);
 
   flags.set_is_repl_mode(script->is_repl_mode());
+  flags.set_class_initializer_allows_await(
+      shared->class_initializer_allows_await());
 
   // Do not support re-parsing top-level function of a wrapped script.
   DCHECK_IMPLIES(flags.is_toplevel(), !script->is_wrapped());
@@ -74,10 +85,6 @@ UnoptimizedCompileFlags UnoptimizedCompileFlags::ForScriptCompile(
                                           : ScriptType::kClassic,
       v8_flags.lazy);
   flags.set_outer_language_mode(script->outer_language_mode());
-  if (script->compilation_kind() ==
-      Script::CompilationKind::kFunctionConstructor) {
-    flags.set_parse_restriction(ONLY_SINGLE_FUNCTION_LITERAL);
-  }
   flags.SetFlagsForFunctionFromScript(script);
   if (script->is_wrapped()) {
     flags.set_function_syntax_kind(FunctionSyntaxKind::kWrapped);
@@ -158,6 +165,10 @@ void UnoptimizedCompileFlags::SetFlagsForFunctionFromScript(
 
   set_block_coverage_enabled(block_coverage_enabled() &&
                              script->IsUserJavaScript());
+  if (is_toplevel() && script->compilation_kind() ==
+                           Script::CompilationKind::kFunctionConstructor) {
+    set_parse_restriction(ONLY_SINGLE_FUNCTION_LITERAL);
+  }
 }
 
 ReusableUnoptimizedCompileState::ReusableUnoptimizedCompileState(

@@ -41,6 +41,19 @@ class BaselineAssembler::ScratchRegisterScope {
 
 namespace detail {
 
+constexpr Register kRegCacheRegisters[] = {x22};
+static_assert(arraysize(kRegCacheRegisters) <=
+              BaselineAssembler::kMaxRegCacheRegs);
+
+inline BaselineAssembler::RegCachePoolChoice ChooseRegCachePool() {
+  BaselineAssembler::RegCachePoolChoice choice;
+  for (Register reg : kRegCacheRegisters) {
+    DCHECK(!MacroAssembler::DefaultTmpList().IncludesAliasOf(reg));
+    choice.regs[choice.size++] = reg;
+  }
+  return choice;
+}
+
 #ifdef DEBUG
 inline bool Clobbers(Register target, MemOperand op) {
   return op.base() == target || op.regoffset() == target;
@@ -55,6 +68,7 @@ MemOperand BaselineAssembler::RegisterFrameOperand(
     interpreter::Register interpreter_register) {
   return MemOperand(fp, interpreter_register.ToOperand() * kSystemPointerSize);
 }
+
 void BaselineAssembler::RegisterFrameAddress(
     interpreter::Register interpreter_register, Register rscratch) {
   return __ Add(rscratch, fp,
@@ -67,7 +81,10 @@ MemOperand BaselineAssembler::FeedbackCellOperand() {
   return MemOperand(fp, BaselineFrameConstants::kFeedbackCellFromFp);
 }
 
-void BaselineAssembler::Bind(Label* label) { __ Bind(label); }
+void BaselineAssembler::Bind(Label* label) {
+  InvalidateRegCache();
+  __ Bind(label);
+}
 
 void BaselineAssembler::JumpTarget() { __ JumpTarget(); }
 
@@ -213,6 +230,97 @@ void BaselineAssembler::SmiAddConstantAndJumpIfOverflow(Register value,
     __ Mov(value, tmp);
   }
 }
+
+void BaselineAssembler::SmiAddSubAndJumpIfOverflow(
+    Register output, Register lhs, Tagged<Smi> rhs, Operation operation,
+    Label* overflow, Label::Distance) {
+  DCHECK(IsInlineSmiArithmeticBinaryOperationSupported(operation));
+
+  ScratchRegisterScope scope(this);
+  Register result = scope.AcquireScratch();
+  if (SmiValuesAre31Bits()) {
+    switch (operation) {
+      case Operation::kAdd:
+        __ Adds(result.W(), lhs.W(), Operand(rhs));
+        break;
+      case Operation::kSubtract:
+        __ Subs(result.W(), lhs.W(), Operand(rhs));
+        break;
+      default:
+        UNREACHABLE();
+    }
+    __ B(overflow, vs);
+    __ Mov(output.W(), result.W());
+  } else {
+    DCHECK(SmiValuesAre32Bits());
+    switch (operation) {
+      case Operation::kAdd:
+        __ Adds(result, lhs, Operand(rhs));
+        break;
+      case Operation::kSubtract:
+        __ Subs(result, lhs, Operand(rhs));
+        break;
+      default:
+        UNREACHABLE();
+    }
+    __ B(overflow, vs);
+    __ Mov(output, result);
+  }
+}
+
+void BaselineAssembler::SmiBitwiseOp(Register lhs, Tagged<Smi> rhs,
+                                     Operation operation) {
+  DCHECK(IsInlineSmiBitwiseBinaryOperationSupported(operation));
+
+  if (SmiValuesAre31Bits()) {
+    switch (operation) {
+      case Operation::kShiftRight: {
+        const int shift = rhs.value() & 31;
+        if (shift == 0) return;
+        // Shift the tagged value, then clear the bit shifted into the Smi tag.
+        __ Asr(lhs.W(), lhs.W(), shift);
+        __ And(lhs.W(), lhs.W(), ~kSmiTagMask);
+        break;
+      }
+      case Operation::kBitwiseAnd:
+        __ And(lhs.W(), lhs.W(), Operand(rhs));
+        break;
+      case Operation::kBitwiseOr:
+        __ Orr(lhs.W(), lhs.W(), Operand(rhs));
+        break;
+      case Operation::kBitwiseXor:
+        __ Eor(lhs.W(), lhs.W(), Operand(rhs));
+        break;
+      default:
+        UNREACHABLE();
+    }
+  } else {
+    DCHECK(SmiValuesAre32Bits());
+    switch (operation) {
+      case Operation::kShiftRight: {
+        const int shift = rhs.value() & 31;
+        if (shift == 0) return;
+        // Combine untagging with the shift, then restore the Smi tag and
+        // padding.
+        __ Asr(lhs, lhs, kSmiShiftSize + kSmiTagSize + shift);
+        __ Lsl(lhs, lhs, kSmiShiftSize + kSmiTagSize);
+        break;
+      }
+      case Operation::kBitwiseAnd:
+        __ And(lhs, lhs, Operand(rhs));
+        break;
+      case Operation::kBitwiseOr:
+        __ Orr(lhs, lhs, Operand(rhs));
+        break;
+      case Operation::kBitwiseXor:
+        __ Eor(lhs, lhs, Operand(rhs));
+        break;
+      default:
+        UNREACHABLE();
+    }
+  }
+}
+
 #endif  // V8_ENABLE_SPARKPLUG_PLUS
 
 void BaselineAssembler::JumpIfTagged(Condition cc, Register value,
@@ -267,9 +375,6 @@ void BaselineAssembler::JumpIfByte(Condition cc, Register value, int32_t byte,
   JumpIf(cc, value, Immediate(byte), target);
 }
 
-void BaselineAssembler::Move(interpreter::Register output, Register source) {
-  Move(RegisterFrameOperand(output), source);
-}
 void BaselineAssembler::Move(Register output, Tagged<TaggedIndex> value) {
   __ Mov(output, Immediate(value.ptr()));
 }
@@ -502,6 +607,8 @@ void BaselineAssembler::StoreTaggedFieldWithWriteBarrier(Register target,
   __ StoreTaggedField(value, FieldMemOperand(target, offset));
   __ RecordWriteField(target, offset, value, kLRHasBeenSaved,
                       SaveFPRegsMode::kIgnore);
+  // The RecordWrite slow path does not preserve the pool.
+  InvalidateRegCache();
 }
 
 void BaselineAssembler::StoreTaggedFieldNoWriteBarrier(Register target,
@@ -541,25 +648,6 @@ void BaselineAssembler::AddToInterruptBudgetAndJumpIfNotExceeded(
     DCHECK_LT(weight, 0);
     __ B(ge, skip_interrupt_label);
   }
-}
-
-void BaselineAssembler::AddToInterruptBudgetAndJumpIfNotExceeded(
-    Register weight, Label* skip_interrupt_label) {
-  ASM_CODE_COMMENT(masm_);
-  ScratchRegisterScope scratch_scope(this);
-  Register feedback_cell = scratch_scope.AcquireScratch();
-  LoadFeedbackCell(feedback_cell);
-
-  Register interrupt_budget = scratch_scope.AcquireScratch().W();
-  __ Ldr(interrupt_budget,
-         FieldMemOperand(feedback_cell,
-                         offsetof(FeedbackCell, interrupt_budget_)));
-  // Remember to set flags as part of the add!
-  __ Adds(interrupt_budget, interrupt_budget, weight.W());
-  __ Str(interrupt_budget,
-         FieldMemOperand(feedback_cell,
-                         offsetof(FeedbackCell, interrupt_budget_)));
-  if (skip_interrupt_label) __ B(ge, skip_interrupt_label);
 }
 
 void BaselineAssembler::LdaContextSlotNoCell(Register context, uint32_t index,
@@ -680,27 +768,7 @@ void BaselineAssembler::EmitReturn(MacroAssembler* masm) {
   ASM_CODE_COMMENT(masm);
   BaselineAssembler basm(masm);
 
-  Register weight = BaselineLeaveFrameDescriptor::WeightRegister();
   Register params_size = BaselineLeaveFrameDescriptor::ParamsSizeRegister();
-
-  {
-    ASM_CODE_COMMENT_STRING(masm, "Update Interrupt Budget");
-
-    Label skip_interrupt_label;
-    __ AddToInterruptBudgetAndJumpIfNotExceeded(weight, &skip_interrupt_label);
-    __ masm()->SmiTag(params_size);
-    __ masm()->Push(params_size, kInterpreterAccumulatorRegister);
-
-    __ LoadContext(kContextRegister);
-    __ LoadFunction(kJSFunctionRegister);
-    __ masm()->PushArgument(kJSFunctionRegister);
-    __ CallRuntime(Runtime::kBytecodeBudgetInterrupt_Sparkplug, 1);
-
-    __ masm()->Pop(kInterpreterAccumulatorRegister, params_size);
-    __ masm()->SmiUntag(params_size);
-
-  __ Bind(&skip_interrupt_label);
-  }
 
   BaselineAssembler::ScratchRegisterScope temps(&basm);
   Register actual_params_size = temps.AcquireScratch();

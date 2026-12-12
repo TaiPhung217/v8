@@ -47,7 +47,7 @@ class Int64LoweringReducer : public Next {
     // Int64 lowering is currently only supported and used in Wasm pipelines.
     CHECK_NE(__ data()->pipeline_kind(), TurboshaftPipelineKind::kJS);
 
-    wasm::CallOrigin origin = __ data() -> is_js_to_wasm()
+    wasm::CallOrigin origin = __ data()->is_js_to_wasm()
                                   ? wasm::kCalledFromJS
                                   : wasm::kCalledFromWasm;
     // To compute the machine signature, it doesn't matter whether types
@@ -292,11 +292,9 @@ class Int64LoweringReducer : public Next {
   }
 
   V<None> REDUCE(Return)(V<Word32> pop_count,
-                         base::Vector<const OpIndex> return_values,
-                         bool spill_caller_frame_slots) {
+                         base::Vector<const OpIndex> return_values) {
     if (!returns_i64_) {
-      return Next::ReduceReturn(pop_count, return_values,
-                                spill_caller_frame_slots);
+      return Next::ReduceReturn(pop_count, return_values);
     }
     base::SmallVector<OpIndex, 8> lowered_values;
     for (size_t i = 0; i < sig_->return_count(); ++i) {
@@ -308,8 +306,7 @@ class Int64LoweringReducer : public Next {
         lowered_values.push_back(return_values[i]);
       }
     }
-    return Next::ReduceReturn(pop_count, base::VectorOf(lowered_values),
-                              spill_caller_frame_slots);
+    return Next::ReduceReturn(pop_count, base::VectorOf(lowered_values));
   }
 
   Word32OrWord32Pair REDUCE(WordUnary)(Word32OrWord32Pair input,
@@ -392,7 +389,7 @@ class Int64LoweringReducer : public Next {
                        MemoryRepresentation loaded_rep,
                        RegisterRepresentation result_rep, int32_t offset,
                        uint8_t element_scale) {
-    if (kind.is_atomic) {
+    if (kind.is_atomic()) {
       if (loaded_rep == MemoryRepresentation::Int64() ||
           loaded_rep == MemoryRepresentation::Uint64()) {
         // TODO(jkummerow): Support non-zero scales in AtomicWord32PairOp, and
@@ -431,15 +428,14 @@ class Int64LoweringReducer : public Next {
 
   V<None> REDUCE(Store)(OpIndex base, OptionalOpIndex index, OpIndex value,
                         StoreOp::Kind kind, MemoryRepresentation stored_rep,
-                        WriteBarrierKind write_barrier,
-                        std::optional<AtomicMemoryOrder> memory_order,
-                        int32_t offset, uint8_t element_size_log2,
+                        WriteBarrierKind write_barrier, int32_t offset,
+                        uint8_t element_size_log2,
                         bool maybe_initializing_or_transitioning,
-                        IndirectPointerTag maybe_indirect_pointer_tag) {
+                        TrustedPointerTag maybe_trusted_pointer_tag) {
     if (stored_rep == MemoryRepresentation::Int64() ||
         stored_rep == MemoryRepresentation::Uint64()) {
       auto [low, high] = Unpack(value);
-      if (kind.is_atomic) {
+      if (kind.is_atomic()) {
         // TODO(jkummerow): Support non-zero scales in AtomicWord32PairOp, and
         // remove the corresponding bailout in MachineOptimizationReducer to
         // allow generating them.
@@ -456,22 +452,22 @@ class Int64LoweringReducer : public Next {
       }
       // low store
       Next::ReduceStore(base, index, low, kind, MemoryRepresentation::Int32(),
-                        write_barrier, memory_order, offset, element_size_log2,
+                        write_barrier, offset, element_size_log2,
                         maybe_initializing_or_transitioning,
-                        maybe_indirect_pointer_tag);
+                        maybe_trusted_pointer_tag);
       // high store
       int32_t high_offset =
           base::bits::WraparoundAdd32(offset, sizeof(int32_t));
       Next::ReduceStore(base, index, high, kind, MemoryRepresentation::Int32(),
-                        write_barrier, memory_order, high_offset,
-                        element_size_log2, maybe_initializing_or_transitioning,
-                        maybe_indirect_pointer_tag);
+                        write_barrier, high_offset, element_size_log2,
+                        maybe_initializing_or_transitioning,
+                        maybe_trusted_pointer_tag);
       return V<None>::Invalid();
     }
-    return Next::ReduceStore(
-        base, index, value, kind, stored_rep, write_barrier, memory_order,
-        offset, element_size_log2, maybe_initializing_or_transitioning,
-        maybe_indirect_pointer_tag);
+    return Next::ReduceStore(base, index, value, kind, stored_rep,
+                             write_barrier, offset, element_size_log2,
+                             maybe_initializing_or_transitioning,
+                             maybe_trusted_pointer_tag);
   }
 
   OpIndex REDUCE(AtomicRMW)(OpIndex base, OpIndex index, OpIndex value,
@@ -641,29 +637,45 @@ class Int64LoweringReducer : public Next {
     uint16_t lowered_parameter_count = function_info->parameter_count();
     int lowered_local_count = function_info->local_count();
 
-    for (size_t i = inlined; i < inputs.size(); ++i) {
-      // In case of inlining the parent FrameState is an additional input,
-      // however, it doesn't have an entry in the machine_types vector, so that
-      // index has to be adapted.
-      size_t machine_type_index = i - inlined;
-      if (RegisterRepresentation::FromMachineType(
-              data->machine_types[machine_type_index]) ==
-          RegisterRepresentation::Word64()) {
-        auto [low, high] = Unpack(V<Word32Pair>::Cast(inputs[i]));
-        builder.AddInput(MachineType::Int32(), low);
-        builder.AddInput(MachineType::Int32(), high);
-        // Note that the first input (after the optional parent FrameState) is
-        // the JSClosure, so the first parameter is at index 1 (+1 in case of
-        // nested inlining).
-        if (i <= inlined + function_info->parameter_count()) {
-          ++lowered_parameter_count;
-        } else {
-          ++lowered_local_count;
+    FrameStateData::Iterator it =
+        data->iterator(inlined ? inputs.SubVectorFrom(1) : inputs);
+    size_t instr_index = 0;
+    while (it.has_more()) {
+      switch (it.current_instr()) {
+        case FrameStateData::Instr::kInput: {
+          MachineType type;
+          OpIndex input;
+          it.ConsumeInput(&type, &input);
+          if (RegisterRepresentation::FromMachineType(type) ==
+              RegisterRepresentation::Word64()) {
+            auto [low, high] = Unpack(V<Word32Pair>::Cast(input));
+            builder.AddInput(MachineType::Int32(), low);
+            builder.AddInput(MachineType::Int32(), high);
+            // Instruction 0 is the dummy JSClosure, so parameters occupy
+            // instruction indices [1, parameter_count].
+            if (instr_index <= function_info->parameter_count()) {
+              ++lowered_parameter_count;
+            } else {
+              ++lowered_local_count;
+            }
+          } else {
+            // Just copy over the existing input.
+            builder.AddInput(type, input);
+          }
+          break;
         }
-      } else {
-        // Just copy over the existing input.
-        builder.AddInput(data->machine_types[machine_type_index], inputs[i]);
+        case FrameStateData::Instr::kUnusedRegister:
+          // Dead Wasm locals (including i64) stay a single OPTIMIZED_OUT slot;
+          // DoComputeWasmLiftoffFrame handles OPTIMIZED_OUT before 32-bit i64
+          // pair splitting.
+          it.ConsumeUnusedRegister();
+          builder.AddUnusedRegister();
+          break;
+        default:
+          // Wasm FrameStates only emit kInput and kUnusedRegister.
+          UNREACHABLE();
       }
+      ++instr_index;
     }
     Zone* zone = Asm().data()->compilation_zone();
     auto* function_info_lowered = zone->New<compiler::FrameStateFunctionInfo>(

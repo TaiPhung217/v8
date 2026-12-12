@@ -169,7 +169,7 @@ void Builtins::Generate_JSConstructStubGeneric(MacroAssembler* masm) {
   __ LoadTaggedField(
       t2, FieldMemOperand(a1, offsetof(JSFunction, shared_function_info_)));
   __ Ld_wu(t2, FieldMemOperand(t2, offsetof(SharedFunctionInfo, flags_)));
-  __ DecodeField<SharedFunctionInfo::FunctionKindBits>(t2);
+  __ DecodeField<SharedFunctionInfo::Flags::FunctionKindBits>(t2);
   __ JumpIfIsInRange(
       t2, static_cast<uint32_t>(FunctionKind::kDefaultDerivedConstructor),
       static_cast<uint32_t>(FunctionKind::kDerivedConstructor),
@@ -308,6 +308,39 @@ static void AssertCodeIsBaseline(MacroAssembler* masm, Register code,
               Operand(static_cast<int>(CodeKind::BASELINE)));
 }
 
+namespace {
+
+// Verifies that the bytecode at |bytecode_offset| (0-based index into the
+// bytecode bytes) in |bytecode_array| equals |expected_bytecode|, skipping any
+// prefix scaling bytecode (matching BytecodeArrayIterator).
+void AssertBytecodeEqual(MacroAssembler* masm, Register bytecode_array,
+                         Register bytecode_offset,
+                         interpreter::Bytecode expected_bytecode) {
+  if (!v8_flags.debug_code) return;
+  ASM_CODE_COMMENT(masm);
+  DCHECK(!AreAliased(bytecode_array, bytecode_offset));
+  DCHECK(!interpreter::Bytecodes::IsPrefixScalingBytecode(expected_bytecode));
+  static_assert(static_cast<int>(
+                    interpreter::Bytecodes::kFirstPrefixScalingBytecode) == 0);
+
+  Label check_bytecode;
+  UseScratchRegisterScope temps(masm);
+  Register scratch = temps.Acquire();
+  __ Add_d(scratch, bytecode_array, bytecode_offset);
+  __ Ld_bu(scratch, FieldMemOperand(scratch, BytecodeArray::kHeaderSize));
+  // Skip prefix scaling bytecodes.
+  __ Branch(&check_bytecode, hi, scratch,
+            Operand(static_cast<int>(
+                interpreter::Bytecodes::kLastPrefixScalingBytecode)));
+  __ Add_d(scratch, bytecode_array, bytecode_offset);
+  __ Ld_bu(scratch, FieldMemOperand(scratch, BytecodeArray::kHeaderSize + 1));
+  __ bind(&check_bytecode);
+  __ Assert(eq, AbortReason::kInvalidBytecode, scratch,
+            Operand(static_cast<int>(expected_bytecode)));
+}
+
+}  // namespace
+
 // TODO(v8:11429): Add a path for "not_compiled" and unify the two uses under
 // the more general dispatch.
 static void GetSharedFunctionInfoBytecodeOrBaseline(
@@ -315,7 +348,10 @@ static void GetSharedFunctionInfoBytecodeOrBaseline(
     Label* is_baseline, Label* is_unavailable) {
   ASM_CODE_COMMENT(masm);
   DCHECK(!AreAliased(bytecode, scratch1));
-  Label is_interpreter_data, is_bytecode_array, is_code;
+  Label is_interpreter_data, is_bytecode_array;
+#if !V8_JITLESS_BOOL
+  Label is_code;
+#endif
 
   Register data = bytecode;
   __ LoadTrustedUnknownPointerField(
@@ -355,9 +391,9 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
   //  -- ra : return address
   // -----------------------------------
   // Store input value into generator object.
-  __ StoreTaggedField(a0, FieldMemOperand(a1, offsetof(JSGeneratorObject,
-                                                       input_or_debug_pos_)));
-  __ RecordWriteField(a1, offsetof(JSGeneratorObject, input_or_debug_pos_), a0,
+  __ StoreTaggedField(a0,
+                      FieldMemOperand(a1, offsetof(JSGeneratorObject, input_)));
+  __ RecordWriteField(a1, offsetof(JSGeneratorObject, input_), a0,
                       kRAHasNotBeenSaved, SaveFPRegsMode::kIgnore);
   // Check that a1 is still valid, RecordWrite might have clobbered it.
   __ AssertGeneratorObject(a1);
@@ -424,6 +460,8 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
 
   // Copy the function arguments from the generator object's register file.
   {
+    UseScratchRegisterScope temps(masm);
+    Register scratch2 = temps.Acquire();
     Label done_loop, loop;
     __ Sub_d(a3, argc, Operand(kJSArgcReceiverSlots));
     __ LoadTaggedField(
@@ -432,18 +470,16 @@ void Builtins::Generate_ResumeGeneratorTrampoline(MacroAssembler* masm) {
     __ bind(&loop);
     __ Sub_d(a3, a3, Operand(1));
     __ Branch(&done_loop, lt, a3, Operand(zero_reg));
-    __ Alsl_d(kScratchReg, a3, t1, kTaggedSizeLog2);
+    __ Alsl_d(scratch2, a3, t1, kTaggedSizeLog2);
     __ LoadTaggedField(
-        kScratchReg,
-        FieldMemOperand(kScratchReg, OFFSET_OF_DATA_START(FixedArray)));
-    __ Push(kScratchReg);
+        scratch2, FieldMemOperand(scratch2, OFFSET_OF_DATA_START(FixedArray)));
+    __ Push(scratch2);
     __ Branch(&loop);
     __ bind(&done_loop);
     // Push receiver.
     __ LoadTaggedField(
-        kScratchReg,
-        FieldMemOperand(a1, offsetof(JSGeneratorObject, receiver_)));
-    __ Push(kScratchReg);
+        scratch2, FieldMemOperand(a1, offsetof(JSGeneratorObject, receiver_)));
+    __ Push(scratch2);
   }
 
   // Underlying function needs to have bytecode available.
@@ -953,7 +989,8 @@ void ResetFeedbackVectorOsrUrgency(MacroAssembler* masm,
   DCHECK(!AreAliased(feedback_vector, scratch));
   __ Ld_bu(scratch, FieldMemOperand(feedback_vector,
                                     offsetof(FeedbackVector, osr_state_)));
-  __ And(scratch, scratch, Operand(~FeedbackVector::OsrUrgencyBits::kMask));
+  __ And(scratch, scratch,
+         Operand(~FeedbackVector::OsrState::OsrUrgencyBits::kMask));
   __ St_b(scratch, FieldMemOperand(feedback_vector,
                                    offsetof(FeedbackVector, osr_state_)));
 }
@@ -1045,6 +1082,9 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     // limit or tighter. By ensuring we have space until that limit after
     // building the frame we can quickly precheck both at once.
     UseScratchRegisterScope temps(masm);
+    // If sp is below frame_size, sp - frame_size would underflow and would
+    // then compare as having room: take the stack guard in that case.
+    __ Branch(&call_stack_guard, ult, sp, Operand(frame_size));
     Register sp_minus_frame_size = temps.Acquire();
     __ Sub_d(sp_minus_frame_size, sp, frame_size);
     Register interrupt_limit = temps.Acquire();
@@ -1053,17 +1093,63 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
               Operand(interrupt_limit));
   }
 
+  // Reduce interrupt budget.
+  Label budget_interrupt;
+  {
+    ASM_CODE_COMMENT_STRING(masm, "Update Interrupt Budget");
+    UseScratchRegisterScope temps(masm);
+    Register interrupt_budget = temps.Acquire();
+    Register bytecode_length = temps.Acquire();
+    Register bytecode_array = descriptor.GetRegisterParameter(
+        BaselineOutOfLinePrologueDescriptor::kInterpreterBytecodeArray);
+    __ Ld_w(interrupt_budget,
+            FieldMemOperand(feedback_cell,
+                            offsetof(FeedbackCell, interrupt_budget_)));
+    __ SmiUntagField(bytecode_length,
+                     FieldMemOperand(bytecode_array,
+                                     offsetof(BytecodeArray, length_)));
+    __ Sub_w(interrupt_budget, interrupt_budget, bytecode_length);
+    __ St_w(interrupt_budget,
+            FieldMemOperand(feedback_cell,
+                            offsetof(FeedbackCell, interrupt_budget_)));
+    __ Branch(&budget_interrupt, lt, interrupt_budget, Operand(zero_reg));
+  }
+
   // Do "fast" return to the caller pc in ra.
-  // TODO(v8:11429): Document this frame setup better.
+  __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
   __ Ret();
 
+  __ bind(&budget_interrupt);
+  {
+    ASM_CODE_COMMENT_STRING(masm, "Budget interrupt call");
+    Register new_target = descriptor.GetRegisterParameter(
+        BaselineOutOfLinePrologueDescriptor::kJavaScriptCallNewTarget);
+    FrameScope frame_scope(masm, StackFrame::INTERNAL);
+    // Save incoming new target or generator
+    __ Push(new_target);
+#ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
+    __ PushDispatchHandle(kJavaScriptCallDispatchHandleRegister, feedback_cell,
+                          feedback_vector);
+#endif
+    __ Push(closure);
+    __ CallRuntime(Runtime::kBytecodeBudgetInterrupt_Sparkplug, 1);
+#ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
+    __ PopDispatchHandle(kJavaScriptCallDispatchHandleRegister, feedback_cell,
+                         feedback_vector);
+#endif
+    __ Pop(new_target);
+  }
+  __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
+  __ Ret();
 
   __ bind(&call_stack_guard);
   {
     ASM_CODE_COMMENT_STRING(masm, "Stack/interrupt call");
+    Register new_target = descriptor.GetRegisterParameter(
+        BaselineOutOfLinePrologueDescriptor::kJavaScriptCallNewTarget);
     FrameScope frame_scope(masm, StackFrame::INTERNAL);
     // Save incoming new target or generator
-    __ Push(kJavaScriptCallNewTargetRegister);
+    __ Push(new_target);
 #ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
     __ PushDispatchHandle(kJavaScriptCallDispatchHandleRegister, feedback_cell,
                           feedback_vector);
@@ -1075,8 +1161,9 @@ void Builtins::Generate_BaselineOutOfLinePrologue(MacroAssembler* masm) {
     __ PopDispatchHandle(kJavaScriptCallDispatchHandleRegister, feedback_cell,
                          feedback_vector);
 #endif
-    __ Pop(kJavaScriptCallNewTargetRegister);
+    __ Pop(new_target);
   }
+  __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
   __ Ret();
   temps.Exclude({s1, s2, s3});
 }
@@ -1132,9 +1219,13 @@ void Builtins::Generate_InterpreterEntryTrampoline(
   // The bytecode array could have been flushed from the shared function info,
   // if so, call into CompileLazy.
   Label is_baseline, compile_lazy;
-  GetSharedFunctionInfoBytecodeOrBaseline(
-      masm, sfi, kInterpreterBytecodeArrayRegister, kScratchReg, &is_baseline,
-      &compile_lazy);
+  {
+    UseScratchRegisterScope temps(masm);
+    Register scratch = temps.Acquire();
+    GetSharedFunctionInfoBytecodeOrBaseline(
+        masm, sfi, kInterpreterBytecodeArrayRegister, scratch, &is_baseline,
+        &compile_lazy);
+  }
 
 #ifdef V8_ENABLE_SANDBOX
   // Validate the parameter count. This protects against an attacker swapping
@@ -1202,9 +1293,15 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     // Load frame size (word) from the BytecodeArray object.
     __ Ld_w(a5, FieldMemOperand(kInterpreterBytecodeArrayRegister,
                                 offsetof(BytecodeArray, frame_size_)));
+    __ Ld_hu(a7, FieldMemOperand(kInterpreterBytecodeArrayRegister,
+                                 offsetof(BytecodeArray, max_arguments_)));
+    __ Alsl_d(a7, a7, a5, kSystemPointerSizeLog2);
 
     // Do a stack check to ensure we don't go over the limit.
-    __ Sub_d(a6, sp, Operand(a5));
+    // If sp is below frame_size + arguments, that subtraction would underflow
+    // and would then compare as having room: take the overflow path instead.
+    __ Branch(&stack_overflow, ult, sp, Operand(a7));
+    __ Sub_d(a6, sp, Operand(a7));
     __ LoadStackLimit(a2, StackLimitKind::kRealStackLimit);
     __ Branch(&stack_overflow, lo, a6, Operand(a2));
 
@@ -1270,9 +1367,13 @@ void Builtins::Generate_InterpreterEntryTrampoline(
   __ Add_d(t5, kInterpreterBytecodeArrayRegister,
            kInterpreterBytecodeOffsetRegister);
   __ Ld_bu(a7, MemOperand(t5, 0));
-  __ Alsl_d(kScratchReg, a7, kInterpreterDispatchTableRegister,
-            kSystemPointerSizeLog2);
-  __ Ld_d(kJavaScriptCallCodeStartRegister, MemOperand(kScratchReg, 0));
+  {
+    UseScratchRegisterScope temps(masm);
+    Register scratch = temps.Acquire();
+    __ Alsl_d(scratch, a7, kInterpreterDispatchTableRegister,
+              kSystemPointerSizeLog2);
+    __ Ld_d(kJavaScriptCallCodeStartRegister, MemOperand(scratch, 0));
+  }
   __ Call(kJavaScriptCallCodeStartRegister);
 
   __ RecordComment("--- InterpreterEntryReturnPC point ---");
@@ -1627,12 +1728,13 @@ void Builtins::Generate_InterpreterPushArgsThenFastConstructFunction(
   __ LoadTaggedField(
       a2, FieldMemOperand(a1, offsetof(JSFunction, shared_function_info_)));
   __ Ld_wu(a2, FieldMemOperand(a2, offsetof(SharedFunctionInfo, flags_)));
-  __ And(a5, a2, Operand(SharedFunctionInfo::ConstructAsBuiltinBit::kMask));
+  __ And(a5, a2,
+         Operand(SharedFunctionInfo::Flags::ConstructAsBuiltinBit::kMask));
   __ Branch(&builtin_call, ne, a5, Operand(zero_reg));
 
   // Check if we need to create an implicit receiver.
   Label not_create_implicit_receiver;
-  __ DecodeField<SharedFunctionInfo::FunctionKindBits>(a2);
+  __ DecodeField<SharedFunctionInfo::Flags::FunctionKindBits>(a2);
   __ JumpIfIsInRange(
       a2, static_cast<uint32_t>(FunctionKind::kDefaultDerivedConstructor),
       static_cast<uint32_t>(FunctionKind::kDerivedConstructor),
@@ -1759,10 +1861,9 @@ static void Generate_InterpreterEnterBytecode(MacroAssembler* masm) {
 
   if (v8_flags.debug_code) {
     // Check function data field is actually a BytecodeArray object.
-    __ SmiTst(kInterpreterBytecodeArrayRegister, kScratchReg);
-    __ Assert(ne,
-              AbortReason::kFunctionDataShouldBeBytecodeArrayOnInterpreterEntry,
-              kScratchReg, Operand(zero_reg));
+    __ AssertNotSmi(
+        kInterpreterBytecodeArrayRegister,
+        AbortReason::kFunctionDataShouldBeBytecodeArrayOnInterpreterEntry);
     __ GetObjectType(kInterpreterBytecodeArrayRegister, a1, a1);
     __ Assert(eq,
               AbortReason::kFunctionDataShouldBeBytecodeArrayOnInterpreterEntry,
@@ -1945,13 +2046,10 @@ enum class OsrSourceTier {
 
 void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
                         Register maybe_target_code,
-                        Register expected_param_count) {
+                        Register expected_osr_offset) {
   Label jump_to_optimized_code;
   {
-    // If maybe_target_code is not null, no need to call into runtime. A
-    // precondition here is: if maybe_target_code is an InstructionStream
-    // object, it must NOT be marked_for_deoptimization (callers must ensure
-    // this).
+    // If maybe_target_code is not null, no need to call into runtime.
     __ CompareTaggedAndBranch(&jump_to_optimized_code, ne, maybe_target_code,
                               Operand(Smi::zero()));
   }
@@ -1959,9 +2057,9 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
   ASM_CODE_COMMENT(masm);
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
-    __ Push(expected_param_count);
+    __ Push(expected_osr_offset);
     __ CallRuntime(Runtime::kCompileOptimizedOSR);
-    __ Pop(expected_param_count);
+    __ Pop(expected_osr_offset);
   }
 
   // If the code object is null, just return to the caller.
@@ -1972,7 +2070,7 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
   __ bind(&jump_to_optimized_code);
 
   const Register scratch(a2);
-  CHECK(!AreAliased(maybe_target_code, expected_param_count, scratch));
+  CHECK(!AreAliased(maybe_target_code, expected_osr_offset, scratch));
 
   // OSR entry tracing.
   {
@@ -1984,12 +2082,23 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
     {
       FrameScope scope(masm, StackFrame::INTERNAL);
       // Preserve arguments.
-      __ Push(maybe_target_code, expected_param_count);
+      __ Push(maybe_target_code, expected_osr_offset);
       __ CallRuntime(Runtime::kLogOrTraceOptimizedOSREntry, 0);
-      __ Pop(maybe_target_code, expected_param_count);
+      __ Pop(maybe_target_code, expected_osr_offset);
     }
 
     __ bind(&next);
+  }
+
+  // The code may have been marked for deoptimization since the caller loaded
+  // it, e.g. by a GC during the budget interrupt. Return to the caller in that
+  // case. There are no further runtime calls between here and OSR entry.
+  {
+    Label not_marked;
+    __ TestCodeIsMarkedForDeoptimizationAndJump(maybe_target_code, scratch, eq,
+                                                &not_marked);
+    __ Ret();
+    __ bind(&not_marked);
   }
 
   if (source == OsrSourceTier::kInterpreter) {
@@ -1998,20 +2107,12 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
     __ LeaveFrame(StackFrame::STUB);
   }
 
-  // Check we are actually jumping to an OSR code object. This among other
-  // things ensures that the object contains deoptimization data below.
-  // Keep scratch's sign-extension same with another operand.
+  // Check we are jumping to an OSR code object compiled for this exact
+  // JumpLoop bytecode offset.
   __ Ld_w(scratch, FieldMemOperand(maybe_target_code, Code::kOsrOffsetOffset));
-  __ SbxCheck(Condition::kNotEqual, AbortReason::kExpectedOsrCode, scratch,
-              Operand(BytecodeOffset::None().ToInt()));
-
-  // Check the target has a matching parameter count. This ensures that the OSR
-  // code will correctly tear down our frame when leaving.
-  __ Ld_hu(scratch,
-           FieldMemOperand(maybe_target_code, Code::kParameterCountOffset));
-  __ SmiUntag(expected_param_count);
-  __ SbxCheck(Condition::kEqual, AbortReason::kOsrUnexpectedStackSize, scratch,
-              Operand(expected_param_count));
+  __ SmiUntag(expected_osr_offset);
+  __ SbxCheck(Condition::kEqual, AbortReason::kExpectedOsrCode, scratch,
+              Operand(expected_osr_offset));
 
   // Load deoptimization data from the code object.
   // <deopt_data> = <code>[#deoptimization_data_offset]
@@ -2019,6 +2120,21 @@ void OnStackReplacement(MacroAssembler* masm, OsrSourceTier source,
       scratch, MemOperand(maybe_target_code,
                           Code::kDeoptimizationDataOrInterpreterDataOffset -
                               kHeapObjectTag));
+
+  const Register osr_bytecode = expected_osr_offset;
+  __ LoadProtectedPointerField(
+      osr_bytecode,
+      MemOperand(scratch, TrustedFixedArray::OffsetOfElementAt(
+                              DeoptimizationData::kOsrBytecodeArrayIndex) -
+                              kHeapObjectTag));
+  {
+    UseScratchRegisterScope temps(masm);
+    Register frame_bytecode = temps.Acquire();
+    __ Ld_d(frame_bytecode,
+            MemOperand(fp, UnoptimizedFrameConstants::kBytecodeArrayFromFp));
+    __ SbxCheck(Condition::kEqual, AbortReason::kOsrUnexpectedBytecodeArray,
+                osr_bytecode, Operand(frame_bytecode));
+  }
 
   // Load the OSR entrypoint offset from the deoptimization data.
   // <osr_offset> = <deopt_data>[#header_size + #osr_pc_offset]
@@ -2041,7 +2157,7 @@ void Builtins::Generate_InterpreterOnStackReplacement(MacroAssembler* masm) {
   static_assert(D::kParameterCount == 2);
   OnStackReplacement(masm, OsrSourceTier::kInterpreter,
                      D::MaybeTargetCodeRegister(),
-                     D::ExpectedParameterCountRegister());
+                     D::ExpectedOsrOffsetRegister());
 }
 
 void Builtins::Generate_BaselineOnStackReplacement(MacroAssembler* masm) {
@@ -2052,7 +2168,7 @@ void Builtins::Generate_BaselineOnStackReplacement(MacroAssembler* masm) {
           MemOperand(fp, BaselineFrameConstants::kContextOffset));
   OnStackReplacement(masm, OsrSourceTier::kBaseline,
                      D::MaybeTargetCodeRegister(),
-                     D::ExpectedParameterCountRegister());
+                     D::ExpectedOsrOffsetRegister());
 }
 
 static void GenerateCall(MacroAssembler* masm, Register argc, Register target,
@@ -2439,7 +2555,11 @@ void Builtins::Generate_CallOrConstructVarargs(MacroAssembler* masm,
 
   // Check for stack overflow.
   Label stack_overflow;
-  __ StackOverflowCheck(len, kScratchReg, a5, &stack_overflow);
+  {
+    UseScratchRegisterScope temps(masm);
+    Register scratch = temps.Acquire();
+    __ StackOverflowCheck(len, scratch, a5, &stack_overflow);
+  }
 
   // Skip argument setup if we don't need to push any varargs.
   Label done;
@@ -2565,11 +2685,13 @@ void Builtins::Generate_CallOrConstructForwardVarargs(MacroAssembler* masm,
       Label loop;
       __ bind(&loop);
       {
+        UseScratchRegisterScope temps(masm);
+        Register scratch = temps.Acquire();
         __ Sub_w(a7, a7, Operand(1));
         __ Alsl_d(t0, a7, a6, kSystemPointerSizeLog2);
-        __ Ld_d(kScratchReg, MemOperand(t0, 0));
+        __ Ld_d(scratch, MemOperand(t0, 0));
         __ Alsl_d(t0, a7, a2, kSystemPointerSizeLog2);
-        __ St_d(kScratchReg, MemOperand(t0, 0));
+        __ St_d(scratch, MemOperand(t0, 0));
         __ Branch(&loop, ne, a7, Operand(zero_reg));
       }
     }
@@ -2601,10 +2723,14 @@ void Builtins::Generate_CallFunction(MacroAssembler* masm,
   // We need to convert the receiver for non-native sloppy mode functions.
   Label done_convert;
   __ Ld_wu(a3, FieldMemOperand(a2, offsetof(SharedFunctionInfo, flags_)));
-  __ And(kScratchReg, a3,
-         Operand(SharedFunctionInfo::IsNativeBit::kMask |
-                 SharedFunctionInfo::IsStrictBit::kMask));
-  __ Branch(&done_convert, ne, kScratchReg, Operand(zero_reg));
+  {
+    UseScratchRegisterScope temps(masm);
+    Register scratch = temps.Acquire();
+    __ And(scratch, a3,
+           Operand(SharedFunctionInfo::Flags::IsNativeBit::kMask |
+                   SharedFunctionInfo::Flags::IsStrictBit::kMask));
+    __ Branch(&done_convert, ne, scratch, Operand(zero_reg));
+  }
   {
     // ----------- S t a t e -------------
     //  -- a0 : the number of arguments
@@ -2700,8 +2826,12 @@ void Builtins::Generate_CallBoundFunctionImpl(MacroAssembler* masm) {
     __ Sub_d(t0, sp, Operand(a5));
     // Check the stack for overflow. We are not trying to catch interruptions
     // (i.e. debug break and preemption) here, so check the "real stack limit".
-    __ LoadStackLimit(kScratchReg, StackLimitKind::kRealStackLimit);
-    __ Branch(&done, hs, t0, Operand(kScratchReg));
+    {
+      UseScratchRegisterScope temps(masm);
+      Register scratch = temps.Acquire();
+      __ LoadStackLimit(scratch, StackLimitKind::kRealStackLimit);
+      __ Branch(&done, hs, t0, Operand(scratch));
+    }
     {
       FrameScope scope(masm, StackFrame::MANUAL);
       __ EnterFrame(StackFrame::INTERNAL);
@@ -2715,6 +2845,8 @@ void Builtins::Generate_CallBoundFunctionImpl(MacroAssembler* masm) {
 
   // Push [[BoundArguments]].
   {
+    UseScratchRegisterScope temps(masm);
+    Register scratch = temps.Acquire();
     Label loop, done_loop;
     __ Ld_wu(a4, FieldMemOperand(a2, offsetof(FixedArray, length_)));
     __ Add_d(a0, a0, Operand(a4));
@@ -2724,8 +2856,8 @@ void Builtins::Generate_CallBoundFunctionImpl(MacroAssembler* masm) {
     __ Sub_d(a4, a4, Operand(1));
     __ Branch(&done_loop, lt, a4, Operand(zero_reg));
     __ Alsl_d(a5, a4, a2, kTaggedSizeLog2);
-    __ LoadTaggedField(kScratchReg, MemOperand(a5, 0));
-    __ Push(kScratchReg);
+    __ LoadTaggedField(scratch, MemOperand(a5, 0));
+    __ Push(scratch);
     __ Branch(&loop);
     __ bind(&done_loop);
   }
@@ -2768,7 +2900,8 @@ void Builtins::Generate_ConstructFunction(MacroAssembler* masm) {
   __ LoadTaggedField(
       a4, FieldMemOperand(a1, offsetof(JSFunction, shared_function_info_)));
   __ Ld_wu(a4, FieldMemOperand(a4, offsetof(SharedFunctionInfo, flags_)));
-  __ And(a4, a4, Operand(SharedFunctionInfo::ConstructAsBuiltinBit::kMask));
+  __ And(a4, a4,
+         Operand(SharedFunctionInfo::Flags::ConstructAsBuiltinBit::kMask));
   __ Branch(&call_generic_stub, eq, a4, Operand(zero_reg));
 
   __ TailCallBuiltin(Builtin::kJSBuiltinsConstructStub);
@@ -2807,8 +2940,12 @@ void Builtins::Generate_ConstructBoundFunction(MacroAssembler* masm) {
     __ Sub_d(t0, sp, Operand(a5));
     // Check the stack for overflow. We are not trying to catch interruptions
     // (i.e. debug break and preemption) here, so check the "real stack limit".
-    __ LoadStackLimit(kScratchReg, StackLimitKind::kRealStackLimit);
-    __ Branch(&done, hs, t0, Operand(kScratchReg));
+    {
+      UseScratchRegisterScope temps(masm);
+      Register scratch = temps.Acquire();
+      __ LoadStackLimit(scratch, StackLimitKind::kRealStackLimit);
+      __ Branch(&done, hs, t0, Operand(scratch));
+    }
     {
       FrameScope scope(masm, StackFrame::MANUAL);
       __ EnterFrame(StackFrame::INTERNAL);
@@ -2822,6 +2959,8 @@ void Builtins::Generate_ConstructBoundFunction(MacroAssembler* masm) {
 
   // Push [[BoundArguments]].
   {
+    UseScratchRegisterScope temps(masm);
+    Register scratch = temps.Acquire();
     Label loop, done_loop;
     __ Ld_wu(a4, FieldMemOperand(a2, offsetof(FixedArray, length_)));
     __ Add_d(a0, a0, Operand(a4));
@@ -2831,8 +2970,8 @@ void Builtins::Generate_ConstructBoundFunction(MacroAssembler* masm) {
     __ Sub_d(a4, a4, Operand(1));
     __ Branch(&done_loop, lt, a4, Operand(zero_reg));
     __ Alsl_d(a5, a4, a2, kTaggedSizeLog2);
-    __ LoadTaggedField(kScratchReg, MemOperand(a5, 0));
-    __ Push(kScratchReg);
+    __ LoadTaggedField(scratch, MemOperand(a5, 0));
+    __ Push(scratch);
     __ Branch(&loop);
     __ bind(&done_loop);
   }
@@ -2975,8 +3114,8 @@ void Builtins::Generate_WasmLiftoffFrameSetup(MacroAssembler* masm) {
   __ bind(&done);
 
   // Increment the total invocation count of the function.
-  __ LoadTaggedField(scratch,
-                     FieldMemOperand(vector, OFFSET_OF_DATA_START(FixedArray)));
+  __ LoadTaggedSignedField(
+      scratch, FieldMemOperand(vector, OFFSET_OF_DATA_START(FixedArray)));
   if (SmiValuesAre31Bits()) {
     __ Add_w(scratch, scratch, Operand(Smi::FromInt(1)));
   } else {
@@ -3065,17 +3204,25 @@ void Builtins::Generate_WasmCompileLazy(MacroAssembler* masm) {
 }
 
 namespace {
-enum class DebugBreakKind { kBreak, kTrap };
+enum class DebugBreakKind {
+  kBreak,  // Breakpoint or stepping (WasmDebugBreak).
+  kTrap,   // Trap in debug code or trap handler (WasmTrapHandlerThrowTrap).
+};
 
 void Generate_WasmDebugBreakOrTrap(MacroAssembler* masm, DebugBreakKind kind) {
   HardAbortScope hard_abort(masm);  // Avoid calls to Abort.
   {
     FrameScope scope(masm, StackFrame::WASM_DEBUG_BREAK);
 
+    // Save all parameter registers. They might hold live values, we restore
+    // them after the runtime call (for kBreak), or allow DevTools to inspect
+    // them at trap sites (for kTrap).
+    // Note: For non-debug execution, saving registers and creating a
+    // WASM_DEBUG_BREAK frame for trap handler traps might be redundant, but
+    // traps are cold exceptional paths so this negligible overhead is fine to
+    // keep the landing pad and trap handling unified.
     UseScratchRegisterScope temps(masm);
     Register scratch = temps.Acquire();
-    // Save all parameter registers. They might hold live values, we restore
-    // them after the runtime call.
     __ MultiPush(WasmDebugBreakFrameConstants::kPushedGpRegs);
     {
       // Check if machine has simd enabled, if so push vector registers. If not
@@ -3160,7 +3307,7 @@ void Builtins::Generate_WasmDebugBreak(MacroAssembler* masm) {
   Generate_WasmDebugBreakOrTrap(masm, DebugBreakKind::kBreak);
 }
 
-void Builtins::Generate_WasmDebugTrap(MacroAssembler* masm) {
+void Builtins::Generate_WasmTrapHandlerThrowTrap(MacroAssembler* masm) {
   Generate_WasmDebugBreakOrTrap(masm, DebugBreakKind::kTrap);
 }
 
@@ -3469,6 +3616,12 @@ void Builtins::Generate_WasmTrapHandlerLandingPad(MacroAssembler* masm) {
   // position of the faulty memory access, however, is recorded at the fault
   // address. Therefore the stack trace code would not find the source position
   // if we used the fault address as the return address.
+  // Push MessageTemplate::kNone as trap reason for WasmTrapHandlerThrowTrap;
+  // the runtime will determine the actual trap reason from the trapping
+  // instruction.
+  static_assert(Smi::FromInt(static_cast<int>(MessageTemplate::kNone)).ptr() ==
+                0);
+  __ Push(zero_reg);
   __ Add_d(ra, kWasmTrapHandlerFaultAddressRegister, 1);
   __ TailCallBuiltin(Builtin::kWasmTrapHandlerThrowTrap);
 }
@@ -3495,10 +3648,8 @@ void Builtins::Generate_WasmSuspend(MacroAssembler* masm) {
       parent,
       FieldMemOperand(suspender, offsetof(WasmSuspenderObject, parent_)));
   DEFINE_REG(target_stack);
-  __ LoadExternalPointerField(
-      target_stack,
-      FieldMemOperand(parent, offsetof(WasmSuspenderObject, stack_)),
-      kWasmStackMemoryTag);
+  __ Ld_d(target_stack,
+          FieldMemOperand(parent, offsetof(WasmSuspenderObject, stack_)));
 
   SwitchStacks(masm, ExternalReference::wasm_suspend_stack(), target_stack,
                &resume, no_reg, {target_stack, suspender, parent});
@@ -3536,7 +3687,7 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   // Set a sentinel value for the spill slots visited by the GC.
   ResetWasmJspiFrameStackSlots(masm);
 
-  regs.ResetExcept(closure);
+  regs.ResetExcept(closure, kContextRegister);
 
   // -------------------------------------------
   // Load suspender from closure.
@@ -3557,8 +3708,8 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
       suspender,
       FieldMemOperand(resume_data,
                       offsetof(WasmResumeData, trusted_suspender_)),
-      kWasmSuspenderIndirectPointerTag);
-  regs.ResetExcept(suspender);
+      kWasmSuspenderTrustedPointerTag);
+  regs.ResetExcept(suspender, kContextRegister);
 
   // -------------------------------------------
   // Save current state.
@@ -3571,13 +3722,13 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
   // Call the C function.
   // -------------------------------------------
   DEFINE_REG(target_stack);
-  __ LoadExternalPointerField(
-      target_stack,
-      FieldMemOperand(suspender, offsetof(WasmSuspenderObject, stack_)),
-      kWasmStackMemoryTag);
+  __ Ld_d(target_stack,
+          FieldMemOperand(suspender, offsetof(WasmSuspenderObject, stack_)));
+  // Preserve kContextRegister across SwitchStacks; the kThrow path passes it to
+  // Runtime::kThrow (which needs a valid context for Isolate::Throw/debugger).
   SwitchStacks(masm, ExternalReference::wasm_resume_jspi_stack(), target_stack,
-               &suspend, suspender, {target_stack});
-  regs.ResetExcept(target_stack);
+               &suspend, suspender, {target_stack, kContextRegister});
+  regs.ResetExcept(target_stack, kContextRegister);
 
   // -------------------------------------------
   // Load state from target jmpbuf (longjmp).
@@ -3595,6 +3746,10 @@ void Generate_WasmResumeHelper(MacroAssembler* masm, wasm::OnResume on_resume) {
     // Pop this frame now. The unwinder expects that the first STACK_SWITCH
     // frame is the outermost one.
     __ LeaveFrame(StackFrame::WASM_JSPI);
+    // Enter an INTERNAL frame so Runtime::kThrow sees a valid frame for
+    // WasmReject while keeping WasmToJsWrapper's return PC paired with its
+    // frame.
+    __ EnterFrame(StackFrame::INTERNAL);
     // Forward the onRejected value to kThrow.
     __ Push(kReturnRegister0);
     __ CallRuntime(Runtime::kThrow);
@@ -3735,31 +3890,29 @@ void Builtins::Generate_WasmFXResumeThrowRef(MacroAssembler* masm) {
 
 void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSuspendDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSuspendDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSuspendDescriptor::GetRegisterParameter(1);
   Register arg_buffer = WasmFXSuspendDescriptor::GetRegisterParameter(2);
-  MemOperand sig(fp, 2 * kSystemPointerSize);
   Label resume;
-  __ Push(arg_buffer, cont, kContextRegister);
+  __ Push(cont, kContextRegister);
   {
     FrameScope scope(masm, StackFrame::MANUAL);
     DCHECK(!AreAliased(kCArgRegs[4], cont, arg_buffer));
     DCHECK(!AreAliased(kCArgRegs[5], arg_buffer));
-    __ PrepareCallCFunction(8, kCArgRegs[4]);
-    __ Move(kCArgRegs[4], tag);
+    __ PrepareCallCFunction(7, kCArgRegs[4]);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ Move(kCArgRegs[6], arg_buffer);
-    __ Ld_d(kCArgRegs[7], sig);
     __ li(kCArgRegs[0], ExternalReference::isolate_address());
     __ Move(kCArgRegs[1], sp);
     __ Move(kCArgRegs[2], fp);
     __ LoadLabelRelative(kCArgRegs[3], &resume);
-    __ CallCFunction(ExternalReference::wasm_suspend_wasmfx_stack(), 8);
+    __ CallCFunction(ExternalReference::wasm_suspend_wasmfx_stack(), 7);
   }
   Register target_stack = a1;
   __ Move(target_stack, kReturnRegister0);
   cont = kReturnRegister0;
-  __ Pop(arg_buffer, cont, kContextRegister);
+  __ Pop(cont, kContextRegister);
 
   Label ok;
   __ Branch(&ok, ne, target_stack, Operand(zero_reg));
@@ -3769,19 +3922,19 @@ void Builtins::Generate_WasmFXSuspend(MacroAssembler* masm) {
 
   __ bind(&ok);
   DCHECK_EQ(cont, kReturnRegister0);
-  DCHECK(!AreAliased(a4, arg_buffer, target_stack));
+  DCHECK_NE(a4, target_stack);
   LoadJumpBuffer(masm, target_stack, true, a4);
   __ Trap();
   __ bind(&resume);
   __ Move(kReturnRegister0, WasmFXResumeDescriptor::GetRegisterParameter(1));
   __ LeaveFrame(StackFrame::WASM_STACK_EXIT);
-  __ Drop(WasmFXSuspendDescriptor::GetStackParameterCount());
+  static_assert(WasmFXSuspendDescriptor::GetStackParameterCount() == 0);
   __ Ret();
 }
 
 void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
   __ EnterFrame(StackFrame::WASM_STACK_EXIT);
-  Register tag = WasmFXSwitchDescriptor::GetRegisterParameter(0);
+  Register tag_index = WasmFXSwitchDescriptor::GetRegisterParameter(0);
   Register cont = WasmFXSwitchDescriptor::GetRegisterParameter(1);
   Register target_stack_reg = WasmFXSwitchDescriptor::GetRegisterParameter(2);
   Register arg_buffer_reg = WasmFXSwitchDescriptor::GetRegisterParameter(3);
@@ -3798,10 +3951,10 @@ void Builtins::Generate_WasmFXSwitch(MacroAssembler* masm) {
     FrameScope scope(masm, StackFrame::MANUAL);
     DCHECK(!AreAliased(kCArgRegs[4], cont, target_stack_reg));
     DCHECK(!AreAliased(kCArgRegs[5], target_stack_reg));
-    DCHECK(!AreAliased(kCArgRegs[7], tag, cont, target_stack_reg));
+    DCHECK(!AreAliased(kCArgRegs[7], tag_index, cont, target_stack_reg));
     __ PrepareCallCFunction(9, scratch);
     __ Move(kCArgRegs[7], arg_buffer_reg);
-    __ Move(kCArgRegs[4], tag);
+    __ Move(kCArgRegs[4], tag_index);
     __ Move(kCArgRegs[5], cont);
     __ Move(kCArgRegs[6], target_stack_reg);
     __ Ld_d(scratch, sig_op);
@@ -3869,9 +4022,7 @@ void SwitchToAllocatedStack(MacroAssembler* masm, RegisterAllocator& regs,
   DEFINE_SCOPED(scratch)
   DEFINE_REG(stack)
   __ LoadRootRelative(stack, IsolateData::active_suspender_offset());
-  __ LoadExternalPointerField(
-      stack, FieldMemOperand(stack, offsetof(WasmSuspenderObject, stack_)),
-      kWasmStackMemoryTag);
+  __ Ld_d(stack, FieldMemOperand(stack, offsetof(WasmSuspenderObject, stack_)));
   SwitchStacks(masm, ExternalReference::wasm_start_stack(), stack, suspend,
                no_reg, {wasm_instance, wrapper_buffer});
 
@@ -4012,6 +4163,7 @@ void GenerateExceptionHandlingLandingPad(MacroAssembler* masm,
 
 void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
   bool stack_switch = mode == wasm::kPromise || mode == wasm::kStressSwitch;
+  Label stack_overflow;
   auto regs = RegisterAllocator::WithAllocatableGeneralRegisters();
 
   __ EnterFrame(stack_switch ? StackFrame::WASM_JSPI : StackFrame::JS_TO_WASM);
@@ -4030,6 +4182,12 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
   Label suspend;
   Register original_fp = no_reg;
   Register new_wrapper_buffer = no_reg;
+  // The first GP parameter holds the trusted instance data or the import data.
+  // This is handled specially.
+  constexpr int stack_params_offset =
+      (arraysize(wasm::kGpParamRegisters) - 1) * kSystemPointerSize +
+      arraysize(wasm::kFpParamRegisters) * kDoubleSize;
+
   if (stack_switch) {
     SwitchToAllocatedStack(masm, regs, implicit_arg, wrapper_buffer,
                            original_fp, new_wrapper_buffer, &suspend);
@@ -4055,15 +4213,57 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
                      JSToWasmWrapperFrameConstants::kResultArrayParamOffset));
       __ St_d(scratch,
               MemOperand(fp, WasmJspiFrameConstants::kResultArrayOffset));
+      __ St_d(zero_reg,
+              MemOperand(fp, WasmJspiFrameConstants::kGCScanSlotCountOffset));
     }
   }
   {
-    DEFINE_SCOPED(result_size);
-    __ Ld_d(result_size, MemOperand(wrapper_buffer,
-                                    JSToWasmWrapperFrameConstants::
-                                        kWrapperBufferStackReturnBufferSize));
-    __ slli_d(result_size, result_size, kSystemPointerSizeLog2);
-    __ Sub_d(sp, sp, result_size);
+    DEFINE_SCOPED(return_space);
+    // Calculate the stack space required for return values (in bytes).
+    __ Ld_d(return_space, MemOperand(wrapper_buffer,
+                                     JSToWasmWrapperFrameConstants::
+                                         kWrapperBufferStackReturnBufferSize));
+    __ slli_d(return_space, return_space, kSystemPointerSizeLog2);
+
+    // Preemptive Stack Overflow Check:
+    // Before allocating stack space for return values or pushing stack
+    // parameters (which could blindly overflow past the real stack limit,
+    // triggering DCHECK failures or crashes due to stack overflow), we
+    // calculate the total upcoming stack footprint and check if it fits.
+    {
+      // LocationAllocatorForParams reserves a fixed-size region of
+      // `stack_params_offset` bytes at `[params_start, params_start +
+      // stack_params_offset)` for all GP and FP register parameters (even if
+      // unused), and places stack parameters starting at `params_start +
+      // stack_params_offset`. Thus `params_end - params_start -
+      // stack_params_offset` is the exact stack parameter size (>= 0).
+      DEFINE_SCOPED(total_space);
+      __ Ld_d(
+          total_space,
+          MemOperand(wrapper_buffer,
+                     JSToWasmWrapperFrameConstants::kWrapperBufferParamEnd));
+      DEFINE_SCOPED(params_start);
+      __ Ld_d(
+          params_start,
+          MemOperand(wrapper_buffer,
+                     JSToWasmWrapperFrameConstants::kWrapperBufferParamStart));
+      __ Sub_d(total_space, total_space, params_start);
+      __ Sub_d(total_space, total_space, Operand(stack_params_offset));
+      __ Add_d(total_space, total_space, return_space);
+
+      // Compare sp - total_space with the real stack limit. If the subtraction
+      // would underflow it would compare as having room, so check that first.
+      __ Branch(&stack_overflow, ult, sp, Operand(total_space));
+      Register hypothetical_sp = total_space;
+      __ Sub_d(hypothetical_sp, sp, total_space);
+
+      DEFINE_SCOPED(stack_limit);
+      __ LoadStackLimit(stack_limit, StackLimitKind::kRealStackLimit);
+      __ Branch(&stack_overflow, ult, hypothetical_sp, Operand(stack_limit));
+    }
+
+    // Allocate stack space for return values.
+    __ Sub_d(sp, sp, return_space);
   }
 
   __ St_d(
@@ -4079,14 +4279,6 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
   for (auto reg : wasm::kGpParamRegisters) {
     regs.Reserve(reg);
   }
-
-  // The first GP parameter holds the trusted instance data or the import data.
-  // This is handled specially.
-  int stack_params_offset =
-      (arraysize(wasm::kGpParamRegisters) - 1) * kSystemPointerSize +
-      arraysize(wasm::kFpParamRegisters) * kDoubleSize;
-  int param_padding = stack_params_offset & kSystemPointerSize;
-  stack_params_offset += param_padding;
 
   {
     DEFINE_SCOPED(params_start);
@@ -4135,7 +4327,6 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
       next_offset += kSystemPointerSize;
     }
 
-    next_offset += param_padding;
     for (size_t i = 0; i < arraysize(wasm::kFpParamRegisters); ++i) {
       __ Fld_d(wasm::kFpParamRegisters[i],
                MemOperand(params_start, next_offset));
@@ -4144,8 +4335,6 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
     DCHECK_EQ(next_offset, stack_params_offset);
   }
 
-  __ St_d(zero_reg,
-          MemOperand(fp, WasmJspiFrameConstants::kGCScanSlotCountOffset));
   {
     DEFINE_SCOPED(call_target);
     __ LoadWasmCodePointer(
@@ -4225,6 +4414,22 @@ void JSToWasmWrapperHelper(MacroAssembler* masm, wasm::Promise mode) {
   if (mode == wasm::kPromise) {
     GenerateExceptionHandlingLandingPad(masm, regs, &return_promise);
   }
+
+  // OOL code for handling stack overflow.
+  __ bind(&stack_overflow);
+  if (stack_switch) {
+    __ Ld_d(kContextRegister,
+            MemOperand(fp, WasmJspiFrameConstants::kImplicitArgOffset));
+  } else {
+    __ Ld_d(kContextRegister,
+            MemOperand(fp, JSToWasmWrapperFrameConstants::kImplicitArgOffset));
+  }
+  {
+    UseScratchRegisterScope temps(masm);
+    GetContextFromImplicitArg(masm, kContextRegister, temps.Acquire());
+  }
+  __ CallRuntime(Runtime::kThrowStackOverflow);
+  __ Trap();
 }
 }  // namespace
 
@@ -4461,9 +4666,12 @@ void Builtins::Generate_WasmHandleStackOverflow(MacroAssembler* masm) {
   using ER = ExternalReference;
   Register frame_base = WasmHandleStackOverflowDescriptor::FrameBaseRegister();
   Register gap = WasmHandleStackOverflowDescriptor::GapRegister();
+  Register parameter_slots_size =
+      WasmHandleStackOverflowDescriptor::ParameterSlotsSizeRegister();
   {
     DCHECK_NE(kCArgRegs[1], frame_base);
     DCHECK_NE(kCArgRegs[3], frame_base);
+    __ mov(kCArgRegs[5], parameter_slots_size);
     __ mov(kCArgRegs[3], gap);
     __ mov(kCArgRegs[1], sp);
     __ sub_d(kCArgRegs[2], frame_base, kCArgRegs[1]);
@@ -4471,8 +4679,12 @@ void Builtins::Generate_WasmHandleStackOverflow(MacroAssembler* masm) {
     FrameScope scope(masm, StackFrame::INTERNAL);
     __ Push(kCArgRegs[3]);
     __ li(kCArgRegs[0], ER::isolate_address());
-    __ PrepareCallCFunction(5, kScratchReg);
-    __ CallCFunction(ER::wasm_grow_stack(), 5);
+    {
+      UseScratchRegisterScope temps(masm);
+      Register scratch = temps.Acquire();
+      __ PrepareCallCFunction(6, scratch);
+    }
+    __ CallCFunction(ER::wasm_grow_stack(), 6);
     __ Pop(gap);
     DCHECK_NE(kReturnRegister0, gap);
   }
@@ -4488,12 +4700,6 @@ void Builtins::Generate_WasmHandleStackOverflow(MacroAssembler* masm) {
     __ mov(fp, new_fp);
   }
   __ mov(sp, kReturnRegister0);
-  {
-    UseScratchRegisterScope temps(masm);
-    Register scratch = temps.Acquire();
-    __ li(scratch, StackFrame::TypeToMarker(StackFrame::WASM_SEGMENT_START));
-    __ St_d(scratch, MemOperand(fp, TypedFrameConstants::kFrameTypeOffset));
-  }
   __ Ret();
 
   __ bind(&call_runtime);
@@ -4513,6 +4719,10 @@ void Builtins::Generate_WasmHandleStackOverflow(MacroAssembler* masm) {
     __ LeaveFrame(StackFrame::INTERNAL);
     __ Ret();
   }
+}
+
+void Builtins::Generate_WasmReturnFromSegment(MacroAssembler* masm) {
+  __ Trap();
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
@@ -5216,6 +5426,8 @@ void Builtins::Generate_DeoptimizationEntry_LazyAfterFastCall(
   __ MultiPop(kCalleeSaveRegisters);
   __ MultiPopFPU(kCalleeSaveFPRegisters);
   __ LeaveFrame(StackFrame::INTERNAL);
+  __ TailCallBuiltin(Builtin::kDeoptimizationEntry_Lazy);
+
   __ bind(&no_exception);
   // Deoptimization expects that the return value of the API call is in the
   // return register. As we only allow deoptimization if the return type is
@@ -5250,7 +5462,7 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
       code_obj,
       FieldMemOperand(code_obj,
                       offsetof(SharedFunctionInfo, trusted_function_data_)),
-      kCodeIndirectPointerTag);
+      kCodeTrustedPointerTag);
 
   // For OSR entry it is safe to assume we always have baseline code.
   if (v8_flags.debug_code) {
@@ -5303,8 +5515,11 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
   // Get bytecode array from the stack frame.
   __ Ld_d(kInterpreterBytecodeArrayRegister,
           MemOperand(fp, InterpreterFrameConstants::kBytecodeArrayFromFp));
-  // Save the accumulator register, since it's clobbered by the below call.
-  __ Push(kInterpreterAccumulatorRegister);
+  // We only expect to be called from JumpLoop, which clobbers the accumulator,
+  // so we don't need to spill/preserve it.
+  AssertBytecodeEqual(masm, kInterpreterBytecodeArrayRegister,
+                      kInterpreterBytecodeOffsetRegister,
+                      interpreter::Bytecode::kJumpLoop);
   {
     __ Move(kCArgRegs[0], code_obj);
     __ Move(kCArgRegs[1], kInterpreterBytecodeOffsetRegister);
@@ -5315,7 +5530,8 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
   }
   __ LoadCodeInstructionStart(code_obj, code_obj, kJSEntrypointTag);
   __ Add_d(code_obj, code_obj, kReturnRegister0);
-  __ Pop(kInterpreterAccumulatorRegister);
+  // Load undefined into the accumulator so it holds a valid tagged value.
+  __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kUndefinedValue);
 
   // TODO(liuyu): Remove Ld as arm64 after register reallocation.
   __ Ld_d(kInterpreterBytecodeArrayRegister,
@@ -5326,10 +5542,8 @@ void Builtins::Generate_InterpreterOnStackReplacement_ToBaseline(
   __ bind(&install_baseline_code);
   {
     FrameScope scope(masm, StackFrame::INTERNAL);
-    __ Push(kInterpreterAccumulatorRegister);
     __ Push(closure);
     __ CallRuntime(Runtime::kInstallBaselineCode, 1);
-    __ Pop(kInterpreterAccumulatorRegister);
   }
   // Retry from the start after installing baseline code.
   __ Branch(&start);

@@ -165,7 +165,7 @@ MaybeHandle<T> ThrowBigIntTooBig(Isolate* isolate) {
   // behavior is accepted. To prevent the correctness fuzzer from detecting this
   // difference, we crash the program.
   if (v8_flags.correctness_fuzzer_suppressions) {
-    FATAL("Aborting on invalid BigInt length");
+    base::FatalNoSecurityImpact("Aborting on invalid BigInt length");
   }
   THROW_NEW_ERROR(isolate, NewRangeError(MessageTemplate::kBigIntTooBig));
 }
@@ -324,14 +324,16 @@ void MutableBigInt::CanonicalizeSlow(Tagged<MutableBigInt> result,
   }
   uint32_t to_trim = old_length - new_length;
   if (to_trim != 0) {
-    Heap* heap = Isolate::Current()->heap();
-    if (!HeapLayout::InAnyLargeSpace(result)) {
-      uint32_t old_size =
-          ALIGN_TO_ALLOCATION_ALIGNMENT(BigInt::SizeFor(old_length));
+    uint32_t old_size =
+        ALIGN_TO_ALLOCATION_ALIGNMENT(BigInt::SizeFor(old_length));
+    // Freshly allocated (never trimmed before), so size determines space.
+    DCHECK_EQ(old_size <= static_cast<uint32_t>(kMaxRegularHeapObjectSize),
+              !TrustedHeapLayout::InAnyLargeSpace(Isolate::Current(), result));
+    if (old_size <= static_cast<uint32_t>(kMaxRegularHeapObjectSize)) {
       uint32_t new_size =
           ALIGN_TO_ALLOCATION_ALIGNMENT(BigInt::SizeFor(new_length));
-      heap->NotifyObjectSizeChange(result, old_size, new_size,
-                                   ClearRecordedSlots{false});
+      Isolate::Current()->heap()->NotifyObjectSizeChange(
+          result, old_size, new_size, ClearRecordedSlots{false});
     }
     result->set_length(new_length, kReleaseStore);
 
@@ -889,7 +891,10 @@ void RightTrimString(Isolate* isolate, DirectHandle<SeqOneByteString> string,
       ALIGN_TO_ALLOCATION_ALIGNMENT(SeqOneByteString::SizeFor(chars_allocated));
   int needed_size =
       ALIGN_TO_ALLOCATION_ALIGNMENT(SeqOneByteString::SizeFor(chars_written));
-  if (needed_size < string_size && !HeapLayout::InAnyLargeSpace(*string)) {
+  // Freshly allocated (never trimmed before), so size determines space.
+  DCHECK_EQ(string_size <= kMaxRegularHeapObjectSize,
+            !TrustedHeapLayout::InAnyLargeSpace(isolate, *string));
+  if (needed_size < string_size && string_size <= kMaxRegularHeapObjectSize) {
     isolate->heap()->NotifyObjectSizeChange(*string, string_size, needed_size,
                                             ClearRecordedSlots{false});
   }
@@ -1010,12 +1015,22 @@ DirectHandle<String> BigInt::NoSideEffectsToString(
   DisallowGarbageCollection no_gc;
   char* characters = reinterpret_cast<char*>(result->GetChars(no_gc));
   bigint::Digits digits = bigint->digits();
-  // Resetting the budget should be enough to make sure the following ToString()
-  // can complete without checking for (termination) interrupt requests.
-  isolate->bigint_processor()->ResetInterruptCheckBudget();
-  isolate->bigint_processor()->ToString(characters, &chars_written, digits, 10,
-                                        bigint->sign());
+  // Ignore (termination) interrupt requests so the following ToString() can
+  // always complete.
+  bigint::Processor::IgnoreInterruptsScope ignore_interrupts(
+      isolate->bigint_processor());
+  bigint::Status status = isolate->bigint_processor()->ToString(
+      characters, &chars_written, digits, 10, bigint->sign());
+  DCHECK_EQ(status, bigint::Status::kOk);
+  USE(status);
   RightTrimString(isolate, result, chars_allocated, chars_written);
+#if DEBUG
+  // Verify that all characters have been written.
+  DCHECK_EQ(result->length(), chars_written);
+  for (uint32_t i = 0; i < chars_written; i++) {
+    DCHECK_NE(characters[i], bigint::kStringZapValue);
+  }
+#endif
   return result;
 }
 
@@ -1391,12 +1406,14 @@ MaybeDirectHandle<BigInt> BigInt::AsUintN(Isolate* isolate, uint64_t n,
   return MutableBigInt::MakeImmutable(result);
 }
 
-Handle<BigInt> BigInt::FromInt64(Isolate* isolate, int64_t n) {
-  if (n == 0) return MutableBigInt::Zero(isolate);
+template <typename IsolateT>
+Handle<BigInt> BigInt::FromInt64(IsolateT* isolate, int64_t n,
+                                 AllocationType allocation) {
+  if (n == 0) return MutableBigInt::Zero(isolate, allocation);
   static_assert(kDigitBits == 64 || kDigitBits == 32);
   uint32_t length = 64 / kDigitBits;
   Handle<MutableBigInt> result =
-      Cast<MutableBigInt>(isolate->factory()->NewBigInt(length));
+      Cast<MutableBigInt>(isolate->factory()->NewBigInt(length, allocation));
   bool sign = n < 0;
   result->initialize_bitfield(sign, length);
   uint64_t absolute;
@@ -1412,17 +1429,31 @@ Handle<BigInt> BigInt::FromInt64(Isolate* isolate, int64_t n) {
   result->set_64_bits(absolute);
   return MutableBigInt::MakeImmutable(result);
 }
+template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)
+    Handle<BigInt> BigInt::FromInt64(Isolate* isolate, int64_t n,
+                                     AllocationType allocation);
+template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)
+    Handle<BigInt> BigInt::FromInt64(LocalIsolate* isolate, int64_t n,
+                                     AllocationType allocation);
 
-Handle<BigInt> BigInt::FromUint64(Isolate* isolate, uint64_t n) {
-  if (n == 0) return MutableBigInt::Zero(isolate);
+template <typename IsolateT>
+Handle<BigInt> BigInt::FromUint64(IsolateT* isolate, uint64_t n,
+                                  AllocationType allocation) {
+  if (n == 0) return MutableBigInt::Zero(isolate, allocation);
   static_assert(kDigitBits == 64 || kDigitBits == 32);
   uint32_t length = 64 / kDigitBits;
   Handle<MutableBigInt> result =
-      Cast<MutableBigInt>(isolate->factory()->NewBigInt(length));
+      Cast<MutableBigInt>(isolate->factory()->NewBigInt(length, allocation));
   result->initialize_bitfield(false, length);
   result->set_64_bits(n);
   return MutableBigInt::MakeImmutable(result);
 }
+template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)
+    Handle<BigInt> BigInt::FromUint64(Isolate* isolate, uint64_t n,
+                                      AllocationType allocation);
+template EXPORT_TEMPLATE_DEFINE(V8_EXPORT_PRIVATE)
+    Handle<BigInt> BigInt::FromUint64(LocalIsolate* isolate, uint64_t n,
+                                      AllocationType allocation);
 
 MaybeDirectHandle<BigInt> BigInt::FromWords64(Isolate* isolate, int sign_bit,
                                               uint32_t words64_count,
@@ -1579,6 +1610,27 @@ void MutableBigInt_AbsoluteSubAndCanonicalize(Address result_addr,
   MutableBigInt::Canonicalize(result, R.len(), top_digit);
 }
 
+namespace {
+
+// Out of line, with the digits passed by value: {Processor::MultiplyLarge}
+// takes them by reference, which would force them onto the stack in the
+// caller's fast path as well.
+V8_NOINLINE int32_t MultiplyLargeAndCanonicalize(Isolate* isolate,
+                                                 Tagged<MutableBigInt> result,
+                                                 bigint::RWDigits Z,
+                                                 bigint::Digits X,
+                                                 bigint::Digits Y) {
+  bigint::Status status = isolate->bigint_processor()->MultiplyLarge(Z, X, Y);
+  if (status == bigint::Status::kInterrupted) {
+    return 1;
+  }
+
+  MutableBigInt::Canonicalize(result, Z.len(), Z.msd());
+  return 0;
+}
+
+}  // namespace
+
 // Returns 0 if it succeeded to obtain the result of multiplication.
 // Returns 1 if the computation is interrupted.
 int32_t MutableBigInt_AbsoluteMulAndCanonicalize(Address result_addr,
@@ -1600,14 +1652,7 @@ int32_t MutableBigInt_AbsoluteMulAndCanonicalize(Address result_addr,
   }
 
   Isolate* isolate = reinterpret_cast<Isolate*>(isolate_addr);
-
-  bigint::Status status = isolate->bigint_processor()->MultiplyLarge(Z, X, Y);
-  if (status == bigint::Status::kInterrupted) {
-    return 1;
-  }
-
-  MutableBigInt::Canonicalize(result, Z.len(), Z.msd());
-  return 0;
+  return MultiplyLargeAndCanonicalize(isolate, result, Z, X, Y);
 }
 
 int32_t MutableBigInt_AbsoluteDivAndCanonicalize(Address result_addr,
@@ -1657,7 +1702,8 @@ int32_t MutableBigInt_AbsoluteModAndCanonicalize(Address result_addr,
   if (y == heap->cached_bigint_divisor()) [[likely]] {
     bigint::Digits X = x->digits();
     bigint::Processor* processor = isolate->bigint_processor();
-    if (X.len() <= 2 * processor->GetCachedDivisor().len()) [[likely]] {
+    uint32_t cached_len = processor->GetCachedDivisor().len();
+    if (X.len() - cached_len <= cached_len) [[likely]] {
       bigint::RWDigits Z = result->rw_digits();
       bigint::digit_t top_digit = processor->CachedMod(Z, X);
       MutableBigInt::Canonicalize(result, Z.len(), top_digit);
@@ -1677,7 +1723,10 @@ int32_t MutableBigInt_AbsoluteModAndCanonicalize(Address result_addr,
         SBXCHECK(Y.len() >= 2 &&
                  Y.len() <= bigint::Processor::kMaxCachedModDivisorSize);
         heap->SetCachedBigIntDivisor(y);
-        processor->CachedMod_MakeInverse(Y);
+        if (processor->CachedMod_MakeInverse(Y) ==
+            bigint::Status::kInterrupted) {
+          return 1;
+        }
       }
     } else if (Y.len() >= 2 &&
                Y.len() <= bigint::Processor::kMaxCachedModDivisorSize) {

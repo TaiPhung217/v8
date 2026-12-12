@@ -8,6 +8,7 @@
 #include <memory>
 #include <set>
 
+#include "absl/container/flat_hash_set.h"
 #include "include/cppgc/heap-handle.h"
 #include "include/cppgc/heap-statistics.h"
 #include "include/cppgc/heap.h"
@@ -17,6 +18,7 @@
 #include "src/heap/cppgc-internal/compactor.h"
 #include "src/heap/cppgc-internal/heap-object-header.h"
 #include "src/heap/cppgc-internal/marker.h"
+#include "src/heap/cppgc-internal/memory.h"
 #include "src/heap/cppgc-internal/metric-recorder.h"
 #include "src/heap/cppgc-internal/object-allocator.h"
 #include "src/heap/cppgc-internal/platform.h"
@@ -53,6 +55,7 @@ namespace testing {
 class Heap;
 }  // namespace testing
 
+class AllocationSampler;
 class Platform;
 
 namespace internal {
@@ -78,8 +81,24 @@ class MoveListener {
                       size_t size_including_header) = 0;
 };
 
+class CheckedAllocationSampler final : public cppgc::AllocationSampler {
+ public:
+  CheckedAllocationSampler(HeapBase& heap, cppgc::AllocationSampler& sampler)
+      : heap_(heap), sampler_(sampler) {}
+
+  size_t GetSampleInterval() const final;
+  bool OnAllocated(void* address, size_t size) final;
+  void OnFreed(void* address) final;
+  bool OnMove(void* from, void* to, size_t size) final;
+
+ private:
+  HeapBase& heap_;
+  cppgc::AllocationSampler& sampler_;
+};
+
 // Base class for heap implementations.
-class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
+class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle,
+                                   public MoveListener {
  public:
   using StackSupport = cppgc::Heap::StackSupport;
   using MarkingType = cppgc::Heap::MarkingType;
@@ -96,7 +115,8 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
            const std::vector<std::unique_ptr<CustomSpaceBase>>& custom_spaces,
            StackSupport stack_support, MarkingType marking_support,
            SweepingType sweeping_support, GarbageCollector& garbage_collector,
-           std::optional<cppgc::StackStartMarker> stack_start_marker);
+           std::optional<cppgc::StackStartMarker> stack_start_marker,
+           cppgc::AllocationSampler* allocation_sampler = nullptr);
   virtual ~HeapBase();
 
   HeapBase(const HeapBase&) = delete;
@@ -107,6 +127,18 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
 
   cppgc::Platform* platform() { return platform_.get(); }
   const cppgc::Platform* platform() const { return platform_.get(); }
+
+  // Returns log2 of the commit page size of the platform's page allocator,
+  // i.e. of the size of a system page.
+  size_t commit_page_size_bits() const { return commit_page_size_bits_; }
+
+  // How free system pages on normal pages are purged when memory is released.
+  // Decommitted memory is inaccessible until it is recommitted.
+  PurgeMemoryMode purge_memory_mode() const { return purge_memory_mode_; }
+  // Sets the purge memory mode. Sweeping must not be in progress,
+  // `CanPurgeMemory()` must hold for modes other than `kOff`, and no memory
+  // may currently be purged when changing modes.
+  void set_purge_memory_mode(PurgeMemoryMode mode);
 
   FatalOutOfMemoryHandler& oom_handler() { return *oom_handler_.get(); }
   const FatalOutOfMemoryHandler& oom_handler() const {
@@ -135,6 +167,12 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
 
   ObjectAllocator& object_allocator() { return object_allocator_; }
   const ObjectAllocator& object_allocator() const { return object_allocator_; }
+
+  void AddSampledObject(HeapObjectHeader* header) {
+    sampled_objects_.insert(header);
+  }
+  void RemoveSampledObject(HeapObjectHeader* header);
+  void FilterSampledObjects();
 
   Sweeper& sweeper() { return sweeper_; }
   const Sweeper& sweeper() const { return sweeper_; }
@@ -181,6 +219,8 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
   virtual void clear_overridden_stack_state() = 0;
 
   std::optional<cppgc::StackStartMarker> stack_start_marker();
+
+  bool ShouldCheckForTLSOnStack() const;
 
   // Termination drops all roots (clears them out) and runs garbage collections
   // in a bounded fixed point loop  until no new objects are created in
@@ -240,6 +280,9 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
     name_for_unnamed_object_ = value;
   }
 
+  // MoveListener implementation:
+  void OnMove(Address from, Address to, size_t size_including_header) override;
+
   // Callback support so that other components can listen to when objects are
   // moved.
   bool HasMoveListeners() const { return !move_listeners_.empty(); }
@@ -296,6 +339,7 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
 
   RawHeap raw_heap_;
   std::shared_ptr<cppgc::Platform> platform_;
+  const size_t commit_page_size_bits_;
   std::unique_ptr<FatalOutOfMemoryHandler> oom_handler_;
 
 #if defined(LEAK_SANITIZER)
@@ -311,6 +355,7 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
   std::unique_ptr<heap::base::Stack> stack_;
   std::unique_ptr<PreFinalizerHandler> prefinalizer_handler_;
   std::unique_ptr<MarkerBase> marker_;
+  std::optional<CheckedAllocationSampler> allocation_sampler_;
 
   Compactor compactor_;
   ObjectAllocator object_allocator_;
@@ -340,11 +385,22 @@ class V8_EXPORT_PRIVATE HeapBase : public cppgc::HeapHandle {
 
   MarkingType marking_support_;
   SweepingType sweeping_support_;
+#if defined(V8_OS_WIN)
+  // Discarding memory on Windows does not decommit the memory and does not
+  // contribute to reduce the memory footprint. On the other hand, these calls
+  // become expensive the more memory is allocated in the system and can result
+  // in hangs. Thus, it is better to not discard on Windows.
+  PurgeMemoryMode purge_memory_mode_ = PurgeMemoryMode::kOff;
+#else
+  PurgeMemoryMode purge_memory_mode_ =
+      CanPurgeMemory() ? PurgeMemoryMode::kDiscard : PurgeMemoryMode::kOff;
+#endif
 
   HeapObjectNameForUnnamedObject name_for_unnamed_object_ =
       HeapObjectNameForUnnamedObject::kUseHiddenName;
 
   std::vector<MoveListener*> move_listeners_;
+  absl::flat_hash_set<HeapObjectHeader*> sampled_objects_;
 
   friend class MarkerBase::IncrementalMarkingTask;
   friend class cppgc::subtle::DisallowGarbageCollectionScope;

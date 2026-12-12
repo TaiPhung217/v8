@@ -12,29 +12,48 @@
 //
 // PRESUBMIT_INTENTIONALLY_MISSING_INCLUDE_GUARD
 
+// Enforces that `thenflag` is set to `true` if `cond` holds.
 #define DEFINE_IMPLICATION(cond, thenflag) \
   DEFINE_VALUE_IMPLICATION(cond, thenflag, true)
 
-// A weak implication will be overwritten by a normal implication or by an
-// explicit flag.
+// Enforces that `thenflag` is weakly set to `true` if `cond` holds. A weak
+// implication is overwritten by a normal implication or by an explicit flag.
 #define DEFINE_WEAK_IMPLICATION(cond, thenflag) \
   DEFINE_WEAK_VALUE_IMPLICATION(cond, thenflag, true)
 
+// Enforces that `thenflag` is weakly set to `false` if `cond` holds. A weak
+// implication is overwritten by a normal implication or by an explicit flag.
 #define DEFINE_WEAK_NEG_IMPLICATION(cond, thenflag) \
   DEFINE_WEAK_VALUE_IMPLICATION(cond, thenflag, false)
 
+// Enforces that `thenflag` is set to `false` if `cond` holds.
 #define DEFINE_NEG_IMPLICATION(cond, thenflag) \
   DEFINE_VALUE_IMPLICATION(cond, thenflag, false)
 
+// Enforces that `thenflag` is set to `false` if `whenflag` is `false`.
 #define DEFINE_NEG_NEG_IMPLICATION(whenflag, thenflag) \
   DEFINE_NEG_VALUE_IMPLICATION(whenflag, thenflag, false)
 
+// Unconditionally marks `flag` as unsafe (see `DISALLOW_UNSAFE_FLAG_IF`).
+#define DISALLOW_UNSAFE_FLAG(flag) DISALLOW_UNSAFE_FLAG_IF(true, flag)
+
 // With FLAG_MODE_DECLARE we declare the fields in the {FlagValues} struct.
-// Read-only flags are static constants instead of fields.
+// Read-only flags are empty non-static structs with [[no_unique_address]] so
+// they occupy no storage and can still be read uniformly via v8_flags.<name>
+// without triggering readability-static-accessed-through-instance.
 #if defined(FLAG_MODE_DECLARE)
 #define FLAG_FULL(ftype, ctype, nam, def, cmt) FlagValue<ctype> nam{def};
-#define FLAG_READONLY(ftype, ctype, nam, def, cmt) \
-  static constexpr FlagValue<ctype> nam{def};
+#define FLAG_READONLY(ftype, ctype, nam, def, cmt)                \
+  struct FlagValue_##nam {                                        \
+    using underlying_type = ctype;                                \
+    using is_readonly_flag = void;                                \
+    /* Implicitly convert to a {ctype}. Not marked {constexpr} so \
+     * we do not get compiler warnings about dead code. */        \
+    operator ctype() const { return def; }                        \
+    constexpr ctype value() const { return def; }                 \
+    FlagValue_##nam& operator=(const FlagValue_##nam&) = delete;  \
+  };                                                              \
+  V8_NO_UNIQUE_ADDRESS FlagValue_##nam nam{};
 
 // We need to define all of our default values so that the Flag structure can
 // access them by pointer.  These are just used internally inside of one .cc,
@@ -59,19 +78,22 @@
 
 // We produce the code to set flags when it is implied by another flag.
 #elif defined(FLAG_MODE_DEFINE_IMPLICATIONS)
+// Enforces that `thenflag` is set to `value` if `cond` holds.
 #define DEFINE_VALUE_IMPLICATION(cond, thenflag, value)                     \
   changed |= TriggerImplication(cond, #cond, &v8_flags.thenflag, #thenflag, \
-                                value, false);
+                                value, kStrongImplication);
 
-// A weak implication will be overwritten by a normal implication or by an
-// explicit flag.
+// Enforces that `thenflag` is weakly set to `value` if `cond` holds. A weak
+// implication is overwritten by a normal implication or by an explicit flag.
 #define DEFINE_WEAK_VALUE_IMPLICATION(cond, thenflag, value)                \
   changed |= TriggerImplication(cond, #cond, &v8_flags.thenflag, #thenflag, \
-                                value, true);
+                                value, kWeakImplication);
 
+// Executes `statement` if `cond` holds.
 #define DEFINE_GENERIC_IMPLICATION(cond, statement) \
   if (cond) statement;
 
+// Enforces that `statement` holds, reporting a flag error otherwise.
 #define DEFINE_REQUIREMENT(statement) \
   do {                                \
     if (V8_UNLIKELY(!(statement))) {  \
@@ -80,37 +102,53 @@
     }                                 \
   } while (false);
 
-// Enforce that a flag was not explicitly set via command line. Setting a value
-// via implications is still allowed.
-#define DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(cond, thenflag) \
-  TriggerNotExplicitlySetImplication(cond, #cond, #thenflag);
+// Enforces that `thenflag` is set to `value` if `whenflag` is `false`.
+#define DEFINE_NEG_VALUE_IMPLICATION(whenflag, thenflag, value)          \
+  changed |=                                                             \
+      TriggerImplication(!(whenflag), "!" #whenflag, &v8_flags.thenflag, \
+                         #thenflag, value, kStrongImplication);
 
-#define DEFINE_NEG_VALUE_IMPLICATION(whenflag, thenflag, value) \
-  changed |= TriggerImplication(!(whenflag), "!" #whenflag,     \
-                                &v8_flags.thenflag, #thenflag, value, false);
-
+// Enforces that `thenflag` is set to `thenvalue` if `whenflag != whenvalue`.
 #define DEFINE_NEG_VALUE_VALUE_IMPLICATION(whenflag, whenvalue, thenflag, \
                                            thenvalue)                     \
-  changed |=                                                              \
-      TriggerImplication(v8_flags.whenflag != whenvalue, #whenflag,       \
-                         &v8_flags.thenflag, #thenflag, thenvalue, false);
+  changed |= TriggerImplication(                                          \
+      !FlagValueEquals(v8_flags.whenflag.value(), whenvalue),             \
+      NegValuePremiseName(whenvalue, #whenflag, "!" #whenflag),           \
+      &v8_flags.thenflag, #thenflag, thenvalue, kStrongImplication);
 
-#define DEFINE_MIN_VALUE_IMPLICATION(flag, min_value)                     \
-  changed |=                                                              \
-      TriggerImplication(v8_flags.flag < min_value, #flag "<" #min_value, \
-                         &v8_flags.flag, #flag, min_value, false);
+// Enforces that `flag` is at least `min_value` (sets `flag = min_value` if
+// `flag < min_value`).
+#define DEFINE_MIN_VALUE_IMPLICATION(flag, min_value)                          \
+  changed |= TriggerImplication(v8_flags.flag < min_value,                     \
+                                #flag " < " #min_value, &v8_flags.flag, #flag, \
+                                min_value, kStrongImplication);
 
-#define DEFINE_MAX_VALUE_IMPLICATION(flag, max_value)                     \
-  changed |=                                                              \
-      TriggerImplication(v8_flags.flag > max_value, #max_value "<" #flag, \
-                         &v8_flags.flag, #flag, max_value, false);
+// Enforces that `flag` is at most `max_value` (sets `flag = max_value` if
+// `flag > max_value`).
+#define DEFINE_MAX_VALUE_IMPLICATION(flag, max_value)                          \
+  changed |= TriggerImplication(v8_flags.flag > max_value,                     \
+                                #flag " > " #max_value, &v8_flags.flag, #flag, \
+                                max_value, kStrongImplication);
 
+// Enforces that `thenflag` is set to `false` if `whenflag` holds, printing a
+// warning to stderr if both `whenflag` and `thenflag` are enabled.
 #define DEFINE_DISABLE_FLAG_IMPLICATION(whenflag, thenflag) \
   if (whenflag && thenflag) {                               \
     PrintF(stderr, "Warning: disabling flag --" #thenflag   \
                    " due to conflicting flags\n");          \
   }                                                         \
   DEFINE_VALUE_IMPLICATION(whenflag, thenflag, false)
+
+// If `disallow_unsafe_flags` is enabled and `cond` holds, reset `flag` to its
+// default value (or report a contradiction if contradictions are checked).
+// Otherwise, if `flag` still has a non-default value while `cond` holds, imply
+// `test_only_unsafe = true`.
+#define DISALLOW_UNSAFE_FLAG_IF(cond, flag)                                   \
+  if (cond) {                                                                 \
+    DEFINE_VALUE_IMPLICATION(disallow_unsafe_flags, flag, FLAGDEFAULT_##flag) \
+    DEFINE_NEG_VALUE_VALUE_IMPLICATION(flag, FLAGDEFAULT_##flag,              \
+                                       test_only_unsafe, true)                \
+  }
 
 // We apply a generic macro to the flags.
 #elif defined(FLAG_MODE_APPLY)
@@ -166,6 +204,11 @@
 #define DEFINE_NEG_VALUE_IMPLICATION(whenflag, thenflag, value)
 #endif
 
+#ifndef DEFINE_NEG_VALUE_VALUE_IMPLICATION
+#define DEFINE_NEG_VALUE_VALUE_IMPLICATION(whenflag, whenvalue, thenflag, \
+                                           thenvalue)
+#endif
+
 #ifndef DEFINE_MIN_VALUE_IMPLICATION
 #define DEFINE_MIN_VALUE_IMPLICATION(flag, min_value)
 #endif
@@ -182,8 +225,8 @@
 #define DEFINE_REQUIREMENT(statement)
 #endif
 
-#ifndef DEFINE_NOT_EXPLICITLY_SET_IMPLICATION
-#define DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(whenflag, thenflag)
+#ifndef DISALLOW_UNSAFE_FLAG_IF
+#define DISALLOW_UNSAFE_FLAG_IF(cond, flag)
 #endif
 
 #ifndef DEBUG_BOOL
@@ -246,10 +289,10 @@
 
 #define DEFINE_SMI(nam, def, cmt) \
   DEFINE_INT(nam, def, cmt)       \
-  DEFINE_REQUIREMENT(Internals::IsValidSmi(v8_flags.nam.value()))
+  DEFINE_REQUIREMENT(Internals::IsValidSmi(nam.value()))
 #define DEFINE_POSITIVE_SMI(nam, def, cmt) \
   DEFINE_UINT(nam, def, cmt)               \
-  DEFINE_REQUIREMENT(Internals::IsValidSmi(v8_flags.nam.value()))
+  DEFINE_REQUIREMENT(Internals::IsValidSmi(nam.value()))
 
 #ifdef DEBUG
 #define DEFINE_DEBUG_BOOL DEFINE_BOOL
@@ -281,15 +324,43 @@ DEFINE_BOOL(experimental, false,
 DEFINE_EXPERIMENTAL_FEATURE(array_destructure_bytecode,
                             "enable experimental ArrayDestructure bytecode")
 
-// Test-only flags that expose unsafe and/or unsupported configurations.
+// Test-only and unsafe flags: Flags that expose unsafe and/or unsupported
+// configurations. Defining a flag with DEFINE_UNSAFE_FLAG or marking an
+// existing flag with DISALLOW_UNSAFE_FLAG / DISALLOW_UNSAFE_FLAG_IF will:
+// 1. Imply --test-only-unsafe when the flag is set to an unsafe value (which
+//    causes d8 to print a warning).
+// 2. Prohibit/reset the flag when --disallow-unsafe-flags is set.
 DEFINE_BOOL(test_only_unsafe, false,
             "Indicates that V8 is running in an unsupported and unsafe "
             "configuration, e.g. used for internal testing. This flag is "
             "typically not set explicitly but instead enabled as an "
-            "implication of other flags")
-#define DEFINE_TEST_ONLY_FLAG(nam, cmt)                     \
+            "implication of other flags.")
+DEFINE_BOOL(disallow_unsafe_flags, false,
+            "Prevents the use of flags that are considered unsafe. Setting "
+            "this flag will make V8 treat unsafe flags as flag contradictions "
+            "and either crash, exit gracefully with a message, or reset them "
+            "(depending on the current FlagProcessingMode).")
+DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, test_only_unsafe)
+// Enable sandbox test mode which allows for using memory corruption APIs and
+// also installs the crash filter that determines whether issues are crashing
+// inside or outside of the sandbox.
+DEFINE_IMPLICATION(run_as_sandbox_security_poc, sandbox_testing)
+DEFINE_IMPLICATION(run_as_sandbox_security_poc, run_as_security_poc)
+DEFINE_IMPLICATION(run_as_security_poc, disallow_unsafe_flags)
+// LINT.IfChange(FuzzingImplications)
+DEFINE_IMPLICATION(sandbox_trap_fuzzing, sandbox_fuzzing)
+DEFINE_IMPLICATION(sandbox_fuzzing, fuzzing)
+DEFINE_IMPLICATION(hole_fuzzing, fuzzing)
+DEFINE_IMPLICATION(allow_natives_for_differential_fuzzing, fuzzing)
+DEFINE_IMPLICATION(fuzzing, disallow_unsafe_flags)
+// LINT.ThenChange(
+//     /src/d8/d8.cc:FuzzingImplications,
+//     /tools/testrunner/objects/testcase.py:FuzzingImplications
+// )
+
+#define DEFINE_UNSAFE_FLAG(nam, cmt)                        \
   FLAG(BOOL, bool, nam, false, cmt " (test-only / unsafe)") \
-  DEFINE_IMPLICATION(nam, test_only_unsafe)
+  DISALLOW_UNSAFE_FLAG(nam)
 
 // Developer features: These flags expose features that are only meant to be
 // used by developers for diagnosing purposes. These features should be robust
@@ -308,6 +379,12 @@ DEFINE_BOOL(disallow_developer_only_features, false,
   DEFINE_DEBUG_BOOL(name, false, comment " (developer-only)") \
   DEFINE_IMPLICATION(name, developer_only_features)           \
   DEFINE_NEG_IMPLICATION(disallow_developer_only_features, name)
+
+// Verification flags turn potentially silent miscompilations into crashes,
+// which in particular makes it easier for fuzzers to find those
+// miscompilations.
+#define DEFINE_VERIFICATION_FLAG(name, comment) \
+  DEFINE_BOOL(name, false, comment)
 
 DEFINE_STRING(flag_processing_mode, nullptr,
               "Control behavior for flag errors. Possible values: "
@@ -333,24 +410,21 @@ DEFINE_BOOL(builtin_subclassing, true,
 DEFINE_BOOL(enable_sharedarraybuffer_per_context, false,
             "enable the SharedArrayBuffer constructor per context")
 
-DEFINE_BOOL(js_nonextensible_applies_to_private, false,
-            "non-extensibility includes private fields")
-
 DEFINE_EXPERIMENTAL_FEATURE(
     for_of_optimization,
     "Experimental flag for improving ForOf loops on ArrayIterator")
-
-DEFINE_EXPERIMENTAL_FEATURE(
-    enable_queue_microtask,
-    "ship a native queueMicrotask implementation on the global object")
 
 #ifdef V8_INTL_SUPPORT
 DEFINE_BOOL(icu_timezone_data, true, "get information about timezones from ICU")
 DEFINE_STRING(icu_datetime_compat_lang, "*",
               "limits ICU date time compat changes to the given language")
 DEFINE_BOOL(
-    intl_date_time_pattern_generator_cache_eviction, false,
+    intl_date_time_pattern_generator_cache_eviction, true,
     "enable 9-entry cache eviction in DateTimePatternGeneratorCache")
+DEFINE_BOOL(use_icu4x_normalizer, false, "use ICU4X normalizer")
+#ifdef V8_ENABLE_ECMA402_ICU4X
+DEFINE_BOOL(ecma402_icu4x_plural_rules, false, "use ICU4X for Intl.PluralRules")
+#endif  // V8_ENABLE_ECMA402_ICU4X
 #endif
 
 #ifdef V8_ENABLE_DOUBLE_CONST_STORE_CHECK
@@ -501,7 +575,19 @@ DEFINE_UINT(
     scavenger_chaos_mode_threshold, 50,
     "Percentage of non-large young objects that will be promoted during "
     "Scavenger in chaos mode")
-DEFINE_REQUIREMENT(v8_flags.scavenger_chaos_mode_threshold <= 100)
+DEFINE_MAX_VALUE_IMPLICATION(scavenger_chaos_mode_threshold, 100u)
+
+DEFINE_UINT(scavenger_high_survival_threshold, 70,
+            "Percentage of the young generation capacity that has to survive a "
+            "scavenge for the young generation survival rate to be considered "
+            "high")
+DEFINE_MAX_VALUE_IMPLICATION(scavenger_high_survival_threshold, 100u)
+DEFINE_BOOL(scavenger_high_survival_promotion, true,
+            "Scavenger promotes all surviving young objects to old space if "
+            "the previous scavenge had a high survival rate")
+DEFINE_BOOL(scavenger_fast_growth, false,
+            "Grow the young generation right away and by twice the growth "
+            "factor if a scavenge had a high survival rate")
 
 #ifdef V8_ENABLE_LOCAL_OFF_STACK_CHECK
 #define V8_ENABLE_LOCAL_OFF_STACK_CHECK_BOOL true
@@ -555,12 +641,15 @@ DEFINE_BOOL(maglev_as_top_tier, false,
 DEFINE_IMPLICATION(maglev_as_top_tier, maglev)
 DEFINE_NEG_IMPLICATION(maglev_as_top_tier, turbofan)
 DEFINE_NEG_IMPLICATION(maglev_as_top_tier, turbolev)
+DEFINE_NEG_IMPLICATION(maglev_as_top_tier, turbolev_future)
+DEFINE_NEG_IMPLICATION(maglev_as_top_tier, stress_concurrent_inlining)
 
 DEFINE_BOOL(maglev_inlining, true,
             "enable inlining in the maglev optimizing compiler")
 DEFINE_BOOL(
     maglev_disable_builtin_reducers, false,
-    "disable eager builtin reducers in the maglev graph builder (for testing)")
+    "disable eager builtin reducers in the maglev graph builder to flush out "
+    "production bugs in post-inlining builtin reduction")
 DEFINE_BOOL(maglev_loop_peeling, true,
             "enable loop peeling in the maglev optimizing compiler")
 DEFINE_BOOL(maglev_optimistic_peeled_loops, true,
@@ -583,18 +672,12 @@ DEFINE_BOOL(maglev_inline_api_calls, false,
             "Inline CallApiCallback builtin into generated code")
 DEFINE_BOOL(maglev_cons_string_elision, true,
             "Native support for cons strings and their elision in maglev.")
-DEFINE_BOOL(maglev_pretenure_store_values, true,
-            "Recursively pretenure values which are stored into pretenured "
-            "allocation sites.")
 DEFINE_BOOL(maglev_poly_calls, true, "Support (inlining) polymorphic calls")
 DEFINE_BOOL(maglev_truncation, true, "Enable Maglev truncation pass")
 DEFINE_DEVELOPER_FLAG(trace_maglev_truncation, "trace maglev truncation pass")
 
-DEFINE_EXPERIMENTAL_FEATURE(maglev_licm, "loop invariant code motion")
 DEFINE_WEAK_IMPLICATION(maglev_future, maglev_speculative_hoist_phi_untagging)
 DEFINE_WEAK_IMPLICATION(maglev_future, maglev_inline_api_calls)
-DEFINE_WEAK_IMPLICATION(maglev_future, maglev_escape_analysis)
-DEFINE_WEAK_IMPLICATION(maglev_future, maglev_licm)
 
 DEFINE_BOOL(turbolev_truncated_int32_phis, true,
             "Enable truncated to int32 representation in the phi selector")
@@ -688,11 +771,11 @@ DEFINE_DEVELOPER_FLAG(turbolev_trace_loop_peeling,
 DEFINE_STRING(maglev_filter, "*", "optimization filter for the maglev compiler")
 DEFINE_STRING(maglev_print_filter, "*",
               "filter for maglev's tracing/printing options")
-DEFINE_BOOL(maglev_assert, false, "insert extra assertion in maglev code")
+DEFINE_VERIFICATION_FLAG(maglev_assert, "insert extra assertion in maglev code")
 DEFINE_DEBUG_BOOL(maglev_assert_stack_size, true,
                   "insert stack size checks before every IR node")
-DEFINE_EXPERIMENTAL_FEATURE(
-    maglev_assert_types, "Enable additional type assertions in generated code")
+DEFINE_VERIFICATION_FLAG(maglev_assert_types,
+                         "Enable additional type assertions in generated code")
 
 DEFINE_IMPLICATION(maglev_assert_types, turboshaft_enable_debug_features)
 DEFINE_BOOL(maglev_break_on_entry, false, "insert an int3 on maglev entries")
@@ -792,6 +875,9 @@ DEFINE_BOOL(
 DEFINE_BOOL_READONLY(dict_property_const_tracking,
                      V8_DICT_PROPERTY_CONST_TRACKING_BOOL,
                      "Use const tracking on dictionary properties")
+DEFINE_BOOL_READONLY(dict_prototypes, V8_DICT_PROTOTYPES_BOOL,
+                     "Keep prototypes in dictionary mode and track prototype "
+                     "validity cell dependencies on dictionary properties")
 
 DEFINE_BOOL(script_context_cells, true,
             "Use context cells in script contexts, ie, const tracking let and "
@@ -914,6 +1000,9 @@ DEFINE_NEG_IMPLICATION(jitless, always_sparkplug)
 #endif  // V8_ENABLE_SPARKPLUG
 #ifdef V8_ENABLE_MAGLEV
 DEFINE_NEG_IMPLICATION(jitless, maglev)
+DEFINE_NEG_IMPLICATION(jitless, maglev_as_top_tier)
+DEFINE_NEG_IMPLICATION(jitless, maglev_future)
+DEFINE_NEG_IMPLICATION(jitless, stress_maglev)
 #endif  // V8_ENABLE_MAGLEV
 DEFINE_NEG_IMPLICATION(jitless, turbolev)
 DEFINE_NEG_IMPLICATION(jitless, turbolev_future)
@@ -930,6 +1019,9 @@ DEFINE_BOOL(
 DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, turbofan)
 DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, turboshaft)
 DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, maglev)
+DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, maglev_as_top_tier)
+DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, maglev_future)
+DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, stress_maglev)
 DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, turbolev)
 DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, turbolev_future)
 DEFINE_NEG_IMPLICATION(disable_optimizing_compilers, wasm_in_js_inlining_body)
@@ -952,8 +1044,8 @@ DEFINE_BOOL(force_memory_protection_keys, false,
             "fail if memory protection key support is not available")
 DEFINE_IMPLICATION(force_memory_protection_keys, memory_protection_keys)
 
-DEFINE_BOOL(assert_types, false,
-            "generate runtime type assertions to test the typer")
+DEFINE_VERIFICATION_FLAG(assert_types,
+                         "generate runtime type assertions to test the typer")
 // TODO(tebbi): Support allocating types from background thread.
 DEFINE_NEG_IMPLICATION(assert_types, concurrent_recompilation)
 DEFINE_NEG_IMPLICATION(assert_types, concurrent_builtin_generation)
@@ -964,8 +1056,8 @@ DEFINE_NEG_IMPLICATION(turboshaft_assert_types, concurrent_recompilation)
 DEFINE_NEG_IMPLICATION(turboshaft_assert_types, concurrent_builtin_generation)
 
 // Enable verification of SimplifiedLowering in debug builds.
-DEFINE_BOOL(verify_simplified_lowering, false,
-            "verify graph generated by simplified lowering")
+DEFINE_VERIFICATION_FLAG(verify_simplified_lowering,
+                         "verify graph generated by simplified lowering")
 
 DEFINE_DEVELOPER_FLAG(trace_compilation_dependencies, "trace code dependencies")
 // Depend on --trace-deopt-verbose for reporting dependency invalidations.
@@ -981,30 +1073,17 @@ DEFINE_BOOL(unmap_holes, true, "unmap the page containing the holes.")
 
 DEFINE_BOOL_READONLY(allocation_site_tracking, V8_ALLOCATION_SITE_TRACKING_BOOL,
                      "Enable allocation site tracking")
-DEFINE_NEG_NEG_IMPLICATION(allocation_site_tracking,
-                           allocation_site_pretenuring)
 
 // Flags for experimental implementation features.
-DEFINE_BOOL(allocation_site_pretenuring, true,
-            "pretenure with allocation sites")
 DEFINE_BOOL(page_promotion, true, "promote pages based on utilization")
+DEFINE_BOOL(
+    page_promotion_on_evacuation_failure, true,
+    "promote new space pages in-place when evacuation fails in full GCs")
 DEFINE_INT(page_promotion_threshold, 70,
            "min percentage of live bytes on a page to enable fast evacuation "
            "in full GCs")
-DEFINE_INT(minor_ms_page_promotion_threshold, 50,
-           "min percentage of live bytes on a page to enable fast evacuation "
-           "in MinorMS")
-DEFINE_INT(minor_ms_page_promotion_max_lab_threshold, 30,
-           "max percentage of labs out of a page to still be considered for "
-           "page promotion")
-DEFINE_UINT(minor_ms_max_page_age, 4,
-            "max age for a page after which it is force promoted to old space")
 
 DEFINE_DEVELOPER_FLAG(trace_page_promotions, "trace page promotion decisions")
-DEFINE_DEVELOPER_FLAG(trace_pretenuring,
-                      "trace pretenuring decisions of HAllocate instructions")
-DEFINE_DEVELOPER_FLAG(trace_pretenuring_statistics,
-                      "trace allocation site pretenuring statistics")
 DEFINE_DEVELOPER_FLAG(trace_resize_large_object,
                       "trace resizing of large objects")
 DEFINE_BOOL(track_field_types, true, "track field types")
@@ -1022,18 +1101,6 @@ DEFINE_UINT(high_end_android_physical_memory_threshold, 8,
             "Enables high-end mode for devices with more than X GB of physical "
             "memory (if X greater than 0).")
 
-#ifdef V8_MINORMS_STRING_SHORTCUTTING
-DEFINE_BOOL(minor_ms_shortcut_strings, false,
-            "short cut strings during marking")
-// String shortcutting currently doesn't work with concurrent marking.
-DEFINE_NEG_IMPLICATION(minor_ms_shortcut_strings, concurrent_minor_ms_marking)
-#else
-DEFINE_BOOL_READONLY(minor_ms_shortcut_strings, false,
-                     "short cut strings during marking")
-#endif
-
-DEFINE_EXPERIMENTAL_FEATURE(feedback_normalization,
-                            "feed back normalization to constructors")
 // TODO(jkummerow): This currently adds too much load on the stub cache.
 DEFINE_BOOL_READONLY(internalize_on_the_fly, true,
                      "internalize string keys for generic keyed ICs on the fly")
@@ -1230,6 +1297,8 @@ DEFINE_STRING(sparkplug_filter, "*", "filter for Sparkplug baseline compiler")
 DEFINE_BOOL(sparkplug_needs_short_builtins, false,
             "only enable Sparkplug baseline compiler when "
             "--short-builtin-calls are also enabled")
+DEFINE_BOOL(sparkplug_reg_cache, false,
+            "cache bytecode registers in machine registers in Sparkplug code")
 DEFINE_INT(baseline_batch_compilation_threshold, 4 * KB,
            "the estimated instruction size of a batch to trigger compilation")
 DEFINE_DEVELOPER_FLAG(trace_baseline, "trace baseline compilation")
@@ -1242,33 +1311,8 @@ DEFINE_WEAK_IMPLICATION(trace_baseline, trace_baseline_batch_compilation)
 // Internalize into a shared string table in the shared isolate
 DEFINE_BOOL(shared_strings, false, "allow sharing of strings")
 DEFINE_IMPLICATION(shared_strings, shared_heap)
-DEFINE_EXPERIMENTAL_FEATURE(shared_string_table,
-                            "internalize strings into shared table")
-DEFINE_IMPLICATION(shared_string_table, shared_strings)
-DEFINE_IMPLICATION(harmony_struct, shared_string_table)
-DEFINE_BOOL_READONLY(always_use_string_forwarding_table, false,
-                     "use string forwarding table instead of thin strings for "
-                     "all strings (experimental)")
-DEFINE_IMPLICATION(always_use_string_forwarding_table, experimental)
-// With --always-use-string-forwarding-table, we can have young generation
-// string entries in the forwarding table, requiring table updates when these
-// strings get promoted to old space. Parallel GCs in client isolates
-// (enabled by --shared-heap) are not supported using a single shared
-// forwarding table.
-DEFINE_NEG_IMPLICATION(shared_heap, always_use_string_forwarding_table)
-
-DEFINE_BOOL(transition_strings_during_gc_with_stack, false,
-            "Transition strings during a full GC with stack")
-DEFINE_NEG_IMPLICATION(shared_string_table,
-                       transition_strings_during_gc_with_stack)
-
-DEFINE_SIZE_T(initial_shared_heap_size, 0,
-              "initial size of the shared heap (in Mbytes); "
-              "other heap size flags (e.g. initial_heap_size) take precedence")
-DEFINE_SIZE_T(
-    max_shared_heap_size, 0,
-    "max size of the shared heap (in Mbytes); "
-    "other heap size flags (e.g. max_shared_heap_size) take precedence")
+DEFINE_BOOL_READONLY(shared_string_table, false,
+                     "DEPRECATED. internalize strings into shared table")
 
 DEFINE_BOOL(concurrent_builtin_generation, false,
             "generate builtins concurrently on separate threads in mksnapshot")
@@ -1348,10 +1392,6 @@ DEFINE_BOOL_READONLY(opt, false,
                      "(Wasm uses separate flags)")
 #endif  // V8_ENABLE_TURBOFAN
 
-DEFINE_BOOL(
-    turbo_always_optimize_spills, true,
-    "optimize placement of all spill instructions, not just loop-top phis")
-
 DEFINE_BOOL(turbo_wasm_address_reassociation, true,
             "refactor address components for immediate indexing")
 
@@ -1405,7 +1445,7 @@ DEFINE_BOOL(
     trace_turbo_stack_accesses, false,
     "trace stack load/store counters for optimized code in run-time (x64 only)")
 
-// When fuzzing and concurrent compilation is enabled, disable Turbofan
+// When fuzzing and concurrent compilation is enabled, disable Turbofan/Maglev
 // tracing flags since reading/printing heap state is not thread-safe and
 // leads to false positives on TSAN bots.
 // TODO(chromium:1205289): Teach relevant fuzzers to not pass TF tracing
@@ -1421,6 +1461,8 @@ DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_graph)
 DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_scheduled)
+DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
+                                trace_turbo_scheduler)
 DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_reduction)
 #ifdef V8_ENABLE_SLOW_TRACING
@@ -1443,6 +1485,8 @@ DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
 #endif
 DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
                                 trace_turbo_stack_accesses)
+DEFINE_DISABLE_FLAG_IMPLICATION(fuzzing_and_concurrent_recompilation,
+                                trace_maglev)
 
 DEFINE_BOOL(turbo_verify, DEBUG_BOOL, "verify TurboFan graphs at each phase")
 DEFINE_STRING(turbo_verify_machine_graph, nullptr,
@@ -1473,6 +1517,8 @@ DEFINE_BOOL(turbo_stats_wasm, false,
 DEFINE_BOOL_READONLY(turbo_splitting, true,
                      "split nodes during scheduling in TurboFan")
 DEFINE_BOOL(turbo_inlining, true, "enable inlining in TurboFan")
+DEFINE_BOOL(forin_enumerator_holder, true,
+            "optimize for-in over packed elements using ForInEnumeratorHolder")
 DEFINE_BOOL(turbo_elide_frames, true, "enable frame elision in TurboFan")
 DEFINE_INT(max_inlined_bytecode_size, 460,
            "maximum size of bytecode for a single inlining")
@@ -1540,12 +1586,6 @@ DEFINE_BOOL(maglev_escape_analysis, true,
             "avoid inlined allocation of objects that cannot escape")
 DEFINE_DEVELOPER_FLAG(trace_maglev_escape_analysis,
                       "trace maglev escape analysis")
-DEFINE_EXPERIMENTAL_FEATURE(maglev_object_tracking,
-                            "track object changes to avoid escaping them")
-DEFINE_DEVELOPER_FLAG(trace_maglev_object_tracking,
-                      "trace load/stores from maglev virtual objects")
-DEFINE_WEAK_IMPLICATION(trace_maglev_graph_building,
-                        trace_maglev_object_tracking)
 DEFINE_WEAK_IMPLICATION(trace_maglev_graph_building, maglev_print_bytecode)
 
 // TODO(dmercadier): fix and re-enable string builder.
@@ -1686,10 +1726,8 @@ DEFINE_IMPLICATION(wasm_in_js_inlining_body, wasm_in_js_inlining_wrapper)
 DEFINE_BOOL(wasm_in_js_inlining_wrapper, true,
             "inline JS-to-Wasm wrappers via Turboshaft/Turbolev.")
 
-DEFINE_EXPERIMENTAL_FEATURE(
-    wasm_in_js_inlining_opt,
-    "enable optimizations for Wasm-in-JS inlining in Turboshaft")
-DEFINE_IMPLICATION(turbolev_future, wasm_in_js_inlining_opt)
+DEFINE_BOOL(wasm_in_js_inlining_opt, true,
+            "enable optimizations for Wasm-in-JS inlining in Turboshaft")
 
 DEFINE_BOOL(turboshaft_load_elimination, true,
             "enable Turboshaft's low-level load elimination for JS")
@@ -1701,6 +1739,9 @@ DEFINE_EXPERIMENTAL_FEATURE(turboshaft_random_rescheduling,
                             "enable Turboshaft's random rescheduling phase")
 DEFINE_BOOL(turboshaft_string_concat_escape_analysis, true,
             "enable Turboshaft's escape analysis for string concatenation")
+DEFINE_UINT(turboshaft_max_inline_string_equal_length, 16,
+            "maximum length of a one-byte constant string to inline in "
+            "Turboshaft StringEqual")
 
 DEFINE_BOOL(turboshaft_trusted_load_elimination, true,
             "enable Turboshaft's low level load elimination for trusted loads "
@@ -1713,17 +1754,19 @@ DEFINE_EXPERIMENTAL_FEATURE(turboshaft_typed_optimizations,
                             "performs optimizations based on type information")
 #if V8_TARGET_ARCH_ARM64
 DEFINE_BOOL(wasm_simd_opt, true, "enable optimizations for Webassembly SIMD")
-DEFINE_EXPERIMENTAL_FEATURE(future_wasm_simd_opt,
-                            "enable extra optimizations for Webassembly SIMD")
+DEFINE_BOOL(wasm_deep_shuffle_opt, false,
+            "enable WebAssembly SIMD shuffle-of-shuffle and pass-thru opts")
 DEFINE_EXPERIMENTAL_FEATURE(wasm_deinterleave_loads,
                             "enable deinterleaving loads for Webassembly SIMD")
-DEFINE_IMPLICATION(future_wasm_simd_opt, wasm_simd_opt)
-DEFINE_IMPLICATION(wasm_deinterleave_loads, wasm_simd_opt)
+DEFINE_NEG_NEG_IMPLICATION(wasm_simd_opt, wasm_deep_shuffle_opt)
+DEFINE_NEG_NEG_IMPLICATION(wasm_simd_opt, wasm_deinterleave_loads)
+DEFINE_WEAK_IMPLICATION(future, wasm_deep_shuffle_opt)
 #else
 DEFINE_BOOL_READONLY(wasm_simd_opt, false,
                      "enable optimizations for Webassembly SIMD")
-DEFINE_BOOL_READONLY(future_wasm_simd_opt, false,
-                     "enable extra optimizations for Webassembly SIMD")
+DEFINE_BOOL_READONLY(
+    wasm_deep_shuffle_opt, false,
+    "enable WebAssembly SIMD shuffle-of-shuffle and pass-thru opts")
 DEFINE_BOOL_READONLY(wasm_deinterleave_loads, false,
                      "enable deinterleaving loads for Webassembly SIMD")
 #endif  // V8_TARGET_ARCH_ARM64
@@ -1731,6 +1774,13 @@ DEFINE_BOOL_READONLY(wasm_deinterleave_loads, false,
 DEFINE_BOOL(turbolev, false,
             "use Turbolev (≈ Maglev + Turboshaft combined) as the 4th tier "
             "compiler instead of Turbofan")
+// ArrayDestructure bytecode is only supported in Turbolev, not Turbofan.
+DEFINE_WEAK_IMPLICATION(array_destructure_bytecode, turbolev)
+DEFINE_NEG_IMPLICATION(turbofan && !turbolev, array_destructure_bytecode)
+
+DEFINE_BOOL(turbolev_regexp_quick_check, false,
+            "reject regexp mismatches with an inline quick check in front of "
+            "calls to the fast regexp builtins")
 
 DEFINE_DEVELOPER_FLAG(print_turbolev_frontend,
                       "print Turbolev frontend (Maglev graphs)")
@@ -1744,6 +1794,8 @@ DEFINE_EXPERIMENTAL_FEATURE(
     turbolev_future,
     "enable Turbolev features that we want to ship in the not-too-far future")
 DEFINE_IMPLICATION(turbolev_future, turbolev)
+DEFINE_WEAK_IMPLICATION(turbolev_future, turbolev_regexp_quick_check)
+DEFINE_NEG_IMPLICATION(turbofan && !turbolev, forin_enumerator_holder)
 
 #if TAGGED_SIZE_8_BYTES
 // The FixedArray length padding is not aligned with the other fields, which is
@@ -1774,11 +1826,12 @@ DEFINE_BOOL(
     "avoid duplicated HeapNumber materializations in HeapNumberRequests")
 
 #ifdef DEBUG
-DEFINE_BOOL(turboshaft_verify_load_elimination, false,
-            "insert runtime checks to verify Late Load Elimination")
-DEFINE_BOOL(turboshaft_verify_load_store_taggedness, false,
-            "insert runtime checks to verify the representation of "
-            "loaded/stored values")
+DEFINE_VERIFICATION_FLAG(
+    turboshaft_verify_load_elimination,
+    "insert runtime checks to verify Late Load Elimination")
+DEFINE_VERIFICATION_FLAG(turboshaft_verify_load_store_taggedness,
+                         "insert runtime checks to verify the representation "
+                         "of loaded/stored values")
 DEFINE_IMPLICATION(turboshaft_verify_load_elimination,
                    deduplicate_heap_number_requests)
 DEFINE_UINT64(turboshaft_opt_bisect_limit, std::numeric_limits<uint64_t>::max(),
@@ -1787,9 +1840,9 @@ DEFINE_UINT64(turboshaft_opt_bisect_limit, std::numeric_limits<uint64_t>::max(),
 DEFINE_UINT64(turboshaft_opt_bisect_break, std::numeric_limits<uint64_t>::max(),
               "abort after a specified number of steps, useful for bisecting "
               "optimization bugs")
-DEFINE_BOOL(turboshaft_verify_reductions, false,
-            "check that turboshaft reductions are correct with respect to "
-            "inferred types")
+DEFINE_VERIFICATION_FLAG(turboshaft_verify_reductions,
+                         "check that turboshaft reductions are correct with "
+                         "respect to inferred types")
 DEFINE_DEVELOPER_FLAG(turboshaft_trace_typing,
                       "print typing steps of turboshaft type inference")
 DEFINE_DEVELOPER_FLAG(turboshaft_trace_reduction,
@@ -1817,8 +1870,8 @@ DEFINE_DEVELOPER_FLAG(
     "trace the translation from Maglev to Turboshaft in Turbolev")
 DEFINE_IMPLICATION(trace_turbolev_graph_building, turboshaft_trace_emitted)
 
-DEFINE_BOOL(verify_turboshaft, false,
-            "enable various verifications on Turboshaft")
+DEFINE_VERIFICATION_FLAG(verify_turboshaft,
+                         "enable various verifications on Turboshaft")
 DEFINE_IMPLICATION(verify_turboshaft, turboshaft_verify_load_elimination)
 DEFINE_IMPLICATION(verify_turboshaft, turboshaft_verify_load_store_taggedness)
 DEFINE_IMPLICATION(verify_turboshaft, turboshaft)
@@ -1979,8 +2032,8 @@ DEFINE_NEG_NEG_IMPLICATION(harmony_shipping, js_shipping)
 DEFINE_BOOL(wasm_generic_wrapper, true,
             "allow use of the generic js-to-wasm wrapper instead of "
             "per-signature wrappers")
-DEFINE_BOOL(wasm_unsafe_fast_api_wrapper, false, "allow use of the unsafe fast "
-            "API wrapper")
+DEFINE_UNSAFE_FLAG(wasm_unsafe_fast_api_wrapper,
+                   "allow use of the unsafe fast API wrapper")
 DEFINE_INT(wasm_num_compilation_tasks, 128,
            "maximum number of parallel compilation tasks for wasm")
 DEFINE_VALUE_IMPLICATION(single_threaded, wasm_num_compilation_tasks, 0)
@@ -1990,8 +2043,8 @@ DEFINE_DEVELOPER_FLAG(
     trace_wasm_offheap_memory,
     "print details of wasm off-heap memory when the memory measurement "
     "API is used")
-DEFINE_BOOL(
-    print_wasm_offheap_memory_size, false,
+DEFINE_DEVELOPER_FLAG(
+    print_wasm_offheap_memory_size,
     "print off-heap memory consumption per module and engine when they die")
 DEFINE_DEBUG_BOOL(trace_wasm_serialization, false,
                   "trace serialization/deserialization")
@@ -2007,6 +2060,8 @@ DEFINE_UINT(wasm_max_committed_code_mb, kMaxCommittedWasmCodeMB,
             "maximum committed code space for wasm (in MB)")
 DEFINE_UINT(wasm_max_code_space_size_mb, kDefaultMaxWasmCodeSpaceSizeMb,
             "maximum size of a single wasm code space")
+DEFINE_MAX_VALUE_IMPLICATION(wasm_max_code_space_size_mb,
+                             kDefaultMaxWasmCodeSpaceSizeMb)
 DEFINE_BOOL(wasm_tier_up, V8_ENABLE_TURBOFAN_BOOL,
             "enable tier up to the optimizing compiler (requires --liftoff to "
             "have an effect)")
@@ -2016,8 +2071,10 @@ DEFINE_NEG_NEG_IMPLICATION(liftoff, wasm_dynamic_tiering)
 DEFINE_BOOL(wasm_sync_tier_up, false, "run Wasm tier up jobs synchronously")
 DEFINE_INT(wasm_tiering_budget, 13'000'000,
            "budget for dynamic tiering (rough approximation of bytes executed")
+DEFINE_MIN_VALUE_IMPLICATION(wasm_tiering_budget, 1)
 DEFINE_SMI(wasm_wrapper_tiering_budget, wasm::kGenericWrapperBudget,
            "budget for wrapper tierup (number of calls until tier-up)")
+DEFINE_MIN_VALUE_IMPLICATION(wasm_wrapper_tiering_budget, 1)
 DEFINE_INT(max_wasm_functions, wasm::kV8MaxWasmDefinedFunctions,
            "maximum number of wasm functions defined in a module")
 DEFINE_INT(
@@ -2057,7 +2114,7 @@ DEFINE_VALUE_IMPLICATION(wasm_growable_stacks,
   wasm_stack_switching_stack_size, 1)
 DEFINE_BOOL(liftoff, true,
             "enable Liftoff, the baseline compiler for WebAssembly")
-DEFINE_BOOL(liftoff_only, false,
+DEFINE_BOOL(liftoff_only, !V8_ENABLE_TURBOFAN_BOOL,
             "disallow TurboFan compilation for WebAssembly (for testing)")
 DEFINE_IMPLICATION(liftoff_only, liftoff)
 DEFINE_NEG_IMPLICATION(liftoff_only, wasm_tier_up)
@@ -2081,18 +2138,16 @@ DEFINE_DEVELOPER_FLAG(
 // together with {liftoff} and {no_wasm_tier_up} to force some functions to be
 // compiled with TurboFan or for debug.
 DEFINE_INT(wasm_tier_mask_for_testing, 0,
-           "bitmask of declared(!) function indices to compile with TurboFan "
-           "instead of Liftoff")
+           "bitmask of defined (non-imported) function indices to compile with "
+           "TurboFan instead of Liftoff")
 DEFINE_INT(wasm_debug_mask_for_testing, 0,
-           "bitmask of declared(!) function indices to compile for debugging, "
-           "only applies if the tier is Liftoff")
-DEFINE_DEVELOPER_FLAG(
-    wasm_pgo_to_file,
-    "experimental: dump Wasm PGO information to a local file (for testing)")
+           "bitmask of defined (non-imported) function indices to compile for "
+           "debugging, only applies if the tier is Liftoff")
+DEFINE_UNSAFE_FLAG(wasm_pgo_to_file,
+                   "experimental: dump Wasm PGO information to a local file")
 DEFINE_NEG_IMPLICATION(wasm_pgo_to_file, single_threaded)
-DEFINE_DEVELOPER_FLAG(
-    wasm_pgo_from_file,
-    "experimental: read and use Wasm PGO data from a local file (for testing)")
+DEFINE_UNSAFE_FLAG(wasm_pgo_from_file,
+                   "experimental: read and use Wasm PGO data from a local file")
 
 #if V8_ENABLE_DRUMBRAKE
 // Wasm is put into interpreter-only mode. We repeat flag implications down
@@ -2128,17 +2183,20 @@ DEFINE_NEG_NEG_IMPLICATION(liftoff, wasm_deopt)
 DEFINE_SIZE_T(wasm_deopts_per_function_limit, 10,
               "limit of wasm deopts for a single function after which no "
               "further deopt points are emitted in Turbofan")
+DEFINE_BOOL(wasm_deopt_prune_dead_locals, true,
+            "omit dead locals from wasm deoptimization FrameStates")
+DEFINE_SIZE_T(wasm_deopt_max_slot_count, 4096,
+              "maximum total FrameState slots allowed for wasm deoptimization")
 
 // Unsafe additions to the GC proposal for performance experiments.
-DEFINE_TEST_ONLY_FLAG(
+DEFINE_UNSAFE_FLAG(
     wasm_assume_ref_cast_succeeds,
     "assume ref.cast always succeeds and skip the related type check")
-DEFINE_TEST_ONLY_FLAG(wasm_ref_cast_nop,
-                      "enable unsafe ref.cast_nop instruction")
-DEFINE_TEST_ONLY_FLAG(
+DEFINE_UNSAFE_FLAG(wasm_ref_cast_nop, "enable unsafe ref.cast_nop instruction")
+DEFINE_UNSAFE_FLAG(
     wasm_skip_null_checks,
     "skip null checks for call.ref and array and struct operations")
-DEFINE_TEST_ONLY_FLAG(wasm_skip_bounds_checks, "skip array bounds checks")
+DEFINE_UNSAFE_FLAG(wasm_skip_bounds_checks, "skip array bounds checks")
 
 // Experimental variants of the Custom Descriptors prototype implementation.
 DEFINE_EXPERIMENTAL_FEATURE(
@@ -2146,19 +2204,19 @@ DEFINE_EXPERIMENTAL_FEATURE(
 DEFINE_IMPLICATION(wasm_js_interop, wasm_custom_descriptors)
 DEFINE_BOOL(wasm_custom_descriptors_permitted, true,
             "Emergency off-switch for Custom Descriptors Origin Trial")
-DEFINE_EXPERIMENTAL_FEATURE(wasm_merged_descriptors,
-                            "merge Custom Descriptor into v8::internal::Map")
-DEFINE_IMPLICATION(wasm_merged_descriptors, wasm_custom_descriptors)
+DEFINE_BOOL(wasm_merged_descriptors, false,
+            "merge Custom Descriptor into v8::internal::Map")
+DEFINE_WEAK_IMPLICATION(future, wasm_merged_descriptors)
 
 DEFINE_DEBUG_BOOL(
     wasm_opt, true,
     "enable optimization when compiling Wasm functions with Turbofan")
 DEFINE_BOOL(wasm_bounds_checks, true,
             "enable bounds checks (disable for performance testing only)")
-DEFINE_NEG_VALUE_IMPLICATION(wasm_bounds_checks, test_only_unsafe, true)
+DISALLOW_UNSAFE_FLAG(wasm_bounds_checks)
 DEFINE_BOOL(wasm_stack_checks, true,
             "enable stack checks (disable for performance testing only)")
-DEFINE_NEG_VALUE_IMPLICATION(wasm_stack_checks, test_only_unsafe, true)
+DISALLOW_UNSAFE_FLAG(wasm_stack_checks)
 DEFINE_BOOL(
     wasm_enforce_bounds_checks, false,
     "enforce explicit bounds check even if the trap handler is available")
@@ -2283,6 +2341,11 @@ DEFINE_DEBUG_BOOL(trace_wasm_instances, false,
 // Flags for WASM SIMD256 revectorize
 #ifdef V8_ENABLE_WASM_SIMD256_REVEC
 DEFINE_DEVELOPER_FLAG(trace_wasm_revectorize, "trace wasm revectorize")
+#else
+// If the revectorization build flag is enabled, we define the flag in
+// feature-flags.h instead of here to follow the regular launch process format.
+DEFINE_BOOL_READONLY(wasm_revectorize, false,
+                     "enable 128 to 256 bit SIMD re-vectorization for Wasm")
 #endif  // V8_ENABLE_WASM_SIMD256_REVEC
 
 #if V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 || V8_TARGET_ARCH_RISCV64 || \
@@ -2300,6 +2363,7 @@ DEFINE_BOOL_READONLY(wasm_memory64_trap_handling, false,
 // DrumBrake flags.
 DEFINE_EXPERIMENTAL_FEATURE(wasm_jitless,
                             "Execute all wasm code in the Wasm interpreter")
+DEFINE_IMPLICATION(wasm_jitless, jitless)
 #ifdef V8_OS_TVOS
 // Enable wasm_jitless on tvOS where jit is not available.
 DEFINE_IMPLICATION(jitless, wasm_jitless)
@@ -2309,8 +2373,14 @@ DEFINE_BOOL(wasm_jitless_if_available_for_testing, false,
             "the 'v8_enable_drumbrake' flag is set.")
 DEFINE_IMPLICATION(wasm_jitless_if_available_for_testing, wasm_jitless)
 
-DEFINE_BOOL(drumbrake_compact_bytecode, false,
-            "Compress the Wasm interpreter bytecode")
+DEFINE_BOOL_READONLY(drumbrake_exnref, false,
+                     "enable new exception-handling support in the Wasm "
+                     "interpreter")
+
+// Disabled: pinned read-only so the compact bytecode encoding can never be
+// enabled, even via --drumbrake-compact-bytecode on the command line.
+DEFINE_BOOL_READONLY(drumbrake_compact_bytecode, false,
+                     "Compress the Wasm interpreter bytecode")
 DEFINE_DEVELOPER_FLAG(trace_drumbrake_compact_bytecode,
                       "Traces the Wasm interpreter compact bytecode")
 DEFINE_BOOL(drumbrake_fuzzer_timeout, false,
@@ -2370,14 +2440,15 @@ DEFINE_BOOL_READONLY(wasm_jitless, false,
                      "execute all Wasm code in the Wasm interpreter")
 DEFINE_BOOL(wasm_jitless_if_available_for_testing, false, "")
 DEFINE_NEG_IMPLICATION(wasm_jitless_if_available_for_testing, turbolev)
+DEFINE_BOOL_READONLY(drumbrake_exnref, false, "")
 #endif  // V8_ENABLE_DRUMBRAKE
 
 DEFINE_BOOL(wasm_allow_mixed_eh_for_testing, false,
-            "Allow mixed legacy and new exception handling instructions in the "
-            "same wasm module")
-// %WasmGenerateRandomModule() can generate modules with a mix of old and new EH
-// instructions, and crashes if the module does not compile.
-// So always allow mixing old and new EH for fuzzing.
+            "Allow legacy exception handling instructions to be used with new "
+            "exception handling or other new wasm features in the same module")
+// %WasmGenerateRandomModule() can generate modules mixing legacy EH with new
+// EH or other new features, and crashes if the module does not compile.
+// So always allow mixing legacy EH for fuzzing.
 DEFINE_IMPLICATION(fuzzing, wasm_allow_mixed_eh_for_testing)
 
 #if V8_TARGET_ARCH_ARM || V8_TARGET_ARCH_ARM64 || V8_TARGET_ARCH_X64 ||   \
@@ -2400,11 +2471,11 @@ DEFINE_IMPLICATION(wasm_code_coverage, wasm_opt)
 
 DEFINE_DEVELOPER_FLAG(trace_wasm_compilation_hints,
                       "trace compilation hints parsing and usage")
-DEFINE_TEST_ONLY_FLAG(
+DEFINE_UNSAFE_FLAG(
     wasm_generate_compilation_hints,
     "enable emitting compilation-hints sections for Wasm to a file")
-DEFINE_TEST_ONLY_FLAG(trace_wasm_generate_compilation_hints,
-                      "enable tracing wasm compilation hints generation")
+DEFINE_UNSAFE_FLAG(trace_wasm_generate_compilation_hints,
+                   "enable tracing wasm compilation hints generation")
 // Feedback collection is guarded by the --wasm-inlining flag.
 DEFINE_IMPLICATION(wasm_generate_compilation_hints, wasm_inlining)
 DEFINE_IMPLICATION(trace_wasm_generate_compilation_hints, wasm_inlining)
@@ -2421,10 +2492,10 @@ DEFINE_IMPLICATION(trace_wasm_generate_compilation_hints, liftoff)
 DEFINE_IMPLICATION(wasm_generate_compilation_hints, wasm_tier_up)
 DEFINE_IMPLICATION(trace_wasm_generate_compilation_hints, wasm_tier_up)
 // Compilation hints generation is incompatible with eager tier-up.
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(wasm_generate_compilation_hints,
-                                      wasm_eager_tier_up_function)
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(trace_wasm_generate_compilation_hints,
-                                      wasm_eager_tier_up_function)
+DEFINE_VALUE_IMPLICATION(wasm_generate_compilation_hints,
+  wasm_eager_tier_up_function, FLAGDEFAULT_wasm_eager_tier_up_function)
+DEFINE_VALUE_IMPLICATION(trace_wasm_generate_compilation_hints,
+  wasm_eager_tier_up_function , FLAGDEFAULT_wasm_eager_tier_up_function )
 // Compilation hints generation is not compatible with
 // --no-wasm-dynamic-tiering or --no-wasm-lazy-compilation.
 DEFINE_IMPLICATION(wasm_generate_compilation_hints, wasm_dynamic_tiering)
@@ -2432,10 +2503,8 @@ DEFINE_IMPLICATION(trace_wasm_generate_compilation_hints, wasm_dynamic_tiering)
 DEFINE_IMPLICATION(wasm_generate_compilation_hints, wasm_lazy_compilation)
 DEFINE_IMPLICATION(trace_wasm_generate_compilation_hints, wasm_lazy_compilation)
 // --single-threaded implies --no-wasm-tier-up.
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(wasm_generate_compilation_hints,
-                                      single_threaded)
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(trace_wasm_generate_compilation_hints,
-                                      single_threaded)
+DEFINE_NEG_IMPLICATION(wasm_generate_compilation_hints, single_threaded)
+DEFINE_NEG_IMPLICATION(trace_wasm_generate_compilation_hints, single_threaded)
 // Wasm compilation hints generation is incompatible with features that are not
 // implemented in liftoff yet.
 DEFINE_NEG_IMPLICATION(wasm_generate_compilation_hints, wasm_wasmfx)
@@ -2453,8 +2522,6 @@ DEFINE_INT(stress_sampling_allocation_profiler, 0,
            "Enables sampling allocation profiler with X as a sample interval")
 
 // Garbage collections flags.
-DEFINE_BOOL(lazy_new_space_shrinking, false,
-            "Enables the lazy new space shrinking strategy")
 DEFINE_SIZE_T(min_semi_space_size, 0,
               "min size of a semi-space (in MBytes), the new space consists of "
               "two semi-spaces")
@@ -2464,17 +2531,18 @@ DEFINE_SIZE_T(max_semi_space_size, 0,
 DEFINE_INT(semi_space_growth_factor, 2, "factor by which to grow the new space")
 // Set minimum semi space growth factor
 DEFINE_MIN_VALUE_IMPLICATION(semi_space_growth_factor, 2)
+DEFINE_SIZE_T(min_old_space_size, 0, "min size of the old space (in Mbytes)")
 DEFINE_SIZE_T(max_old_space_size, 0, "max size of the old space (in Mbytes)")
 DEFINE_SIZE_T(
     max_heap_size, 0,
     "max size of the heap (in Mbytes) "
     "both max_semi_space_size and max_old_space_size take precedence. "
     "All three flags cannot be specified at the same time.")
+DEFINE_REQUIREMENT(max_heap_size == 0 || max_semi_space_size == 0 ||
+                   max_old_space_size == 0)
 DEFINE_SIZE_T(initial_heap_size, 0, "initial size of the heap (in Mbytes)")
-DEFINE_SIZE_T(initial_old_space_size, 0, "initial old space size (in Mbytes)")
-DEFINE_SIZE_T(preconfigured_old_space_size, 32,
-              "preconfigured old space size (in Mbytes)")
-DEFINE_WEAK_VALUE_IMPLICATION(future, preconfigured_old_space_size, size_t{32})
+DEFINE_SIZE_T(initial_old_space_size, 0,
+              "initial size of the old space (in Mbytes)")
 DEFINE_BOOL(gc_global, false, "always perform global GCs")
 
 // TODO(12950): The next three flags only have an effect if
@@ -2529,14 +2597,9 @@ DEFINE_DEVELOPER_FLAG(
 
 DEFINE_INT(trace_allocation_stack_interval, -1,
            "print stack trace after <n> free-list allocations")
-DEFINE_INT(trace_duplicate_threshold_kb, 0,
-           "print duplicate objects in the heap if their size is more than "
-           "given threshold")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation, "report fragmentation for old space")
 DEFINE_DEVELOPER_FLAG(trace_fragmentation_verbose,
                       "report fragmentation for old space (detailed)")
-DEFINE_DEVELOPER_FLAG(minor_ms_trace_fragmentation,
-                      "trace fragmentation after marking")
 DEFINE_DEVELOPER_FLAG(trace_evacuation, "report evacuation statistics")
 DEFINE_DEVELOPER_FLAG(trace_mutator_utilization,
                       "print mutator utilization, allocation speed, gc speed")
@@ -2551,7 +2614,6 @@ DEFINE_INT(incremental_marking_hard_trigger, 0,
 DEFINE_BOOL(incremental_marking_unified_schedule, false,
             "Use a single schedule for determining a marking schedule between "
             "JS and C++ objects.")
-DEFINE_DEVELOPER_FLAG(trace_unmapper, "Trace the unmapping")
 DEFINE_BOOL(parallel_scavenge, true, "parallel scavenge")
 DEFINE_BOOL(minor_gc_task, true, "schedule minor GC tasks")
 DEFINE_UINT(minor_gc_task_trigger, 80,
@@ -2562,12 +2624,12 @@ DEFINE_DEVELOPER_FLAG(trace_parallel_scavenge, "trace parallel scavenge")
 DEFINE_EXPERIMENTAL_FEATURE(
     cppgc_young_generation,
     "run young generation garbage collections in Oilpan")
-// CppGC young generation (enables unified young heap) is based on Minor MS.
-DEFINE_IMPLICATION(cppgc_young_generation, minor_ms)
 // Unified young generation disables the unmodified wrapper reclamation
 // optimization.
 DEFINE_NEG_IMPLICATION(cppgc_young_generation, reclaim_unmodified_wrappers)
 DEFINE_BOOL(optimize_gc_for_battery, false, "optimize GC for battery")
+DEFINE_BOOL(cppgc_decommit_free_memory, false,
+            "decommit free memory on cppgc pages during memory reducing GCs")
 #if defined(V8_ATOMIC_OBJECT_FIELD_WRITES)
 DEFINE_BOOL(concurrent_marking, true, "use concurrent marking")
 #else
@@ -2597,13 +2659,6 @@ DEFINE_BOOL(parallel_gc_clearing, true,
             "use parallel threads to clear weak refs in the atomic pause.")
 DEFINE_BOOL(detect_ineffective_gcs_near_heap_limit, true,
             "trigger out-of-memory failure to avoid GC storm near heap limit")
-DEFINE_BOOL(
-    enforce_global_heap_limit, false,
-    "Enforce global size by causing an out-of-memory failure above heap limit")
-// Since the maximum v8_limit is 4Gb, this aligns with
-// ArrayBuffer::kMaxByteLength.
-DEFINE_INT(maximum_global_heap_limit_factor, 8,
-           "Ratio from v8 to global maximum heap size")
 DEFINE_FLOAT(
     ineffective_gc_size_threshold, 0.95,
     "Threshold on heap size to trigger out-of-memory failure near heap limit.")
@@ -2662,7 +2717,8 @@ DEFINE_DEVELOPER_FLAG(
     "trace native contexts that are expected to be garbage collected")
 DEFINE_IMPLICATION(trace_detached_contexts, track_detached_contexts)
 #ifdef VERIFY_HEAP
-DEFINE_BOOL(verify_heap, false, "verify heap pointers before and after GC")
+DEFINE_VERIFICATION_FLAG(verify_heap,
+                         "verify heap pointers before and after GC")
 DEFINE_BOOL(verify_heap_skip_remembered_set, false,
             "disable remembered set verification")
 #else
@@ -2679,18 +2735,24 @@ DEFINE_BOOL_READONLY(verify_write_barriers, V8_VERIFY_WRITE_BARRIERS_BOOL,
 #undef V8_VERIFY_WRITE_BARRIERS_BOOL
 DEFINE_BOOL(safepoint_bump_qos_class, true,
             "Bump priority for running threads to reach safepoint")
+DEFINE_BOOL(freeze_forces_marking_finalization, false,
+            "Forces finalizing marking when frozen state is notified")
 DEFINE_BOOL(move_object_start, true, "enable moving of object starts")
 DEFINE_BOOL(memory_reducer, true, "use memory reducer")
 DEFINE_BOOL(memory_reducer_for_small_heaps, true,
             "use memory reducer for small heaps")
-DEFINE_INT(memory_reducer_gc_count, 2,
-           "Maximum number of memory reducer GCs scheduled")
-DEFINE_REQUIREMENT(v8_flags.memory_reducer_gc_count > 0)
-DEFINE_INT(memory_reducer_delay_ms, 8'000, "Delay before memory reducer start")
-DEFINE_REQUIREMENT(v8_flags.memory_reducer_delay_ms > 0)
-DEFINE_INT(gc_memory_reducer_start_delay_ms, 30'000,
-           "Delay before memory reducer start")
-DEFINE_REQUIREMENT(v8_flags.gc_memory_reducer_start_delay_ms > 0)
+DEFINE_UINT(memory_reducer_gc_count, 2u,
+            "Maximum number of memory reducer GCs scheduled")
+DEFINE_MIN_VALUE_IMPLICATION(memory_reducer_gc_count, 1u)
+DEFINE_UINT(memory_reducer_delay_ms, 8'000u,
+            "Delay before memory reducer start")
+DEFINE_MIN_VALUE_IMPLICATION(memory_reducer_delay_ms, 1u)
+DEFINE_UINT(gc_memory_reducer_start_delay_ms, 30'000u,
+            "Delay before memory reducer start")
+DEFINE_MIN_VALUE_IMPLICATION(gc_memory_reducer_start_delay_ms, 1u)
+DEFINE_BOOL(memory_reducer_limit_based, false,
+            "Use the limit-based memory reducer that updates allocation limits "
+            "after a delay to trigger GC")
 DEFINE_FLOAT(
     external_memory_max_growing_factor, 1.1,
     "This is the upper bound for growing factor imposed on external memory.")
@@ -2698,7 +2760,7 @@ DEFINE_INT(external_memory_max_reasonable_size, 32,
            "Max external memory value (in GB) checked for a reasonable size, 0 "
            "to disable the check.")
 DEFINE_BOOL(
-    sqrt_allocation_limits, false,
+    sqrt_allocation_limits, true,
     "Old generation and global heap limit growth scale based on the sqrt of "
     "estimated GC cost.")
 DEFINE_INT(
@@ -2746,11 +2808,14 @@ DEFINE_INT(compaction_target_fragmentation_percent_for_reduce_memory, 20,
 DEFINE_INT(compaction_target_fragmentation_percent_for_optimize_memory, 20,
            "Target fragmentation % during compaction for GCs when "
            "ShouldOptimizeForMemoryUsage() = true")
+DEFINE_BOOL(shortcut_strings, false, "Shortcut Strings during GC")
 DEFINE_BOOL(shortcut_strings_with_stack, true,
             "Shortcut Strings during GC with stack")
 DEFINE_BOOL(stress_compaction, false,
             "Stress GC compaction to flush out bugs with moving objects")
 DEFINE_BOOL(resize_large_object, true, "Support resizing of large objects")
+DEFINE_BOOL(shrink_string_table, false,
+            "Shrink off-heap StringTable at Mark-Compact safepoint")
 DEFINE_BOOL(stress_compaction_random, false,
             "Stress GC compaction by selecting random percent of pages as "
             "evacuation candidates. Overrides stress_compaction.")
@@ -2802,18 +2867,17 @@ DEFINE_NEG_NEG_IMPLICATION(memory_pool, managed_zone_memory)
 DEFINE_BOOL(fuzzer_gc_analysis, false,
             "prints number of allocations and enables analysis mode for gc "
             "fuzz testing, e.g. --stress-marking, --stress-scavenge")
-DEFINE_INT(stress_marking, 0,
-           "force marking at random points between 0 and X (inclusive) percent "
-           "of the regular marking start limit")
-DEFINE_REQUIREMENT(v8_flags.stress_marking >= 0)
-DEFINE_REQUIREMENT(v8_flags.stress_marking <= 100)
-DEFINE_INT(stress_scavenge, 0,
-           "force scavenge at random points between 0 and X (inclusive) "
-           "percent of the new space capacity")
-DEFINE_REQUIREMENT(v8_flags.stress_scavenge >= 0)
-DEFINE_REQUIREMENT(v8_flags.stress_scavenge <= 100)
-DEFINE_VALUE_IMPLICATION(fuzzer_gc_analysis, stress_marking, 99)
-DEFINE_VALUE_IMPLICATION(fuzzer_gc_analysis, stress_scavenge, 99)
+DEFINE_UINT(
+    stress_marking, 0u,
+    "force marking at random points between 0 and X (inclusive) percent "
+    "of the regular marking start limit")
+DEFINE_MAX_VALUE_IMPLICATION(stress_marking, 100u)
+DEFINE_UINT(stress_scavenge, 0u,
+            "force scavenge at random points between 0 and X (inclusive) "
+            "percent of the new space capacity")
+DEFINE_MAX_VALUE_IMPLICATION(stress_scavenge, 100u)
+DEFINE_VALUE_IMPLICATION(fuzzer_gc_analysis, stress_marking, 99u)
+DEFINE_VALUE_IMPLICATION(fuzzer_gc_analysis, stress_scavenge, 99u)
 DEFINE_BOOL(
     reclaim_unmodified_wrappers, true,
     "reclaim otherwise unreachable unmodified wrapper objects when possible")
@@ -2853,18 +2917,6 @@ DEFINE_NEG_NEG_IMPLICATION(cppheap_incremental_marking,
 DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, cppheap_concurrent_marking)
 DEFINE_WEAK_IMPLICATION(concurrent_marking, cppheap_concurrent_marking)
 
-DEFINE_BOOL(memory_balancer, false,
-            "use membalancer, "
-            "a new heap limit balancing algorithm")
-DEFINE_FLOAT(memory_balancer_c_value, 3e-10,
-             "c value for membalancer. "
-             "A special constant to balance between memory and space tradeoff. "
-             "The smaller the more memory it uses.")
-DEFINE_NEG_IMPLICATION(memory_balancer, memory_reducer)
-DEFINE_DEVELOPER_FLAG(trace_memory_balancer, "print memory balancer behavior.")
-DEFINE_BOOL(late_heap_limit_check, true,
-            "skips heap limit check for early GCs on allocation failure.")
-
 // assembler-ia32.cc / assembler-arm.cc / assembler-arm64.cc / assembler-x64.cc
 #ifdef V8_ENABLE_DEBUG_CODE
 DEFINE_BOOL(debug_code, DEBUG_BOOL,
@@ -2886,12 +2938,11 @@ DEFINE_BOOL_READONLY(debug_code, false, "")
 DEFINE_BOOL_READONLY(trap_on_abort, true, "")
 DEFINE_BOOL_READONLY(slow_debug_code, false, "")
 #endif
-DEFINE_BOOL(enforce_x64_16byte_alignment, false,
-            "enforce 16-byte stack alignment on x64 platforms")
 #ifdef V8_CODE_COMMENTS
-DEFINE_BOOL(code_comments, false,
-            "emit comments in code disassembly; for more readable source "
-            "positions you should add --no-concurrent_recompilation")
+DEFINE_DEVELOPER_FLAG(
+    code_comments,
+    "emit comments in code disassembly; for more readable source "
+    "positions you should add --no-concurrent_recompilation")
 #else
 DEFINE_BOOL_READONLY(code_comments, false, "")
 #endif
@@ -2924,13 +2975,19 @@ DEFINE_BOOL(enable_apx_f_cmovcc, false,
             "enable use of APX cmovcc for x64 conditional move patterns")
 DEFINE_BOOL(enable_apx_f_ccmp, false,
             "enable use of APX ccmp/ctest for x64 conditional compare patterns")
+DEFINE_BOOL(enable_apx_f_egpr, false,
+            "enable use of APX extended general-purpose registers (r16-r31)")
 DEFINE_IMPLICATION(enable_apx_f_setzucc, enable_apx_f)
 DEFINE_IMPLICATION(enable_apx_f_cmovcc, enable_apx_f)
 DEFINE_IMPLICATION(enable_apx_f_ccmp, enable_apx_f)
+DEFINE_IMPLICATION(enable_apx_f_egpr, enable_apx_f)
 #endif
 #ifdef V8_ENABLE_AVX10_1
 DEFINE_BOOL(enable_avx10_1, false,
             "enable use of AVX10.1 instructions if available")
+DEFINE_BOOL(enable_avx10_2, false,
+            "enable use of AVX10.2 instructions if available")
+DEFINE_IMPLICATION(enable_avx10_2, enable_avx10_1)
 #endif
 DEFINE_STRING(arm_arch, ARM_ARCH_DEFAULT,
               "generate instructions for the selected ARM architecture if "
@@ -3043,8 +3100,7 @@ DEFINE_BOOL(force_slow_path, false, "always take the slow path for builtins")
 DEFINE_BOOL(test_small_max_function_context_stub_size, false,
             "enable testing the function context size overflow path "
             "by making the maximum size smaller")
-DEFINE_WEAK_IMPLICATION(future, fast_api_indexof)
-DEFINE_BOOL(fast_api_indexof, false, "enable using indexOf Api callbacks")
+DEFINE_BOOL(fast_api_indexof, true, "enable using indexOf Api callbacks")
 DEFINE_BOOL(fast_api_iterable_to_list, true,
             "enable fast path for IterableToList for indexed interceptors")
 
@@ -3056,10 +3112,10 @@ DEFINE_INT(switch_table_spread_threshold, 3,
            "allow the jump table used for switch statements to span a range "
            "of integers roughly equal to this number times the number of "
            "clauses in the switch")
-DEFINE_INT(switch_table_min_cases, 6,
-           "the number of Smi integer cases present in the switch statement "
-           "before using the jump table optimization")
-DEFINE_REQUIREMENT(v8_flags.switch_table_min_cases > 0)
+DEFINE_UINT(switch_table_min_cases, 6u,
+            "the number of Smi integer cases present in the switch statement "
+            "before using the jump table optimization")
+DEFINE_MIN_VALUE_IMPLICATION(switch_table_min_cases, 1u)
 // Note that enabling this stress mode might result in a failure to compile
 // even a top-level code.
 DEFINE_UINT(stress_lazy_compilation, 0,
@@ -3170,6 +3226,15 @@ DEFINE_NEG_IMPLICATION(fuzzing, hard_abort)
 DEFINE_NEG_IMPLICATION(hole_fuzzing, hard_abort)
 DEFINE_NEG_IMPLICATION(sandbox_fuzzing, hard_abort)
 
+// fuzzilli
+#if defined(V8_FUZZILLI) || defined(V8_REDLINE)
+DEFINE_BOOL(fuzzilli_enable_optimized_code_coverage, false,
+            "enable optimized code coverage for fuzzilli")
+#else
+DEFINE_BOOL_READONLY(fuzzilli_enable_optimized_code_coverage, false,
+                     "enable optimized code coverage for fuzzilli")
+#endif
+
 // disassembler
 DEFINE_BOOL(log_colour, ENABLE_LOG_COLOUR,
             "When logging, try to use coloured output.")
@@ -3257,6 +3322,12 @@ DEFINE_INT(fast_properties_soft_limit, 12,
            "limits the number of properties that can be added to an object "
            "using keyed store before transitioning to dictionary mode")
 
+// runtime-literals.cc
+DEFINE_BOOL(fast_null_proto_literals, false,
+            "create object literals with __proto__: null and boilerplate "
+            "properties in fast mode instead of dictionary mode")
+DEFINE_WEAK_IMPLICATION(future, fast_null_proto_literals)
+
 DEFINE_BOOL(native_code_counters, DEBUG_BOOL,
             "generate extra code for manipulating stats counters")
 
@@ -3265,19 +3336,13 @@ DEFINE_BOOL(native_code_counters, DEBUG_BOOL,
 // feature-flags.h instead of here to follow the regular launch process format.
 DEFINE_BOOL_READONLY(sparkplug_plus, false,
                      "enable dynamic patching on JS baseline code")
-DEFINE_BOOL_READONLY(sparkplug_inline_smi, false,
-                     "inline the Smi fast path of embedded feedback "
-                     "operations into baseline code")
 #endif
 DEFINE_IMPLICATION(sparkplug_plus, short_builtin_calls)
 
 DEFINE_BOOL(super_ic, true, "use an IC for super property loads")
 
-DEFINE_EXPERIMENTAL_FEATURE(mega_dom_ic, "use MegaDOM IC state for API objects")
-
 DEFINE_UINT(homomorphic_ic_count, 8, "local cache size in homomorphic ICs")
-DEFINE_REQUIREMENT(
-    base::bits::IsPowerOfTwo(v8_flags.homomorphic_ic_count.value()))
+DEFINE_REQUIREMENT(base::bits::IsPowerOfTwo(homomorphic_ic_count.value()))
 
 // objects.cc
 DEFINE_DEVELOPER_FLAG(trace_prototype_users,
@@ -3294,7 +3359,6 @@ DEFINE_BOOL(allow_natives_for_differential_fuzzing, false,
             "allow only natives explicitly allowlisted for differential "
             "fuzzers")
 DEFINE_IMPLICATION(allow_natives_for_differential_fuzzing, allow_natives_syntax)
-DEFINE_IMPLICATION(allow_natives_for_differential_fuzzing, fuzzing)
 DEFINE_BOOL(parse_only, false, "only parse the sources")
 
 // simulator-arm.cc and simulator-arm64.cc.
@@ -3307,17 +3371,17 @@ DEFINE_INT(stop_sim_at, 0, "Simulator stop after x number of instructions")
 #if defined(V8_TARGET_ARCH_ARM64) || defined(V8_TARGET_ARCH_MIPS64) ||  \
     defined(V8_TARGET_ARCH_PPC64) || defined(V8_TARGET_ARCH_RISCV64) || \
     defined(V8_TARGET_ARCH_LOONG64)
-DEFINE_INT(sim_stack_alignment, 16,
-           "Stack alignment in bytes in simulator. This must be a power of two "
-           "and it must be at least 16. 16 is default.")
-DEFINE_REQUIREMENT(
-    v8_flags.sim_stack_alignment >= 16 &&
-    base::bits::IsPowerOfTwo(v8_flags.sim_stack_alignment.value()))
+DEFINE_UINT(
+    sim_stack_alignment, 16u,
+    "Stack alignment in bytes in simulator. This must be a power of two "
+    "and it must be at least 16. 16 is default.")
+DEFINE_MIN_VALUE_IMPLICATION(sim_stack_alignment, 16u)
+DEFINE_REQUIREMENT(base::bits::IsPowerOfTwo(sim_stack_alignment.value()))
 #else
-DEFINE_INT(sim_stack_alignment, 8,
+DEFINE_UINT(sim_stack_alignment, 8u,
            "Stack alingment in bytes in simulator (4 or 8, 8 is default)")
-DEFINE_REQUIREMENT(v8_flags.sim_stack_alignment == 4 ||
-                   v8_flags.sim_stack_alignment == 8)
+DEFINE_REQUIREMENT(sim_stack_alignment == 4u ||
+                   sim_stack_alignment == 8u)
 #endif
 DEFINE_INT(sim_stack_size, 2 * MB / KB,
            "Stack size of the ARM64, MIPS64 and PPC64 simulator "
@@ -3340,11 +3404,15 @@ DEFINE_BOOL(stack_trace_on_illegal, false,
             "print stack trace when an illegal exception is thrown")
 DEFINE_BOOL(abort_on_uncaught_exception, false,
             "abort program (dump core) when an uncaught exception is thrown")
-DEFINE_BOOL(correctness_fuzzer_suppressions, false,
-            "Suppress certain unspecified behaviors to ease correctness "
-            "fuzzing: Abort program when the stack overflows or a string "
-            "exceeds maximum length (as opposed to throwing RangeError). "
-            "Use a fixed suppression string for error messages.")
+DEFINE_DEVELOPER_FLAG(
+    correctness_fuzzer_suppressions,
+    "Suppress certain unspecified behaviors to ease correctness "
+    "fuzzing: Abort program when the stack overflows or a string "
+    "exceeds maximum length (as opposed to throwing RangeError). "
+    "Use a fixed suppression string for error messages.")
+DEFINE_DEVELOPER_FLAG(
+    correctness_fuzzer_cross_arch_suppressions,
+    "Minimize cross-architecture differences for correctness fuzzing.")
 DEFINE_BOOL(rehash_snapshot, false,
             "rehash strings from the snapshot to override the baked-in seed")
 DEFINE_UINT64(hash_seed, 0,
@@ -3419,12 +3487,17 @@ DEFINE_DEVELOPER_FLAG(serialization_statistics,
                       "Collect statistics on serialized objects.")
 // Regexp
 DEFINE_BOOL(regexp_optimization, true, "generate optimized regexp code")
+DEFINE_BOOL(regexp_atomic_loop, true, "optimize atomic regexp loops")
 DEFINE_BOOL(regexp_unroll, true, "unroll small {} repeats when optimizing")
 DEFINE_BOOL(regexp_masked_dispatch, true,
             "dispatch disjoint regexp alternations on the masked quick-check "
             "value")
 DEFINE_BOOL(regexp_quick_check, true,
             "generate quickcheck code when optimizing")
+DEFINE_BOOL(regexp_static_frequencies, false,
+            "tune Boyer-Moore lookahead with a static character frequency "
+            "table instead of sampling the first subject string, so that "
+            "compiled code does not depend on the subject")
 DEFINE_BOOL(regexp_interpret_all, false, "interpret all regexp code")
 #ifdef V8_TARGET_BIG_ENDIAN
 #define REGEXP_PEEPHOLE_OPTIMIZATION_BOOL false
@@ -3449,7 +3522,7 @@ DEFINE_NEG_IMPLICATION(regexp_interpret_all, regexp_tier_up)
 DEFINE_SMI(regexp_tier_up_ticks, 0,
            "set the number of executions for the regexp interpreter before "
            "tiering-up to the compiler")
-DEFINE_REQUIREMENT(v8_flags.regexp_tier_up_ticks >= 0)
+DEFINE_MIN_VALUE_IMPLICATION(regexp_tier_up_ticks, 0)
 DEFINE_BOOL(
     regexp_jit_all, false,
     "compile all regexp patterns directly to native code, skipping the "
@@ -3598,10 +3671,12 @@ DEFINE_BOOL(
 
 DEFINE_BOOL(
     hole_fuzzing, false,
-    "Fuzzers use this flag to turn DCHECKs into NOPs  and CHECK failures into "
-    "silent exits. This is useful if we want to find memory corruption "
-    "primitives with a leaked hole, where the engine is already in a weird "
-    "state")
+    "Enable hole fuzzing mode (Linux only; implies --fuzzing), for finding "
+    "memory corruption primitives with a leaked hole (see %LeakHole), where "
+    "the engine is already in a weird state. DCHECK failures are ignored; "
+    "CHECK failures, traps, and accesses to unmapped hole payloads become "
+    "non-zero exits instead of crashes.")
+DEFINE_IMPLICATION(hole_fuzzing, unmap_holes)
 
 //
 // Sandbox-related flags.
@@ -3677,13 +3752,21 @@ DEFINE_BOOL_READONLY(sandbox_fuzzing, false,
 
 DEFINE_BOOL(sandbox_trap_fuzzing, false,
             "Enable the trap-based sandbox fuzzing mode.")
-DEFINE_IMPLICATION(sandbox_trap_fuzzing, sandbox_fuzzing)
-
-DEFINE_IMPLICATION(sandbox_fuzzing, fuzzing)
 
 // Only one of these can be enabled.
 DEFINE_NEG_IMPLICATION(sandbox_fuzzing, sandbox_testing)
 DEFINE_NEG_IMPLICATION(sandbox_testing, sandbox_fuzzing)
+
+#ifdef V8_ENABLE_MEMORY_CORRUPTION_API
+DEFINE_BOOL(code_cache_fuzzing, false,
+            "Expose %GetCodeCache and %ConsumeCodeCache, which consume a code "
+            "cache with a replaced untrusted section.")
+DEFINE_NEG_IMPLICATION(code_cache_fuzzing, verify_snapshot_checksum)
+#else
+DEFINE_BOOL_READONLY(code_cache_fuzzing, false,
+                     "Expose %GetCodeCache and %ConsumeCodeCache, which "
+                     "consume a code cache with a replaced untrusted section.")
+#endif  // V8_ENABLE_MEMORY_CORRUPTION_API
 
 DEFINE_BOOL(verify_bytecode_light, false,
             "Perform lightweight bytecode verification to ensure basic safety "
@@ -3724,19 +3807,12 @@ DEFINE_BOOL(freeze_flags_after_init, true,
             "Disallow changes to flag values after initializing V8")
 #endif  // defined(V8_OS_AIX) && defined(COMPONENT_BUILD)
 
-#if V8_ENABLE_CET_SHADOW_STACK
-#define V8_CET_SHADOW_STACK_BOOL true
-#else
-#define V8_CET_SHADOW_STACK_BOOL false
-#endif
-
-#if V8_TARGET_ARCH_X64
-DEFINE_BOOL(cet_compatible, V8_CET_SHADOW_STACK_BOOL,
-            "Generate Intel CET compatible code")
+#ifdef V8_ENABLE_CET_SHADOW_STACK
+DEFINE_BOOL(cet_compatible, true, "Generate Intel CET compatible code")
 #else
 DEFINE_BOOL_READONLY(cet_compatible, false,
-                     "Intel CET is only supported on x64.")
-#endif  // V8_TARGET_ARCH_X64
+                     "Generate Intel CET compatible code")
+#endif  // V8_ENABLE_CET_SHADOW_STACK
 
 // mksnapshot.cc
 DEFINE_STRING(embedded_src, nullptr,
@@ -3772,18 +3848,6 @@ DEFINE_BOOL(text_is_readable, true,
             "Whether the .text section of binary can be read")
 DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
 
-//
-// Minor mark sweep collector flags.
-//
-DEFINE_DEVELOPER_FLAG(trace_minor_ms_parallel_marking,
-                      "trace parallel marking for the young generation")
-DEFINE_EXPERIMENTAL_FEATURE(minor_ms, "perform young generation mark sweep GCs")
-DEFINE_IMPLICATION(minor_ms, page_promotion)
-
-DEFINE_BOOL(concurrent_minor_ms_marking, true,
-            "perform young generation marking concurrently")
-DEFINE_NEG_NEG_IMPLICATION(concurrent_marking, concurrent_minor_ms_marking)
-
 #ifdef V8_ENABLE_BLACK_ALLOCATED_PAGES
 #define V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL true
 #else
@@ -3793,43 +3857,9 @@ DEFINE_BOOL_READONLY(
     black_allocated_pages, V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL,
     "allocate non-young objects during incremental marking on separate pages")
 
-#ifdef V8_ENABLE_STICKY_MARK_BITS
-#define V8_ENABLE_STICKY_MARK_BITS_BOOL true
-#if V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL
-#error "Black allocated pages are not supported with sticky mark bits"
-#endif  // V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL
-#else
-#define V8_ENABLE_STICKY_MARK_BITS_BOOL false
-#endif
-DEFINE_BOOL_READONLY(sticky_mark_bits, V8_ENABLE_STICKY_MARK_BITS_BOOL,
-                     "use sticky mark bits for separation of generations")
-DEFINE_IMPLICATION(sticky_mark_bits, minor_ms)
-// TODO(333906585): Copy mark bits and live bytes on compaction.
-DEFINE_NEG_IMPLICATION(sticky_mark_bits, compact)
-
-#ifndef DEBUG
-#define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 8
-#else
-#define V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT 0
-#endif
-
-DEFINE_UINT(minor_ms_min_new_space_capacity_for_concurrent_marking_mb,
-            V8_MINOR_MS_CONCURRENT_MARKING_MIN_CAPACITY_DEFAULT,
-            "min new space capacity in MBs for using young generation "
-            "concurrent marking.")
-
-DEFINE_UINT(minor_ms_concurrent_marking_trigger, 90,
-            "minor ms concurrent marking trigger in percent of the current new "
-            "space capacity")
-
-DEFINE_SIZE_T(minor_ms_min_lab_size_kb, 0,
-              "override for the minimum lab size in KB to be used for new "
-              "space allocations with minor ms. ")
-
 DEFINE_BOOL(
     handle_weak_ref_weakly_in_minor_gc, true,
     "Enables weak handling of WeakRef and FinalizationRegistry in minor GCs.")
-DEFINE_NEG_IMPLICATION(minor_ms, handle_weak_ref_weakly_in_minor_gc)
 DEFINE_NEG_IMPLICATION(scavenger_precise_object_pinning,
                        handle_weak_ref_weakly_in_minor_gc)
 DEFINE_NEG_IMPLICATION(scavenger_conservative_object_pinning,
@@ -3851,14 +3881,14 @@ DEFINE_BOOL(slow_histograms, false,
 
 DEFINE_BOOL(use_external_strings, false, "Use external strings for source code")
 DEFINE_STRING(map_counters, "", "Map counters to a file")
-DEFINE_TEST_ONLY_FLAG(mock_arraybuffer_allocator,
-                      "Use a mock ArrayBuffer allocator for testing.")
+DEFINE_UNSAFE_FLAG(mock_arraybuffer_allocator,
+                   "Use a mock ArrayBuffer allocator for testing.")
 DEFINE_SIZE_T(mock_arraybuffer_allocator_limit, 0,
               "Memory limit for mock ArrayBuffer allocator used to simulate "
               "OOM for testing.")
 #ifdef V8_OS_LINUX
-DEFINE_BOOL(multi_mapped_mock_allocator, false,
-            "Use a multi-mapped mock ArrayBuffer allocator for testing.")
+DEFINE_UNSAFE_FLAG(multi_mapped_mock_allocator,
+                   "Use a multi-mapped mock ArrayBuffer allocator for testing.")
 #endif
 
 //
@@ -3871,13 +3901,14 @@ DEFINE_BOOL(multi_mapped_mock_allocator, false,
 #define FLAG FLAG_READONLY
 #endif
 
-DEFINE_BOOL(gdbjit, false, "enable GDBJIT interface")
-DEFINE_BOOL(gdbjit_full, false, "enable GDBJIT interface for all code objects")
-DEFINE_BOOL(gdbjit_dump, false, "dump elf objects with debug info to disk")
+DEFINE_DEVELOPER_FLAG(gdbjit, "enable GDBJIT interface")
+DEFINE_DEVELOPER_FLAG(gdbjit_full,
+                      "enable GDBJIT interface for all code objects")
+DEFINE_DEVELOPER_FLAG(gdbjit_dump, "dump elf objects with debug info to disk")
 #ifdef ENABLE_GDB_JIT_INTERFACE
-DEFINE_BOOL(maglev_gdbjit, false, "enable GDBJIT line info for Maglev graph")
+DEFINE_DEVELOPER_FLAG(maglev_gdbjit, "enable GDBJIT line info for Maglev graph")
 #endif
-DEFINE_BOOL(torque_dwarf, false, "enable DWARF line info for Torque files")
+DEFINE_DEVELOPER_FLAG(torque_dwarf, "enable DWARF line info for Torque files")
 DEFINE_STRING(gdbjit_dump_filter, "",
               "dump only objects containing this substring")
 
@@ -4096,9 +4127,10 @@ DEFINE_STRING(redirect_code_traces_to, nullptr,
 DEFINE_DEVELOPER_FLAG(print_opt_source,
                       "print source code of optimized and inlined functions")
 
-DEFINE_BOOL(vtune_prof_annotate_wasm, false,
-            "Used when v8_enable_vtunejit is enabled, load wasm source map and "
-            "provide annotate support (experimental).")
+DEFINE_DEVELOPER_FLAG(
+    vtune_prof_annotate_wasm,
+    "Used when v8_enable_vtunejit is enabled, load wasm source map and "
+    "provide annotate support (experimental).")
 
 DEFINE_BOOL(win64_unwinding_info, true, "Enable unwinding info for Windows/x64")
 
@@ -4288,8 +4320,7 @@ DEFINE_EXPERIMENTAL_FEATURE(
     superspreading,
     "Allow arbitrary length spread arguments on supported builtins")
 
-DEFINE_BOOL(fast_proxy_ic, false, "Support proxy traps in ICs")
-DEFINE_WEAK_IMPLICATION(future, fast_proxy_ic)
+DEFINE_BOOL(fast_proxy_ic, true, "Support proxy traps in ICs")
 
 DEFINE_BOOL(is_standalone_d8_shell, false,
             "Tells V8 it's running as part of the d8. This flag should not be "
@@ -4300,96 +4331,62 @@ DEFINE_WEAK_VALUE_IMPLICATION(is_standalone_d8_shell, trace_turbo_cfg_file,
 DEFINE_WEAK_VALUE_IMPLICATION(is_standalone_d8_shell, redirect_code_traces_to,
                               "code.asm")
 
-// The --disallow-unsafe-flags is meant to block known unsafe configurations and
-// mitigate spurious reports due invalid flag combinations/values. To prevent AI
-// agents and/or fuzzers from using a new unsafe flag, add an implication from
-// --disallow-unsafe-flags below.
-// TODO(crbug.com/452607988): Enable on fuzzers and merge the
-// --disallow-unsafe-flags with
-// --test-only-unsafe once the list of flags below is stable.
-DEFINE_BOOL(disallow_unsafe_flags, false,
-            "Prevents the use of flags that are considered unsafe. Setting "
-            "this flag will make V8 treat the unsafe flags below as flag "
-            "contradiction and either crash or exit gracefully with a message "
-            "(depending on the curreny AbortMode)")
-// --disallow-unsafe-flags is intended to only be used with --fuzzing.
-DEFINE_IMPLICATION(disallow_unsafe_flags, fuzzing)
+// Flags that are disallowed when --disallow-unsafe-flags is set (in addition to
+// flags defined via DEFINE_UNSAFE_FLAG). Each entry below also implies
+// --test-only-unsafe when set to an unsafe value.
 // Profiling flags.
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, turbo_profiling)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, turbo_profiling_verbose)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, perf_prof)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, perf_prof_annotate_wasm)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, perf_prof_delete_file)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, perf_prof_unwinding_info)
-// Experimental PGO/compilation-hints-generation flags.
-#if V8_ENABLE_WEBASSEMBLY
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_pgo_to_file)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_pgo_from_file)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_generate_compilation_hints)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags,
-                       trace_wasm_generate_compilation_hints)
-#endif  // V8_ENABLE_WEBASSEMBLY
+DISALLOW_UNSAFE_FLAG(turbo_profiling)
+DISALLOW_UNSAFE_FLAG(turbo_profiling_verbose)
+DISALLOW_UNSAFE_FLAG(perf_prof)
+DISALLOW_UNSAFE_FLAG(perf_prof_annotate_wasm)
+DISALLOW_UNSAFE_FLAG(vtune_prof_annotate_wasm)
 // Known-broken features/configuration.
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, feedback_normalization)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, harmony_struct)
-DEFINE_IMPLICATION(disallow_unsafe_flags, script_context_cells)
+DISALLOW_UNSAFE_FLAG(array_destructure_bytecode)
+DISALLOW_UNSAFE_FLAG(turboshaft_random_rescheduling)
+// https://crbug.com/589666174
+DISALLOW_UNSAFE_FLAG(shortcut_strings)
+// https://crbug.com/371061101
+DISALLOW_UNSAFE_FLAG(parallel_compile_tasks_for_eager_toplevel)
+DISALLOW_UNSAFE_FLAG(parallel_compile_tasks_for_lazy)
+DISALLOW_UNSAFE_FLAG(lazy_compile_dispatcher)
 // Disabled-by-default misc. "unsafe" flags that should not be enabled.
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, mock_arraybuffer_allocator)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, abort_on_bad_builtin_profile_data)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, abort_on_uncaught_exception)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, abort_on_far_code_range)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, correctness_fuzzer_suppressions)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, force_memory_protection_keys)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, expose_trigger_failure)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, redirect_code_traces)
+DISALLOW_UNSAFE_FLAG(abort_on_bad_builtin_profile_data)
+DISALLOW_UNSAFE_FLAG(abort_on_uncaught_exception)
+DISALLOW_UNSAFE_FLAG(abort_on_far_code_range)
+DISALLOW_UNSAFE_FLAG(force_memory_protection_keys)
+DISALLOW_UNSAFE_FLAG(expose_trigger_failure)
+DISALLOW_UNSAFE_FLAG(redirect_code_traces)
 #if V8_ENABLE_WEBASSEMBLY
 #if V8_ENABLE_DRUMBRAKE_TRACING
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, redirect_drumbrake_traces)
+DISALLOW_UNSAFE_FLAG(redirect_drumbrake_traces)
 #endif  // V8_ENABLE_DRUMBRAKE_TRACING
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_assume_ref_cast_succeeds)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_skip_null_checks)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_ref_cast_nop)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_skip_bounds_checks)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, wasm_unsafe_fast_api_wrapper)
-// Enabled-by-default flags that should not be disabled.
-DEFINE_IMPLICATION(disallow_unsafe_flags, wasm_bounds_checks)
-DEFINE_IMPLICATION(disallow_unsafe_flags, wasm_stack_checks)
 // Flags that are unsafe if given unexpected invalid values.
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags, max_wasm_functions)
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags,
-                                      wasm_max_initial_code_space_reservation)
-// Disable wasm_max_initial_code_space_reservation in fuzzing, as a wrong value
-// can lead to crashes.
-DEFINE_VALUE_IMPLICATION(fuzzing, wasm_max_initial_code_space_reservation, 0)
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags,
-                                      wasm_wrapper_tiering_budget)
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags,
-                                      wasm_eager_tier_up_function)
+DISALLOW_UNSAFE_FLAG(max_wasm_functions)
 #endif  // V8_ENABLE_WEBASSEMBLY
-// Disabling CPU features can lead to DCHECK failures.
-DEFINE_IMPLICATION(disallow_unsafe_flags, enable_avx)
-DEFINE_IMPLICATION(disallow_unsafe_flags, enable_sse3)
-DEFINE_IMPLICATION(disallow_unsafe_flags, enable_sse4_1)
-DEFINE_IMPLICATION(disallow_unsafe_flags, enable_sse4_2)
 // Features we don't currently want to fuzz.
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, cppgc_young_generation)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, enforce_x64_16byte_alignment)
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, test_only_unsafe)
+DISALLOW_UNSAFE_FLAG(cppgc_young_generation)
 // The memory corruption API is only allowed in sandbox testing/fuzzing mode.
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags &&
-                                          !sandbox_testing && !sandbox_fuzzing,
-                                      expose_memory_corruption_api)
+// LINT.IfChange(MemoryCorruptionApiImplications)
+DISALLOW_UNSAFE_FLAG_IF(!sandbox_testing && !sandbox_fuzzing,
+                        expose_memory_corruption_api)
+// LINT.ThenChange(/src/d8/d8.cc:MemoryCorruptionApiImplications)
 
 // Flags which trigger a breakpoint on purpose.
-DEFINE_NEG_IMPLICATION(disallow_unsafe_flags, maglev_break_on_entry)
+DISALLOW_UNSAFE_FLAG(maglev_break_on_entry)
 #ifdef USE_SIMULATOR
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags, stop_sim_at)
+DISALLOW_UNSAFE_FLAG(stop_sim_at)
 #endif
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags, gc_fake_mmap)
+DISALLOW_UNSAFE_FLAG(csa_trap_on_node)
+#ifdef DEBUG
+DISALLOW_UNSAFE_FLAG(turboshaft_opt_bisect_break)
+DISALLOW_UNSAFE_FLAG(turboshaft_opt_bisect_limit)
+#endif  // DEBUG
+DISALLOW_UNSAFE_FLAG(gc_fake_mmap)
 // Non-standard stack sizes can lead to stack overflows (signaled as segfaults)
 // and produce spurious bug reports. V8 should handle stack overflows gracefully
 // in default configurations.
-DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags, stack_size)
+DISALLOW_UNSAFE_FLAG_IF(stack_size<54 || stack_size> V8_DEFAULT_STACK_SIZE_KB,
+                        stack_size)
 
 // Runs a program as security POC. This mode is used to determine whether a bug
 // in a program is a security problem. V8 supports many different configurations
@@ -4401,10 +4398,11 @@ DEFINE_NOT_EXPLICITLY_SET_IMPLICATION(disallow_unsafe_flags, stack_size)
 // not guarantee a bug will be classified as a valid vulnerability. The V8 team
 // reserves the right to make the final determination on security impact during
 // triage. See docs/security/triaging.md.
+// Note: Unsafe-flag implications for `run_as_security_poc` and
+// `run_as_sandbox_security_poc` are defined near `disallow_unsafe_flags` above
+// so they take effect before `DISALLOW_UNSAFE_FLAG` implications.
 DEFINE_BOOL(run_as_security_poc, false,
             "Run programs as security proof of concept (POC).")
-// Unsafe flags generally lead to unsupported configurations.
-DEFINE_IMPLICATION(run_as_security_poc, disallow_unsafe_flags)
 // Developer-only flags are not used in production. These flags should be robust
 // but breakage is not generally a security issue.
 DEFINE_IMPLICATION(run_as_security_poc, disallow_developer_only_features)
@@ -4430,12 +4428,6 @@ DEFINE_NEG_IMPLICATION(run_as_security_poc, experimental)
 DEFINE_BOOL(
     run_as_sandbox_security_poc, false,
     "Run programs as security proof of concept (POC) for the V8 sandbox")
-// Use the same configuration as `--run-as-security-poc`.
-DEFINE_IMPLICATION(run_as_sandbox_security_poc, run_as_security_poc)
-// Enable sandbox test mode which allows for using memory corruption APIs and
-// also installs the crash filter that determines whether issues are crashing
-// inside or outside of the sandbox.
-DEFINE_IMPLICATION(run_as_sandbox_security_poc, sandbox_testing)
 
 #undef FLAG
 
@@ -4508,7 +4500,8 @@ DEFINE_IMPLICATION(gdbjit, log)
 #undef DEFINE_WEAK_VALUE_IMPLICATION
 #undef DEFINE_GENERIC_IMPLICATION
 #undef DEFINE_REQUIREMENT
-#undef DEFINE_NOT_EXPLICITLY_SET_IMPLICATION
+#undef DISALLOW_UNSAFE_FLAG
+#undef DISALLOW_UNSAFE_FLAG_IF
 #undef DEFINE_ALIAS_BOOL
 #undef DEFINE_ALIAS_BOOL_WITH_COMMENT
 #undef DEFINE_ALIAS_INT

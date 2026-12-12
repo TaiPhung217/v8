@@ -79,7 +79,7 @@ class LoopPeelingReducer : public Next {
 
 #if V8_ENABLE_WEBASSEMBLY
   V<None> REDUCE_INPUT_GRAPH(WasmStackCheck)(
-      V<Any> ig_idx, const WasmStackCheckOp& stack_check) {
+      V<None> ig_idx, const WasmStackCheckOp& stack_check) {
     if (ShouldSkipOptimizationStep() || !IsEmittingPeeledIteration()) {
       return Next::ReduceInputGraphWasmStackCheck(ig_idx, stack_check);
     }
@@ -183,7 +183,7 @@ class LoopPeelingReducer : public Next {
 
   LoopFinder loop_finder_{__ phase_zone(), &__ modifiable_input_graph(),
                           LoopFinder::Config{}};
-  JSHeapBroker* broker_ = __ data() -> broker();
+  JSHeapBroker* broker_ = __ data()->broker();
 };
 
 #undef TRACE

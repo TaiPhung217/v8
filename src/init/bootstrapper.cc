@@ -46,7 +46,6 @@
 #endif  // V8_INTL_SUPPORT
 #include "src/objects/js-array-buffer-inl.h"
 #include "src/objects/js-array-inl.h"
-#include "src/objects/js-atomics-synchronization.h"
 #include "src/objects/js-disposable-stack.h"
 #include "src/objects/js-iterator-helpers.h"
 #ifdef V8_INTL_SUPPORT
@@ -71,8 +70,6 @@
 #endif  // V8_INTL_SUPPORT
 #include "src/codegen/script-details.h"
 #include "src/objects/js-raw-json.h"
-#include "src/objects/js-shared-array.h"
-#include "src/objects/js-struct.h"
 #ifdef V8_TEMPORAL_SUPPORT
 #include "src/objects/js-temporal-objects-inl.h"
 #endif  // V8_TEMPORAL_SUPPORT
@@ -81,12 +78,13 @@
 #include "src/objects/property-cell-inl.h"
 #include "src/objects/property-descriptor.h"
 #include "src/objects/slots-inl.h"
-#include "src/objects/swiss-name-dictionary-inl.h"
 #include "src/objects/templates.h"
 #include "src/snapshot/snapshot.h"
 #include "src/zone/zone-hashmap.h"
 
-#ifdef V8_FUZZILLI
+#if defined(V8_REDLINE)
+#include "experimental/redline/d8/redline.h"  // nogncheck
+#elif defined(V8_FUZZILLI)
 #include "src/fuzzilli/fuzzilli.h"
 #endif
 
@@ -106,9 +104,9 @@ void SourceCodeCache::Iterate(RootVisitor* v) {
   v->VisitRootPointer(Root::kExtensions, nullptr, FullObjectSlot(&cache_));
 }
 
-bool SourceCodeCache::Lookup(Isolate* isolate, base::Vector<const char> name,
+bool SourceCodeCache::Lookup(Isolate* isolate, std::string_view name,
                              DirectHandle<SharedFunctionInfo>* handle) {
-  uint32_t cache_len = cache_->ulength().value();
+  const uint32_t cache_len = cache_->length().value();
   for (uint32_t i = 0; i < cache_len; i += 2) {
     Tagged<SeqOneByteString> str = Cast<SeqOneByteString>(cache_->get(i));
     if (str->IsOneByteEqualTo(name)) {
@@ -120,18 +118,18 @@ bool SourceCodeCache::Lookup(Isolate* isolate, base::Vector<const char> name,
   return false;
 }
 
-void SourceCodeCache::Add(Isolate* isolate, base::Vector<const char> name,
+void SourceCodeCache::Add(Isolate* isolate, std::string_view name,
                           DirectHandle<SharedFunctionInfo> shared) {
   Factory* factory = isolate->factory();
   HandleScope scope(isolate);
-  uint32_t length = cache_->ulength().value();
+  const uint32_t length = cache_->length().value();
   DirectHandle<FixedArray> new_array =
       factory->NewFixedArray(length + 2, AllocationType::kOld);
   FixedArray::CopyElements(isolate, *new_array, 0, cache_, 0, length);
   cache_ = *new_array;
   DirectHandle<String> str =
       factory
-          ->NewStringFromOneByte(base::Vector<const uint8_t>::cast(name),
+          ->NewStringFromOneByte(base::OneByteVector(name.data(), name.size()),
                                  AllocationType::kOld)
           .ToHandleChecked();
   DCHECK(!str.is_null());
@@ -162,7 +160,9 @@ static bool isValidCpuTraceMarkFunctionName() {
 
 void Bootstrapper::InitializeOncePerProcess() {
   v8::RegisterExtension(std::make_unique<GCExtension>(GCFunctionName()));
-#ifdef V8_FUZZILLI
+#if defined(V8_REDLINE)
+  v8::RegisterExtension(std::make_unique<RedlineExtension>("redline"));
+#elif defined(V8_FUZZILLI)
   v8::RegisterExtension(std::make_unique<FuzzilliExtension>("fuzzilli"));
 #endif
   v8::RegisterExtension(std::make_unique<ExternalizeStringExtension>());
@@ -213,16 +213,12 @@ class Genesis {
   // See https://tc39.es/ecma262/#sec-%throwtypeerror% for details.
   DirectHandle<JSFunction> GetThrowTypeErrorIntrinsic();
 
-  void CreateSloppyModeFunctionMaps(DirectHandle<JSFunction> empty);
-  void CreateStrictModeFunctionMaps(DirectHandle<JSFunction> empty);
+  void CreateFunctionMaps(DirectHandle<JSFunction> empty);
   void CreateObjectFunction(DirectHandle<JSFunction> empty);
   void CreateIteratorMaps(DirectHandle<JSFunction> empty);
   void CreateAsyncIteratorMaps(DirectHandle<JSFunction> empty);
   void CreateAsyncFunctionMaps(DirectHandle<JSFunction> empty);
   void CreateJSProxyMaps();
-
-  // Make the "arguments" and "caller" properties throw a TypeError on access.
-  void AddRestrictedFunctionProperties(DirectHandle<JSFunction> empty);
 
   // Creates the global objects using the global proxy and the template passed
   // in through the API.  We call this regardless of whether we are building a
@@ -270,7 +266,6 @@ class Genesis {
 #if V8_ENABLE_WEBASSEMBLY
   void InitializeWasmJSPI();
 #endif
-  void InitializeGlobal_queueMicrotask();
 
   enum ArrayBufferKind { ARRAY_BUFFER, SHARED_ARRAY_BUFFER };
   DirectHandle<JSFunction> CreateArrayBuffer(DirectHandle<String> name,
@@ -367,7 +362,8 @@ DirectHandle<NativeContext> Bootstrapper::CreateEnvironment(
                     context_snapshot_index, embedder_fields_deserializer,
                     microtask_queue);
     env = genesis.result();
-    if (env.is_null() || !InstallExtensions(env, extensions)) {
+    if (env.is_null() ||
+        (extensions != nullptr && !InstallExtensions(env, extensions))) {
       return {};
     }
   }
@@ -404,12 +400,11 @@ namespace {
 bool IsFunctionMapOrSpecialBuiltin(DirectHandle<Map> map, Builtin builtin,
                                    DirectHandle<Context> context) {
   // During bootstrapping some of these maps could be not created yet.
-  return ((*map == context->GetNoCell(Context::STRICT_FUNCTION_MAP_INDEX)) ||
-          (*map == context->GetNoCell(
-                       Context::STRICT_FUNCTION_WITHOUT_PROTOTYPE_MAP_INDEX)) ||
+  return ((*map == context->GetNoCell(Context::FUNCTION_MAP_INDEX)) ||
           (*map ==
-           context->GetNoCell(
-               Context::STRICT_FUNCTION_WITH_READONLY_PROTOTYPE_MAP_INDEX)) ||
+           context->GetNoCell(Context::FUNCTION_WITHOUT_PROTOTYPE_MAP_INDEX)) ||
+          (*map == context->GetNoCell(
+                       Context::FUNCTION_WITH_READONLY_PROTOTYPE_MAP_INDEX)) ||
           // Check if it's a creation of an empty or Proxy function during
           // bootstrapping.
           (builtin == Builtin::kEmptyFunction ||
@@ -457,10 +452,9 @@ V8_NOINLINE DirectHandle<JSFunction> CreateFunctionForBuiltinWithPrototype(
     MutableMode prototype_mutability, int len, AdaptArguments adapt) {
   Factory* factory = isolate->factory();
   DirectHandle<NativeContext> context(isolate->native_context());
-  DirectHandle<Map> map =
-      prototype_mutability == MUTABLE
-          ? isolate->strict_function_map()
-          : isolate->strict_function_with_readonly_prototype_map();
+  DirectHandle<Map> map = prototype_mutability == MUTABLE
+                              ? isolate->function_map()
+                              : isolate->function_with_readonly_prototype_map();
   DCHECK(IsFunctionMapOrSpecialBuiltin(map, builtin, context));
 
   DirectHandle<SharedFunctionInfo> info =
@@ -504,7 +498,7 @@ V8_NOINLINE Handle<JSFunction> CreateFunctionForBuiltinWithoutPrototype(
     Isolate* isolate, DirectHandle<String> name, Builtin builtin, int len,
     AdaptArguments adapt) {
   DirectHandle<NativeContext> context(isolate->native_context());
-  DirectHandle<Map> map = isolate->strict_function_without_prototype_map();
+  DirectHandle<Map> map = isolate->function_without_prototype_map();
   DCHECK(IsFunctionMapOrSpecialBuiltin(map, builtin, context));
 
   DirectHandle<SharedFunctionInfo> info =
@@ -584,8 +578,8 @@ V8_NOINLINE void SetConstructorInstanceType(
   Tagged<Map> map = constructor->map();
 
   // Check we don't accidentally change one of the existing maps.
-  DCHECK_NE(map, *isolate->strict_function_map());
-  DCHECK_NE(map, *isolate->strict_function_with_readonly_prototype_map());
+  DCHECK_NE(map, *isolate->function_map());
+  DCHECK_NE(map, *isolate->function_with_readonly_prototype_map());
   // Constructor function map is always a root map, and thus we don't have to
   // deal with updating the whole transition tree.
   DCHECK(IsUndefined(map->GetBackPointer()));
@@ -629,28 +623,6 @@ V8_NOINLINE Handle<JSFunction> InstallFunctionAtSymbol(
       SimpleCreateFunction(isolate, internalized_symbol, call, len, adapt);
   JSObject::AddProperty(isolate, base, symbol, fun, attrs);
   return fun;
-}
-
-V8_NOINLINE DirectHandle<JSFunction> CreateSharedObjectConstructor(
-    Isolate* isolate, DirectHandle<String> name, DirectHandle<Map> instance_map,
-    Builtin builtin, int len, AdaptArguments adapt) {
-  Factory* factory = isolate->factory();
-  DirectHandle<SharedFunctionInfo> info =
-      factory->NewSharedFunctionInfoForBuiltin(name, builtin, len, adapt);
-  info->set_language_mode(LanguageMode::kStrict);
-  DirectHandle<JSFunction> constructor =
-      Factory::JSFunctionBuilder{isolate, info, isolate->native_context()}
-          .set_map(isolate->strict_function_with_readonly_prototype_map())
-          .Build();
-  constructor->set_prototype_or_initial_map(*instance_map, kReleaseStore);
-
-  JSObject::AddProperty(
-      isolate, constructor, factory->has_instance_symbol(),
-      direct_handle(
-          isolate->native_context()->shared_space_js_object_has_instance(),
-          isolate),
-      static_cast<PropertyAttributes>(DONT_ENUM | DONT_DELETE | READ_ONLY));
-  return constructor;
 }
 
 V8_NOINLINE void SimpleInstallGetterSetter(Isolate* isolate,
@@ -777,7 +749,7 @@ DirectHandle<Map> CreateLiteralObjectMapFromCache(
 DirectHandle<JSFunction> Genesis::CreateEmptyFunction() {
   // Allocate the function map first and then patch the prototype later.
   DirectHandle<Map> empty_function_map =
-      factory()->CreateSloppyFunctionMap(FUNCTION_WITHOUT_PROTOTYPE, {});
+      factory()->CreateFunctionMap(FUNCTION_WITHOUT_PROTOTYPE);
   empty_function_map->set_is_prototype_map(true);
   DCHECK(!empty_function_map->is_dictionary_map());
 
@@ -802,35 +774,6 @@ DirectHandle<JSFunction> Genesis::CreateEmptyFunction() {
   sfi->UpdateFunctionMapIndex();
 
   return empty_function;
-}
-
-void Genesis::CreateSloppyModeFunctionMaps(DirectHandle<JSFunction> empty) {
-  Factory* factory = isolate_->factory();
-  DirectHandle<Map> map;
-
-  //
-  // Allocate maps for sloppy functions without prototype.
-  //
-  map = factory->CreateSloppyFunctionMap(FUNCTION_WITHOUT_PROTOTYPE, empty);
-  native_context()->set_sloppy_function_without_prototype_map(*map);
-
-  //
-  // Allocate maps for sloppy functions with readonly prototype.
-  //
-  map =
-      factory->CreateSloppyFunctionMap(FUNCTION_WITH_READONLY_PROTOTYPE, empty);
-  native_context()->set_sloppy_function_with_readonly_prototype_map(*map);
-
-  //
-  // Allocate maps for sloppy functions with writable prototype.
-  //
-  map = factory->CreateSloppyFunctionMap(FUNCTION_WITH_WRITEABLE_PROTOTYPE,
-                                         empty);
-  native_context()->set_sloppy_function_map(*map);
-
-  map = factory->CreateSloppyFunctionMap(
-      FUNCTION_WITH_NAME_AND_WRITEABLE_PROTOTYPE, empty);
-  native_context()->set_sloppy_function_with_name_map(*map);
 }
 
 DirectHandle<JSFunction> Genesis::GetThrowTypeErrorIntrinsic() {
@@ -868,48 +811,40 @@ DirectHandle<JSFunction> Genesis::GetThrowTypeErrorIntrinsic() {
   return function;
 }
 
-void Genesis::CreateStrictModeFunctionMaps(DirectHandle<JSFunction> empty) {
+void Genesis::CreateFunctionMaps(DirectHandle<JSFunction> empty) {
   Factory* factory = isolate_->factory();
   DirectHandle<Map> map;
 
   //
-  // Allocate maps for strict functions without prototype.
+  // Allocate maps for functions without prototype.
   //
-  map = factory->CreateStrictFunctionMap(FUNCTION_WITHOUT_PROTOTYPE, empty);
-  native_context()->set_strict_function_without_prototype_map(*map);
+  map = factory->CreateFunctionMap(FUNCTION_WITHOUT_PROTOTYPE, empty);
+  native_context()->set_function_without_prototype_map(*map);
 
-  map = factory->CreateStrictFunctionMap(METHOD_WITH_NAME, empty);
+  map = factory->CreateFunctionMap(METHOD_WITH_NAME, empty);
   native_context()->set_method_with_name_map(*map);
 
   //
-  // Allocate maps for strict functions with writable prototype.
+  // Allocate maps for functions with writable prototype.
   //
-  map = factory->CreateStrictFunctionMap(FUNCTION_WITH_WRITEABLE_PROTOTYPE,
-                                         empty);
-  native_context()->set_strict_function_map(*map);
+  map = factory->CreateFunctionMap(FUNCTION_WITH_WRITEABLE_PROTOTYPE, empty);
+  native_context()->set_function_map(*map);
 
-  map = factory->CreateStrictFunctionMap(
-      FUNCTION_WITH_NAME_AND_WRITEABLE_PROTOTYPE, empty);
-  native_context()->set_strict_function_with_name_map(*map);
+  map = factory->CreateFunctionMap(FUNCTION_WITH_NAME_AND_WRITEABLE_PROTOTYPE,
+                                   empty);
+  native_context()->set_function_with_name_map(*map);
 
   //
-  // Allocate maps for strict functions with readonly prototype.
+  // Allocate maps for functions with readonly prototype.
   //
-  map =
-      factory->CreateStrictFunctionMap(FUNCTION_WITH_READONLY_PROTOTYPE, empty);
-  native_context()->set_strict_function_with_readonly_prototype_map(*map);
+  map = factory->CreateFunctionMap(FUNCTION_WITH_READONLY_PROTOTYPE, empty);
+  native_context()->set_function_with_readonly_prototype_map(*map);
 
   //
   // Allocate map for class functions.
   //
   map = factory->CreateClassFunctionMap(empty);
   native_context()->set_class_function_map(*map);
-
-#ifdef V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
-  // Now that the strict mode function map is available, set up the
-  // restricted "arguments" and "caller" getters.
-  AddRestrictedFunctionProperties(empty);
-#endif  // V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
 }
 
 void Genesis::CreateObjectFunction(DirectHandle<JSFunction> empty_function) {
@@ -972,24 +907,18 @@ void Genesis::CreateObjectFunction(DirectHandle<JSFunction> empty_function) {
 namespace {
 
 DirectHandle<Map> CreateNonConstructorMap(Isolate* isolate,
-                                          DirectHandle<Map> source_map,
-                                          DirectHandle<JSObject> prototype,
-                                          const char* reason) {
-  DirectHandle<Map> map = Map::Copy(isolate, source_map, reason);
+                                          FunctionMode function_mode,
+                                          DirectHandle<JSFunction> empty,
+                                          DirectHandle<JSObject> prototype) {
   // Ensure the resulting map has prototype slot (it is necessary for storing
   // initial map even when the prototype property is not required).
-  DCHECK(map->instance_type() == JS_FUNCTION_WITHOUT_PROTOTYPE_TYPE ||
-         map->instance_type() == JS_FUNCTION_TYPE);
-  if (IsJSFunctionWithoutPrototypeMap(*map)) {
-    // Re-set the unused property fields after changing the instance size.
-    int unused_property_fields = map->UnusedPropertyFields();
-    map->set_instance_type(JS_FUNCTION_TYPE);
-    map->set_instance_size(map->instance_size() + kTaggedSize);
-    // The prototype slot shifts the in-object properties area by one slot.
-    map->SetInObjectPropertiesStartInWords(
-        map->GetInObjectPropertiesStartInWords() + 1);
-    map->SetInObjectUnusedPropertyFields(unused_property_fields);
-  }
+  DCHECK(IsFunctionModeWithPrototype(function_mode));
+  // Create a fresh function map instead of calling Map::Copy on an existing
+  // function map, as Map::Copy would call NotifyLeafMapLayoutChange and mark
+  // the source map as unstable.
+  DirectHandle<Map> map =
+      isolate->factory()->CreateFunctionMap(function_mode, empty);
+  DCHECK(IsJSFunctionWithPrototypeMap(*map));
   map->set_is_constructor(false);
   Map::SetPrototype(isolate, map, prototype);
   return map;
@@ -1079,14 +1008,13 @@ void Genesis::CreateIteratorMaps(DirectHandle<JSFunction> empty) {
   // 04-14-15, section 25.2.4.3).
   // Generator functions do not have "caller" or "arguments" accessors.
   DirectHandle<Map> map;
-  map = CreateNonConstructorMap(isolate(), isolate()->strict_function_map(),
-                                generator_function_prototype,
-                                "GeneratorFunction");
+  map = CreateNonConstructorMap(isolate(), FUNCTION_WITH_WRITEABLE_PROTOTYPE,
+                                empty, generator_function_prototype);
   native_context()->set_generator_function_map(*map);
 
-  map = CreateNonConstructorMap(
-      isolate(), isolate()->strict_function_with_name_map(),
-      generator_function_prototype, "GeneratorFunction with name");
+  map = CreateNonConstructorMap(isolate(),
+                                FUNCTION_WITH_NAME_AND_WRITEABLE_PROTOTYPE,
+                                empty, generator_function_prototype);
   native_context()->set_generator_function_with_name_map(*map);
 
   DirectHandle<JSFunction> object_function(native_context()->object_function(),
@@ -1187,14 +1115,13 @@ void Genesis::CreateAsyncIteratorMaps(DirectHandle<JSFunction> empty) {
   // 04-14-15, section 25.2.4.3).
   // Async Generator functions do not have "caller" or "arguments" accessors.
   DirectHandle<Map> map;
-  map = CreateNonConstructorMap(isolate(), isolate()->strict_function_map(),
-                                async_generator_function_prototype,
-                                "AsyncGeneratorFunction");
+  map = CreateNonConstructorMap(isolate(), FUNCTION_WITH_WRITEABLE_PROTOTYPE,
+                                empty, async_generator_function_prototype);
   native_context()->set_async_generator_function_map(*map);
 
-  map = CreateNonConstructorMap(
-      isolate(), isolate()->strict_function_with_name_map(),
-      async_generator_function_prototype, "AsyncGeneratorFunction with name");
+  map = CreateNonConstructorMap(isolate(),
+                                FUNCTION_WITH_NAME_AND_WRITEABLE_PROTOTYPE,
+                                empty, async_generator_function_prototype);
   native_context()->set_async_generator_function_with_name_map(*map);
 
   DirectHandle<JSFunction> object_function(native_context()->object_function(),
@@ -1216,13 +1143,11 @@ void Genesis::CreateAsyncFunctionMaps(DirectHandle<JSFunction> empty) {
   InstallToStringTag(isolate(), async_function_prototype, "AsyncFunction");
 
   DirectHandle<Map> map =
-      Map::Copy(isolate(), isolate()->strict_function_without_prototype_map(),
-                "AsyncFunction");
+      factory()->CreateFunctionMap(FUNCTION_WITHOUT_PROTOTYPE, empty);
   Map::SetPrototype(isolate(), map, async_function_prototype);
   native_context()->set_async_function_map(*map);
 
-  map = Map::Copy(isolate(), isolate()->method_with_name_map(),
-                  "AsyncFunction with name");
+  map = factory()->CreateFunctionMap(METHOD_WITH_NAME, empty);
   Map::SetPrototype(isolate(), map, async_function_prototype);
   native_context()->set_async_function_with_name_map(*map);
 }
@@ -1278,15 +1203,6 @@ void Genesis::CreateJSProxyMaps() {
 }
 
 namespace {
-void ReplaceAccessors(Isolate* isolate, DirectHandle<Map> map,
-                      DirectHandle<String> name, PropertyAttributes attributes,
-                      DirectHandle<AccessorPair> accessor_pair) {
-  Tagged<DescriptorArray> descriptors = map->instance_descriptors();
-  InternalIndex entry = descriptors->SearchWithCache(isolate, *name, *map);
-  Descriptor d = Descriptor::AccessorConstant(name, accessor_pair, attributes);
-  descriptors->Replace(entry, &d);
-}
-
 void InitializeJSArrayMaps(Isolate* isolate,
                            DirectHandle<Context> native_context,
                            DirectHandle<Map> initial_map) {
@@ -1319,20 +1235,6 @@ void InitializeJSArrayMaps(Isolate* isolate,
   }
 }
 }  // namespace
-
-void Genesis::AddRestrictedFunctionProperties(DirectHandle<JSFunction> empty) {
-  PropertyAttributes rw_attribs = static_cast<PropertyAttributes>(DONT_ENUM);
-  DirectHandle<JSFunction> thrower = GetThrowTypeErrorIntrinsic();
-  DirectHandle<AccessorPair> accessors = factory()->NewAccessorPair();
-  accessors->set_getter(*thrower);
-  accessors->set_setter(*thrower);
-
-  DirectHandle<Map> map(empty->map(), isolate());
-  ReplaceAccessors(isolate(), map, factory()->arguments_string(), rw_attribs,
-                   accessors);
-  ReplaceAccessors(isolate(), map, factory()->caller_string(), rw_attribs,
-                   accessors);
-}
 
 void Genesis::CreateRoots() {
   // Allocate the native context FixedArray first and then patch the
@@ -2085,9 +1987,19 @@ Handle<JSObject> InitializeTemporal(Isolate* isolate) {
   return temporal;
 }
 
+// The lazy Temporal accessors may be reached cross-realm, in which case the
+// current context is the caller's. Initialize Temporal in the holder's realm,
+// since the result is installed on the holder.
+Tagged<NativeContext> GetHolderNativeContext(
+    const v8::PropertyCallbackInfo<v8::Value>& info) {
+  DirectHandle<JSReceiver> holder = Utils::OpenDirectHandle(*info.Holder());
+  return holder->GetCreationContext().value();
+}
+
 void LazyInitializeDateToTemporalInstant(
     v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
   Isolate* isolate = reinterpret_cast<Isolate*>(info.GetIsolate());
+  SaveAndSwitchContext save(isolate, GetHolderNativeContext(info));
   InitializeTemporal(isolate);
   DirectHandle<JSFunction> function = SimpleCreateFunction(
       isolate, isolate->factory()->InternalizeUtf8String("toTemporalInstant"),
@@ -2098,6 +2010,7 @@ void LazyInitializeDateToTemporalInstant(
 void LazyInitializeGlobalThisTemporal(
     v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
   Isolate* isolate = reinterpret_cast<Isolate*>(info.GetIsolate());
+  SaveAndSwitchContext save(isolate, GetHolderNativeContext(info));
   DirectHandle<JSObject> temporal = InitializeTemporal(isolate);
   info.GetReturnValue().Set(v8::Utils::ToLocal(temporal));
 }
@@ -2312,8 +2225,7 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
         InstallFunction(isolate_, global, "Function", JS_FUNCTION_TYPE,
                         JSFunctionWithPrototype::kMinSize, 0, prototype,
                         Builtin::kFunctionConstructor, 1, kDontAdapt);
-    // Function instances are sloppy by default.
-    function_fun->set_prototype_or_initial_map(*isolate_->sloppy_function_map(),
+    function_fun->set_prototype_or_initial_map(*isolate_->function_map(),
                                                kReleaseStore);
     InstallWithIntrinsicDefaultProto(isolate_, function_fun,
                                      Context::FUNCTION_FUNCTION_INDEX);
@@ -2343,7 +2255,6 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
         static_cast<PropertyAttributes>(DONT_ENUM | DONT_DELETE | READ_ONLY));
     native_context()->set_function_has_instance(*has_instance);
 
-#ifndef V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
     // The .arguments and .caller getters are non-standard.
     SimpleInstallGetterSetter(isolate_, prototype, factory->arguments_string(),
                               Builtin::kFunctionPrototypeLegacyArgumentsGetter,
@@ -2351,23 +2262,14 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     SimpleInstallGetterSetter(isolate_, prototype, factory->caller_string(),
                               Builtin::kFunctionPrototypeLegacyCallerGetter,
                               Builtin::kFunctionPrototypeLegacyCallerSetter);
-#endif  // !V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
 
     // Complete setting up function maps.
     {
-      isolate_->sloppy_function_map()->SetConstructor(*function_fun);
-      isolate_->sloppy_function_with_name_map()->SetConstructor(*function_fun);
-      isolate_->sloppy_function_with_readonly_prototype_map()->SetConstructor(
+      isolate_->function_map()->SetConstructor(*function_fun);
+      isolate_->function_with_name_map()->SetConstructor(*function_fun);
+      isolate_->function_with_readonly_prototype_map()->SetConstructor(
           *function_fun);
-      isolate_->sloppy_function_without_prototype_map()->SetConstructor(
-          *function_fun);
-
-      isolate_->strict_function_map()->SetConstructor(*function_fun);
-      isolate_->strict_function_with_name_map()->SetConstructor(*function_fun);
-      isolate_->strict_function_with_readonly_prototype_map()->SetConstructor(
-          *function_fun);
-      isolate_->strict_function_without_prototype_map()->SetConstructor(
-          *function_fun);
+      isolate_->function_without_prototype_map()->SetConstructor(*function_fun);
 
       isolate_->class_function_map()->SetConstructor(*function_fun);
     }
@@ -3193,6 +3095,17 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     DCHECK(promise_fun->HasFastProperties());
   }
 
+  {  // -- queueMicrotask
+    // Allocate queueMicrotask on the native context without installing it on
+    // the global object, so embedders can expose it via
+    // v8::Intrinsic::kGlobalQueueMicrotask.
+    DirectHandle<String> name =
+        factory->InternalizeUtf8String("queueMicrotask");
+    DirectHandle<JSFunction> queue_microtask_fun = SimpleCreateFunction(
+        isolate_, name, Builtin::kGlobalQueueMicrotask, 1, kAdapt);
+    native_context()->set_global_queue_microtask_fun(*queue_microtask_fun);
+  }
+
   {  // -- R e g E x p
     // Builtin functions for RegExp.prototype.
     DirectHandle<JSFunction> regexp_fun = InstallFunction(
@@ -3452,13 +3365,6 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
                Context::SUPPRESSED_ERROR_FUNCTION_INDEX,
                Builtin::kSuppressedErrorConstructor, 3);
 
-  // Initialize the embedder data slot.
-  // TODO(ishell): microtask queue pointer will be moved from native context
-  // to the embedder data array so we don't need an empty embedder data array.
-  DirectHandle<EmbedderDataArray> embedder_data =
-      factory->NewEmbedderDataArray(0);
-  native_context()->set_embedder_data(*embedder_data);
-
   {  // -- g l o b a l T h i s
     DirectHandle<JSGlobalProxy> global_proxy(native_context()->global_proxy(),
                                              isolate_);
@@ -3477,7 +3383,7 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
           Representation::Tagged(), true);
       raw_json_map->AppendDescriptor(isolate(), &d);
     }
-    raw_json_map->SetPrototype(isolate(), raw_json_map, factory->null_value());
+    Map::SetPrototype(isolate(), raw_json_map, factory->null_value());
     raw_json_map->SetConstructor(native_context()->object_function());
     native_context()->set_js_raw_json_map(*raw_json_map);
 
@@ -4773,6 +4679,11 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     // V(ITERATOR_FUNCTION, zip, Zip, ZIP, 1, kDontAdapt)
     // V(ITERATOR_FUNCTION, zipKeyed, ZipKeyed, ZIP_KEYED, 1, kDontAdapt)
 
+    // TODO(nikolaos, 504663595): Once the --js-iterator-chunking flag is
+    // removed, add the following lines to the above macro:
+    // V(ITERATOR_PROTOTYPE, chunks, Chunks, CHUNKS, 1, kAdapt)
+    // V(ITERATOR_PROTOTYPE, windows, Windows, WINDOWS, 1, kDontAdapt)
+
     ITERATOR_HELPERS(INSTALL_ITERATOR_HELPER)
 
 #undef INSTALL_ITERATOR_HELPER
@@ -4780,9 +4691,12 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
 #undef ITERATOR_FUNCTION
 #undef ITERATOR_HELPERS
 
-    // TODO(nikolaos, 434977727): Once the --js-iterator-sequencing flag is
-    // removed, remove the three lines below.
+    // TODO(nikolaos, 434977727, 465357675, 504663595): Once the
+    // --js-iterator-sequencing, --js-joint-iteration, and
+    // --js-iterator-chunking flags are removed, remove the lines below.
     USE(v8_flags.js_iterator_sequencing);
+    USE(v8_flags.js_joint_iteration);
+    USE(v8_flags.js_iterator_chunking);
     native_context()->set_initial_iterator_helper_prototype(
         *iterator_helper_prototype);
     native_context()->set_initial_iterator_function(*iterator_function);
@@ -4869,8 +4783,9 @@ void Genesis::InitializeGlobal(DirectHandle<JSGlobalObject> global_object,
     CreateJSProxyMaps();
     // Proxy function map has prototype slot for storing initial map but does
     // not have a prototype property.
-    DirectHandle<Map> proxy_function_map = Map::Copy(
-        isolate_, isolate_->strict_function_without_prototype_map(), "Proxy");
+    DirectHandle<Map> proxy_function_map =
+        factory->CreateFunctionMap(FUNCTION_WITHOUT_PROTOTYPE, empty_function);
+    proxy_function_map->SetConstructor(native_context()->function_function());
     proxy_function_map->set_is_constructor(true);
 
     DirectHandle<String> name = factory->Proxy_string();
@@ -5305,8 +5220,6 @@ void Genesis::InitializeExperimentalGlobal() {
 #undef IGNORE_FEATURE
   InitializeGlobal_regexp_linear_flag();
   InitializeGlobal_sharedarraybuffer();
-
-  InitializeGlobal_queueMicrotask();
 }
 
 namespace {
@@ -5329,15 +5242,19 @@ bool Genesis::CompileExtension(Isolate* isolate, v8::Extension* extension) {
   HandleScope scope(isolate);
   DirectHandle<SharedFunctionInfo> function_info;
 
+  // TODO(crbug.com/562847435): Make v8::Extension::source() non-const to avoid
+  // the const_cast.
   Handle<String> source =
       isolate->factory()
-          ->NewExternalStringFromOneByte(extension->source())
+          ->NewExternalStringFromOneByte(
+              const_cast<v8::String::ExternalOneByteStringResource*>(
+                  extension->source()))
           .ToHandleChecked();
   DCHECK(source->IsOneByteRepresentation());
 
   // If we can't find the function in the cache, we compile a new
   // function and insert it into the cache.
-  base::Vector<const char> name = base::CStrVector(extension->name());
+  std::string_view name(extension->name());
   SourceCodeCache* cache = isolate->bootstrapper()->extensions_cache();
   DirectHandle<Context> context(isolate->context(), isolate);
   DCHECK(IsNativeContext(*context));
@@ -5699,6 +5616,7 @@ EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_import_text)
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_regexp_buffer_boundaries)
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_decorators)
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_import_bytes)
+EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(js_nonextensible_applies_to_private)
 
 #ifdef V8_INTL_SUPPORT
 EMPTY_INITIALIZE_GLOBAL_FOR_FEATURE(harmony_intl_best_fit_matcher)
@@ -5798,6 +5716,42 @@ void Genesis::InitializeGlobal_js_iterator_includes() {
                         Builtin::kIteratorPrototypeIncludes, 1, kDontAdapt);
 }
 
+void Genesis::InitializeGlobal_js_iterator_chunking() {
+  if (!v8_flags.js_iterator_chunking) return;
+  DirectHandle<JSObject> iterator_helper_prototype(
+      native_context()->initial_iterator_helper_prototype(), isolate());
+  DirectHandle<JSObject> iterator_prototype(
+      native_context()->initial_iterator_prototype(), isolate());
+  DirectHandle<JSFunction> iterator_function(
+      native_context()->initial_iterator_function(), isolate());
+
+  {
+    DirectHandle<Map> map =
+        isolate_->factory()->NewContextfulMapForCurrentContext(
+            JS_ITERATOR_CHUNKS_HELPER_TYPE, sizeof(JSIteratorChunksHelper),
+            TERMINAL_FAST_ELEMENTS_KIND, 0);
+    Map::SetPrototype(isolate(), map, iterator_helper_prototype);
+    map->SetConstructor(*iterator_function);
+    native_context()->set_iterator_chunks_helper_map(*map);
+    LOG(isolate_, MapDetails(*map));
+    SimpleInstallFunction(isolate(), iterator_prototype, "chunks",
+                          Builtin::kIteratorPrototypeChunks, 1, kAdapt);
+  }
+
+  {
+    DirectHandle<Map> map =
+        isolate_->factory()->NewContextfulMapForCurrentContext(
+            JS_ITERATOR_WINDOWS_HELPER_TYPE, sizeof(JSIteratorWindowsHelper),
+            TERMINAL_FAST_ELEMENTS_KIND, 0);
+    Map::SetPrototype(isolate(), map, iterator_helper_prototype);
+    map->SetConstructor(*iterator_function);
+    native_context()->set_iterator_windows_helper_map(*map);
+    LOG(isolate_, MapDetails(*map));
+    SimpleInstallFunction(isolate(), iterator_prototype, "windows",
+                          Builtin::kIteratorPrototypeWindows, 1, kDontAdapt);
+  }
+}
+
 void Genesis::InitializeGlobal_harmony_shadow_realm() {
   if (!v8_flags.harmony_shadow_realm) return;
   Factory* factory = isolate()->factory();
@@ -5866,94 +5820,6 @@ void Genesis::InitializeGlobal_harmony_shadow_realm() {
     shadow_realm_import_value_rejected->shared()->set_native(false);
     native_context()->set_shadow_realm_import_value_rejected(
         *shadow_realm_import_value_rejected);
-  }
-}
-
-void Genesis::InitializeGlobal_harmony_struct() {
-  if (!v8_flags.harmony_struct) return;
-
-  ReadOnlyRoots roots(isolate());
-  DirectHandle<JSGlobalObject> global(native_context()->global_object(),
-                                      isolate());
-  DirectHandle<JSObject> atomics_object = Cast<JSObject>(
-      JSReceiver::GetProperty(isolate(), global, "Atomics").ToHandleChecked());
-
-  {
-    // Install shared objects @@hasInstance in the native context.
-    DirectHandle<JSFunction> has_instance = SimpleCreateFunction(
-        isolate(), factory()->empty_string(),
-        Builtin::kSharedSpaceJSObjectHasInstance, 1, kDontAdapt);
-    native_context()->set_shared_space_js_object_has_instance(*has_instance);
-  }
-
-  {  // SharedStructType
-    DirectHandle<String> name =
-        isolate()->factory()->InternalizeUtf8String("SharedStructType");
-    DirectHandle<JSFunction> shared_struct_type_fun = CreateFunctionForBuiltin(
-        isolate(), name,
-        isolate()->strict_function_with_readonly_prototype_map(),
-        Builtin::kSharedStructTypeConstructor, 1, kDontAdapt);
-    JSObject::MakePrototypesFast(shared_struct_type_fun, kStartAtReceiver,
-                                 isolate());
-    shared_struct_type_fun->shared()->set_native(true);
-    JSObject::AddProperty(isolate(), global, "SharedStructType",
-                          shared_struct_type_fun, DONT_ENUM);
-
-    SimpleInstallFunction(isolate(), shared_struct_type_fun, "isSharedStruct",
-                          Builtin::kSharedStructTypeIsSharedStruct, 1, kAdapt);
-  }
-
-  {  // SharedArray
-    DirectHandle<String> shared_array_str =
-        isolate()->factory()->InternalizeUtf8String("SharedArray");
-    DirectHandle<JSFunction> shared_array_fun = CreateSharedObjectConstructor(
-        isolate(), shared_array_str,
-        isolate()->factory()->js_shared_array_map(),
-        Builtin::kSharedArrayConstructor, 0, kAdapt);
-
-    // Install SharedArray constructor.
-    JSObject::AddProperty(isolate(), global, "SharedArray", shared_array_fun,
-                          DONT_ENUM);
-
-    SimpleInstallFunction(isolate(), shared_array_fun, "isSharedArray",
-                          Builtin::kSharedArrayIsSharedArray, 1, kAdapt);
-  }
-
-  {  // Atomics.Mutex
-    DirectHandle<String> mutex_str =
-        isolate()->factory()->InternalizeUtf8String("Mutex");
-    DirectHandle<JSFunction> mutex_fun = CreateSharedObjectConstructor(
-        isolate(), mutex_str, isolate()->factory()->js_atomics_mutex_map(),
-        Builtin::kAtomicsMutexConstructor, 0, kAdapt);
-    JSObject::AddProperty(isolate(), atomics_object, mutex_str, mutex_fun,
-                          DONT_ENUM);
-
-    SimpleInstallFunction(isolate(), mutex_fun, "lock",
-                          Builtin::kAtomicsMutexLock, 2, kAdapt);
-    SimpleInstallFunction(isolate(), mutex_fun, "lockWithTimeout",
-                          Builtin::kAtomicsMutexLockWithTimeout, 3, kAdapt);
-    SimpleInstallFunction(isolate(), mutex_fun, "tryLock",
-                          Builtin::kAtomicsMutexTryLock, 2, kAdapt);
-    SimpleInstallFunction(isolate(), mutex_fun, "isMutex",
-                          Builtin::kAtomicsMutexIsMutex, 1, kAdapt);
-  }
-
-  {  // Atomics.Condition
-    DirectHandle<String> condition_str =
-        isolate()->factory()->InternalizeUtf8String("Condition");
-    DirectHandle<JSFunction> condition_fun = CreateSharedObjectConstructor(
-        isolate(), condition_str,
-        isolate()->factory()->js_atomics_condition_map(),
-        Builtin::kAtomicsConditionConstructor, 0, kAdapt);
-    JSObject::AddProperty(isolate(), atomics_object, condition_str,
-                          condition_fun, DONT_ENUM);
-
-    SimpleInstallFunction(isolate(), condition_fun, "wait",
-                          Builtin::kAtomicsConditionWait, 2, kDontAdapt);
-    SimpleInstallFunction(isolate(), condition_fun, "notify",
-                          Builtin::kAtomicsConditionNotify, 2, kDontAdapt);
-    SimpleInstallFunction(isolate(), condition_fun, "isCondition",
-                          Builtin::kAtomicsConditionIsCondition, 1, kAdapt);
   }
 }
 
@@ -6045,16 +5911,6 @@ void Genesis::InitializeGlobal_harmony_temporal() {
     JSObject::SetAccessor(date_prototype, name, accessor, DONT_ENUM).Check();
   }
 #endif  // V8_TEMPORAL_SUPPORT
-}
-
-void Genesis::InitializeGlobal_queueMicrotask() {
-  if (!v8_flags.enable_queue_microtask) return;
-
-  // Install Global.queueMicrotask
-  DirectHandle<JSGlobalObject> global_object(native_context()->global_object(),
-                                             isolate());
-  InstallFunctionWithBuiltinId(isolate(), global_object, "queueMicrotask",
-                               Builtin::kGlobalQueueMicrotask, 1, kAdapt);
 }
 
 DirectHandle<JSFunction> Genesis::CreateArrayBuffer(
@@ -6179,6 +6035,15 @@ bool Genesis::InstallABunchOfRandomThings() {
     DirectHandle<JSFunction> eval = SimpleInstallFunction(
         isolate(), global_object, "eval", Builtin::kGlobalEval, 1, kDontAdapt);
     native_context()->set_global_eval_fun(*eval);
+
+    // Internal helper returned by ResolvePossiblyDirectEval when the argument
+    // is an unhandled non-String object, so direct eval(obj) returns obj (or
+    // undefined for zero arguments) without re-running codegen callbacks.
+    DirectHandle<JSFunction> eval_return_first_arg =
+        SimpleCreateFunction(isolate(), factory()->empty_string(),
+                             Builtin::kGlobalEvalReturnFirstArg, 1, kDontAdapt);
+    native_context()->set_global_eval_return_first_arg_fun(
+        *eval_return_first_arg);
   }
 
   // Install Global.isFinite
@@ -6664,7 +6529,9 @@ bool Genesis::InstallExtensions(Isolate* isolate,
           InstallExtension(isolate, "v8/trigger-failure", &extension_states)) &&
          (!isValidCpuTraceMarkFunctionName() ||
           InstallExtension(isolate, "v8/cpumark", &extension_states)) &&
-#ifdef V8_FUZZILLI
+#if defined(V8_REDLINE)
+         InstallExtension(isolate, "v8/redline", &extension_states) &&
+#elif defined(V8_FUZZILLI)
          InstallExtension(isolate, "v8/fuzzilli", &extension_states) &&
 #endif
 #ifdef ENABLE_VTUNE_TRACEMARK
@@ -6871,7 +6738,7 @@ void Genesis::TransferNamedProperties(DirectHandle<JSObject> from,
         isolate());
     DirectHandle<FixedArray> indices =
         GlobalDictionary::IterationIndices(isolate(), properties);
-    uint32_t indices_len = indices->ulength().value();
+    const uint32_t indices_len = indices->length().value();
     for (uint32_t i = 0; i < indices_len; i++) {
       InternalIndex index(Smi::ToInt(indices->get(i)));
       DirectHandle<PropertyCell> cell(properties->CellAt(index), isolate());
@@ -6893,34 +6760,13 @@ void Genesis::TransferNamedProperties(DirectHandle<JSObject> from,
       }
     }
 
-  } else if (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    // Copy all keys and values in enumeration order.
-    DirectHandle<SwissNameDictionary> properties(
-        from->property_dictionary_swiss(), isolate());
-    ReadOnlyRoots roots(isolate());
-    for (InternalIndex entry : properties->IterateEntriesOrdered()) {
-      Tagged<Object> raw_key;
-      if (!properties->ToKey(roots, entry, &raw_key)) continue;
-
-      DCHECK(IsName(raw_key));
-      DirectHandle<Name> key(Cast<Name>(raw_key), isolate());
-      // If the property is already there we skip it.
-      if (PropertyAlreadyExists(isolate(), to, key)) continue;
-      // Set the property.
-      DirectHandle<Object> value(properties->ValueAt(entry), isolate());
-      DCHECK(!IsCell(*value));
-      DCHECK(!IsTheHole(*value));
-      PropertyDetails details = properties->DetailsAt(entry);
-      DCHECK_EQ(PropertyKind::kData, details.kind());
-      JSObject::AddProperty(isolate(), to, key, value, details.attributes());
-    }
   } else {
     // Copy all keys and values in enumeration order.
     DirectHandle<NameDictionary> properties(from->property_dictionary(),
                                             isolate());
     DirectHandle<FixedArray> key_indices =
         NameDictionary::IterationIndices(isolate(), properties);
-    uint32_t key_indices_len = key_indices->ulength().value();
+    const uint32_t key_indices_len = key_indices->length().value();
     ReadOnlyRoots roots(isolate());
     for (uint32_t i = 0; i < key_indices_len; i++) {
       InternalIndex key_index(Smi::ToInt(key_indices->get(i)));
@@ -7089,8 +6935,7 @@ Genesis::Genesis(Isolate* isolate,
     CreateRoots();
     MathRandom::InitializeContext(isolate, native_context());
     DirectHandle<JSFunction> empty_function = CreateEmptyFunction();
-    CreateSloppyModeFunctionMaps(empty_function);
-    CreateStrictModeFunctionMaps(empty_function);
+    CreateFunctionMaps(empty_function);
     CreateObjectFunction(empty_function);
     CreateIteratorMaps(empty_function);
     CreateAsyncIteratorMaps(empty_function);
@@ -7166,9 +7011,7 @@ Genesis::Genesis(Isolate* isolate,
       global_proxy_template->InternalFieldCount());
 
   DirectHandle<JSGlobalProxy> global_proxy;
-  if (maybe_global_proxy.ToHandle(&global_proxy)) {
-    global_proxy->map()->set_map(isolate, ReadOnlyRoots(isolate).meta_map());
-  } else {
+  if (!maybe_global_proxy.ToHandle(&global_proxy)) {
     global_proxy = factory()->NewUninitializedJSGlobalProxy(proxy_size);
   }
 
@@ -7185,17 +7028,13 @@ Genesis::Genesis(Isolate* isolate,
       ApiNatives::InstantiateRemoteObject(global_object_template)
           .ToHandleChecked();
 
-  // (Re)initialize the global proxy object.
+  // (Re)initialize the global proxy object and configure its hidden prototype
+  // chain on a contextless map.
   DCHECK_EQ(global_proxy_data->embedder_field_count(),
             global_proxy_template->InternalFieldCount());
-  DirectHandle<Map> global_proxy_map = factory()->NewContextlessMap(
-      JS_GLOBAL_PROXY_TYPE, proxy_size, TERMINAL_FAST_ELEMENTS_KIND);
-  global_proxy_map->set_is_access_check_needed(true);
-  global_proxy_map->set_may_have_interesting_properties(true);
-
-  // Configure the hidden prototype chain of the global proxy.
-  JSObject::ForceSetPrototype(isolate, global_proxy, global_object);
-  global_proxy->map()->SetConstructor(*global_constructor);
+  JSGlobalProxy::MigrateToContextlessMap(isolate, global_proxy, global_object,
+                                         global_constructor,
+                                         "GenesisReinitializeGlobal");
 
   global_proxy_ = global_proxy;
 }

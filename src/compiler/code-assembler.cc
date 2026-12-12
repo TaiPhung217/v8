@@ -173,7 +173,7 @@ void CodeAssembler::BuiltinCompilationScheduler::CompileCode(
 #endif  // V8_USE_ADDRESS_SANITIZER
 
   // This must be called from the main thread.
-  DCHECK_EQ(ThreadId::Current(), isolate->thread_id());
+  DCHECK_EQ(base::ThreadId::Current(), isolate->thread_id());
 
   DCHECK(job->compilation_info()->code_kind() == CodeKind::BUILTIN ||
          job->compilation_info()->code_kind() == CodeKind::BYTECODE_HANDLER);
@@ -297,6 +297,18 @@ bool CodeAssembler::IsWord64CtzSupported() const {
   return raw_assembler()->machine()->Word64Ctz().IsSupported();
 }
 
+bool CodeAssembler::IsWord32SelectSupported() const {
+  return raw_assembler()->machine()->Word32Select().IsSupported();
+}
+
+bool CodeAssembler::IsWord64SelectSupported() const {
+  return raw_assembler()->machine()->Word64Select().IsSupported();
+}
+
+bool CodeAssembler::IsWordSelectSupported() const {
+  return Is64() ? IsWord64SelectSupported() : IsWord32SelectSupported();
+}
+
 TNode<Int32T> CodeAssembler::UniqueInt32Constant(int32_t value) {
   return UncheckedCast<Int32T>(jsgraph()->UniqueInt32Constant(value));
 }
@@ -353,7 +365,7 @@ void CodeAssembler::CanonicalizeEmbeddedBuiltinsConstantIfNeeded(
     Handle<HeapObject> object) {
   // This must be called on the main thread so that the builtins constant
   // indices are reproducible from run to run of mksnapshot.
-  DCHECK_EQ(ThreadId::Current(), isolate()->thread_id());
+  DCHECK_EQ(base::ThreadId::Current(), isolate()->thread_id());
   RootIndex dummy_root;
   Builtin dummy_builtin;
   if (isolate()->IsGeneratingEmbeddedBuiltins() &&
@@ -389,8 +401,7 @@ TNode<HeapObject> CodeAssembler::UntypedHeapConstantHole(
 }
 
 TNode<String> CodeAssembler::StringConstant(const char* str) {
-  Handle<String> internalized_string =
-      factory()->InternalizeString(base::OneByteVector(str));
+  Handle<String> internalized_string = factory()->InternalizeString(str);
   CanonicalizeEmbeddedBuiltinsConstantIfNeeded(internalized_string);
   return UncheckedCast<String>(HeapConstantNoHole(internalized_string));
 }
@@ -521,6 +532,21 @@ TNode<Context> CodeAssembler::GetJSContextParameter() {
       static_cast<int>(call_descriptor->JSParameterCount())));
 }
 
+#ifdef V8_JS_LINKAGE_INCLUDES_DISPATCH_HANDLE
+TNode<JSDispatchHandleT> CodeAssembler::GetJSDispatchHandleParameter() {
+  auto call_descriptor = raw_assembler()->call_descriptor();
+  DCHECK(call_descriptor->IsJSFunctionCall());
+  // In JS call descriptors, implicit register parameters (new.target, argc,
+  // dispatch_handle, context) are indexed immediately after the formal JS stack
+  // parameters (0 .. JSParameterCount() - 1).
+  return UncheckedParameter<JSDispatchHandleT>(
+      Linkage::GetJSCallDispatchHandleParamIndex(
+          static_cast<int>(call_descriptor->JSParameterCount())));
+}
+#endif
+
+bool CodeAssembler::IsAtStart() const { return raw_assembler()->IsAtStart(); }
+
 bool CodeAssembler::HasDynamicJSParameterCount() {
   return raw_assembler()->dynamic_js_parameter_count() != nullptr;
 }
@@ -532,14 +558,12 @@ TNode<Uint16T> CodeAssembler::DynamicJSParameterCount() {
 
 void CodeAssembler::SetDynamicJSParameterCount(TNode<Uint16T> parameter_count) {
   DCHECK(!HasDynamicJSParameterCount());
-  // For code to support a dynamic parameter count, it's static parameter count
-  // must currently be zero, i.e. varargs. Otherwise we'd also need to ensure
-  // that the dynamic parameter count is not smaller than the static one.
-  //
-  // TODO(saelo): it would probably be a bit nicer if we could assert here that
-  // IsJSFunctionCall() is true and then use the JSParameterCount() of the
-  // descriptor instead, but that doesn't work because not all users of this
-  // feature are TFJ builtins (some are TFC builtins).
+  DCHECK(IsJSFunctionCall());
+  // For code to support a dynamic parameter count, its static parameter count
+  // must currently be zero (kDontAdaptArgumentsSentinel), i.e. varargs.
+  // Otherwise we'd also need to ensure that the dynamic parameter count is not
+  // smaller than the static one.
+  DCHECK_EQ(raw_assembler()->call_descriptor()->JSParameterCount(), 0);
   DCHECK_EQ(raw_assembler()->call_descriptor()->ParameterSlotCount(), 0);
   raw_assembler()->set_dynamic_js_parameter_count(parameter_count);
 }
@@ -795,6 +819,36 @@ TNode<Word32T> CodeAssembler::Word32Sar(TNode<Word32T> value, int shift) {
   return (shift != 0) ? Word32Sar(value, Int32Constant(shift)) : value;
 }
 
+TNode<Word32T> CodeAssembler::Word32Select(TNode<BoolT> condition,
+                                           TNode<Word32T> true_value,
+                                           TNode<Word32T> false_value) {
+  DCHECK(IsWord32SelectSupported());
+  return UncheckedCast<Word32T>(
+      raw_assembler()->Word32Select(condition, true_value, false_value));
+}
+
+TNode<Word64T> CodeAssembler::Word64Select(TNode<BoolT> condition,
+                                           TNode<Word64T> true_value,
+                                           TNode<Word64T> false_value) {
+  DCHECK(IsWord64SelectSupported());
+  return UncheckedCast<Word64T>(
+      raw_assembler()->Word64Select(condition, true_value, false_value));
+}
+
+TNode<WordT> CodeAssembler::WordSelect(TNode<BoolT> condition,
+                                       TNode<WordT> true_value,
+                                       TNode<WordT> false_value) {
+  if (Is64()) {
+    return ReinterpretCast<WordT>(
+        Word64Select(condition, ReinterpretCast<Word64T>(true_value),
+                     ReinterpretCast<Word64T>(false_value)));
+  } else {
+    return ReinterpretCast<WordT>(
+        Word32Select(condition, ReinterpretCast<Word32T>(true_value),
+                     ReinterpretCast<Word32T>(false_value)));
+  }
+}
+
 #define CODE_ASSEMBLER_COMPARE(Name, ArgT, VarT, ToConstant, op)          \
   TNode<BoolT> CodeAssembler::Name(TNode<ArgT> left, TNode<ArgT> right) { \
     VarT lhs, rhs;                                                        \
@@ -886,6 +940,14 @@ Node* CodeAssembler::Load(MachineType type, Node* base, Node* offset) {
   return raw_assembler()->Load(type, base, offset);
 }
 
+Node* CodeAssembler::LoadImmutable(MachineType type, Node* base) {
+  return raw_assembler()->LoadImmutable(type, base);
+}
+
+Node* CodeAssembler::LoadImmutable(MachineType type, Node* base, Node* offset) {
+  return raw_assembler()->LoadImmutable(type, base, offset);
+}
+
 TNode<Object> CodeAssembler::LoadFullTagged(Node* base) {
   return BitcastWordToTagged(Load<RawPtrT>(base));
 }
@@ -958,14 +1020,11 @@ TNode<Object> CodeAssembler::LoadRoot(RootIndex root_index) {
     }
   }
 
-  // TODO(jgruber): In theory we could generate better code for this by
-  // letting the macro assembler decide how to load from the roots list. In most
-  // cases, it would boil down to loading from a fixed kRootRegister offset.
-  TNode<ExternalReference> isolate_root =
-      ExternalConstant(ExternalReference::isolate_root(isolate()));
-  int offset = IsolateData::root_slot_offset(root_index);
+  TNode<ExternalReference> roots_table =
+      IsolateField(IsolateFieldId::kRootsTable);
+  int offset = RootsTable::offset_of(root_index);
   return UncheckedCast<Object>(
-      LoadFullTagged(isolate_root, IntPtrConstant(offset)));
+      LoadFullTagged(roots_table, IntPtrConstant(offset)));
 }
 
 Node* CodeAssembler::UnalignedLoad(MachineType type, TNode<RawPtrT> base,
@@ -1009,18 +1068,18 @@ void CodeAssembler::OptimizedStoreField(MachineRepresentation rep,
                                        WriteBarrierKind::kFullWriteBarrier);
 }
 
-void CodeAssembler::OptimizedStoreIndirectPointerField(TNode<HeapObject> object,
-                                                       int offset,
-                                                       IndirectPointerTag tag,
-                                                       Node* value) {
-  raw_assembler()->OptimizedStoreIndirectPointerField(
+void CodeAssembler::OptimizedStoreTrustedPointerField(TNode<HeapObject> object,
+                                                      int offset,
+                                                      TrustedPointerTag tag,
+                                                      Node* value) {
+  raw_assembler()->OptimizedStoreTrustedPointerField(
       object, offset, tag, value,
-      WriteBarrierKind::kIndirectPointerWriteBarrier);
+      WriteBarrierKind::kTrustedPointerWriteBarrier);
 }
 
-void CodeAssembler::OptimizedStoreIndirectPointerFieldNoWriteBarrier(
-    TNode<HeapObject> object, int offset, IndirectPointerTag tag, Node* value) {
-  raw_assembler()->OptimizedStoreIndirectPointerField(
+void CodeAssembler::OptimizedStoreTrustedPointerFieldNoWriteBarrier(
+    TNode<HeapObject> object, int offset, TrustedPointerTag tag, Node* value) {
+  raw_assembler()->OptimizedStoreTrustedPointerField(
       object, offset, tag, value, WriteBarrierKind::kNoWriteBarrier);
 }
 
@@ -1198,10 +1257,10 @@ void CodeAssembler::MemoryBarrier(AtomicMemoryOrder order) {
 
 void CodeAssembler::StoreRoot(RootIndex root_index, TNode<Object> value) {
   DCHECK(!RootsTable::IsImmortalImmovable(root_index));
-  TNode<ExternalReference> isolate_root =
-      ExternalConstant(ExternalReference::isolate_root(isolate()));
-  int offset = IsolateData::root_slot_offset(root_index);
-  StoreFullTaggedNoWriteBarrier(isolate_root, IntPtrConstant(offset), value);
+  TNode<ExternalReference> roots_table =
+      IsolateField(IsolateFieldId::kRootsTable);
+  int offset = RootsTable::offset_of(root_index);
+  StoreFullTaggedNoWriteBarrier(roots_table, IntPtrConstant(offset), value);
 }
 
 void CodeAssembler::Retain(TNode<Object> value) {
@@ -1561,7 +1620,7 @@ void CodeAssembler::TailCallJSCode(TNode<Code> code, TNode<Context> context,
                                    TNode<JSDispatchHandleT> dispatch_handle) {
   JSTrampolineDescriptor descriptor;
   auto call_descriptor = Linkage::GetStubCallDescriptor(
-      zone(), descriptor, descriptor.GetStackParameterCount(),
+      zone(), descriptor, JSTrampolineDescriptor::GetStackParameterCount(),
       CallDescriptor::kFixedTargetRegister, Operator::kNoProperties,
       StubCallMode::kCallCodeObject);
 

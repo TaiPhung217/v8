@@ -4,6 +4,8 @@
 
 #include "src/compiler/access-builder.h"
 
+#include <type_traits>
+
 #include "src/codegen/machine-type.h"
 #include "src/compiler/property-access-builder.h"
 #include "src/compiler/type-cache.h"
@@ -34,11 +36,13 @@ FieldAccess AccessBuilder::ForExternalIntPtr() {
 }
 
 // static
-FieldAccess AccessBuilder::ForMap(WriteBarrierKind write_barrier) {
+FieldAccess AccessBuilder::ForMap(WriteBarrierKind write_barrier,
+                                  SharedFlag shared_base) {
   FieldAccess access = {kTaggedBase,           offsetof(HeapObject, map_),
                         MaybeHandle<Name>(),   OptionalMapRef(),
                         Type::OtherInternal(), MachineType::MapInHeader(),
                         write_barrier,         "Map"};
+  access.shared_base = shared_base;
   return access;
 }
 
@@ -123,7 +127,7 @@ FieldAccess AccessBuilder::ForBigIntBitfield() {
 #ifdef BIGINT_NEEDS_PADDING
 // static
 FieldAccess AccessBuilder::ForBigIntOptionalPadding() {
-  static_assert(arraysize(BigInt::padding_) == sizeof(uint32_t));
+  static_assert(std::extent_v<decltype(BigInt::padding_)> == sizeof(uint32_t));
   FieldAccess access = {
       kTaggedBase,      offsetof(BigInt, padding_), MaybeHandle<Name>(),
       OptionalMapRef(), TypeCache::Get()->kInt32,   MachineType::Uint32(),
@@ -252,7 +256,7 @@ FieldAccess AccessBuilder::ForJSExternalObjectValue() {
   return access;
 }
 
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
 // static
 FieldAccess AccessBuilder::ForJSExternalObjectPointerHandle() {
   FieldAccess access = {kTaggedBase,
@@ -282,32 +286,6 @@ FieldAccess AccessBuilder::ForJSFunctionPrototypeOrInitialMap() {
 }
 
 // static
-FieldAccess AccessBuilder::ForJSProxyTarget() {
-  FieldAccess access = {kTaggedBase,
-                        offsetof(JSProxy, target_),
-                        MaybeHandle<Name>(),
-                        OptionalMapRef(),
-                        Type::ReceiverOrNull(),
-                        MachineType::TaggedPointer(),
-                        kPointerWriteBarrier,
-                        "JSProxyTarget"};
-  return access;
-}
-
-// static
-FieldAccess AccessBuilder::ForJSProxyHandler() {
-  FieldAccess access = {kTaggedBase,
-                        offsetof(JSProxy, handler_),
-                        MaybeHandle<Name>(),
-                        OptionalMapRef(),
-                        Type::ReceiverOrNull(),
-                        MachineType::TaggedPointer(),
-                        kPointerWriteBarrier,
-                        "JSProxyHandler"};
-  return access;
-}
-
-// static
 FieldAccess AccessBuilder::ForJSFunctionContext() {
   FieldAccess access = {kTaggedBase,          offsetof(JSFunction, context_),
                         MaybeHandle<Name>(),  OptionalMapRef(),
@@ -324,6 +302,7 @@ FieldAccess AccessBuilder::ForJSFunctionSharedFunctionInfo() {
       Handle<Name>(),        OptionalMapRef(),
       Type::OtherInternal(), MachineType::TaggedPointer(),
       kPointerWriteBarrier,  "JSFunctionSharedFunctionInfo"};
+  access.is_immutable = true;
   return access;
 }
 
@@ -431,12 +410,12 @@ FieldAccess AccessBuilder::ForJSGeneratorObjectContinuation() {
 }
 
 // static
-FieldAccess AccessBuilder::ForJSGeneratorObjectInputOrDebugPos() {
+FieldAccess AccessBuilder::ForJSGeneratorObjectInput() {
   FieldAccess access = {
-      kTaggedBase,         offsetof(JSGeneratorObject, input_or_debug_pos_),
+      kTaggedBase,         offsetof(JSGeneratorObject, input_),
       Handle<Name>(),      OptionalMapRef(),
       Type::NonInternal(), MachineType::AnyTagged(),
-      kFullWriteBarrier,   "JSGeneratorObjectInputOrDebugPos"};
+      kFullWriteBarrier,   "JSGeneratorObjectInput"};
   return access;
 }
 
@@ -460,16 +439,6 @@ FieldAccess AccessBuilder::ForJSGeneratorObjectResumeMode() {
       Handle<Name>(),      OptionalMapRef(),
       Type::SignedSmall(), MachineType::TaggedSigned(),
       kNoWriteBarrier,     "JSGeneratorObjectResumeMode"};
-  return access;
-}
-
-// static
-FieldAccess AccessBuilder::ForJSGeneratorObjectYieldedValue() {
-  FieldAccess access = {
-      kTaggedBase,       offsetof(JSGeneratorObject, yielded_value_),
-      Handle<Name>(),    OptionalMapRef(),
-      Type::Any(),       MachineType::AnyTagged(),
-      kFullWriteBarrier, "JSGeneratorObjectYieldedValue"};
   return access;
 }
 
@@ -758,13 +727,13 @@ FieldAccess AccessBuilder::ForJSRegExpData() {
                         MaybeHandle<Name>(),
                         OptionalMapRef(),
                         Type::OtherInternal(),
-                        MachineType::IndirectPointer(),
-                        kIndirectPointerWriteBarrier,
+                        MachineType::TrustedPointer(),
+                        kTrustedPointerWriteBarrier,
                         "JSRegExpData",
                         ConstFieldInfo::None(),
                         false,
                         kExternalPointerNullTag,
-                        kRegExpDataIndirectPointerTag,
+                        kRegExpDataTrustedPointerTag,
                         false,
                         false};
   return access;
@@ -1089,7 +1058,8 @@ FieldAccess AccessBuilder::ForSlicedStringOffset() {
                         Handle<Name>(),      OptionalMapRef(),
                         Type::SignedSmall(), MachineType::TaggedSigned(),
                         kNoWriteBarrier,     "SlicedStringOffset"};
-  access.is_immutable = true;
+  // Not immutable since String::MakeThin can mutate in-place.
+  access.is_immutable = false;
   return access;
 }
 
@@ -1099,7 +1069,8 @@ FieldAccess AccessBuilder::ForSlicedStringParent() {
                         Handle<Name>(),       OptionalMapRef(),
                         Type::String(),       MachineType::TaggedPointer(),
                         kPointerWriteBarrier, "SlicedStringParent"};
-  access.is_immutable = true;
+  // Not immutable since String::MakeThin can mutate in-place.
+  access.is_immutable = false;
   return access;
 }
 

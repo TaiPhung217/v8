@@ -6,6 +6,7 @@
 
 #include "src/compiler/turboshaft/operations.h"
 #include "src/compiler/turboshaft/opmasks.h"
+#include "src/compiler/turboshaft/use-map.h"
 #include "test/unittests/compiler/turboshaft/reducer-test.h"
 
 namespace v8::internal::compiler::turboshaft {
@@ -20,11 +21,9 @@ TEST_F(MachineOptimizationReducerTest, ReduceToWord32RorWithXorChain) {
     auto other1 = t.template GetParameter<Word32>(1);
     auto other2 = t.template GetParameter<Word32>(2);
 
-    auto shl =
-        t.Asm().Shift(value, t.Asm().Word32Constant(7),
-                      ShiftOp::Kind::kShiftLeft, WordRepresentation::Word32());
-    auto shr = t.Asm().Shift(value, t.Asm().Word32Constant(25),
-                             ShiftOp::Kind::kShiftRightLogical,
+    auto shl = t.Asm().Shift(value, 7, ShiftOp::Kind::kShiftLeft,
+                             WordRepresentation::Word32());
+    auto shr = t.Asm().Shift(value, 25, ShiftOp::Kind::kShiftRightLogical,
                              WordRepresentation::Word32());
 
     auto xor1 = t.Asm().WordBinop(shl, other1, WordBinopOp::Kind::kBitwiseXor,
@@ -60,11 +59,9 @@ TEST_F(MachineOptimizationReducerTest, ReduceToWord32RorWithOrChain) {
     auto other1 = t.template GetParameter<Word32>(1);
     auto other2 = t.template GetParameter<Word32>(2);
 
-    auto shl =
-        t.Asm().Shift(value, t.Asm().Word32Constant(7),
-                      ShiftOp::Kind::kShiftLeft, WordRepresentation::Word32());
-    auto shr = t.Asm().Shift(value, t.Asm().Word32Constant(25),
-                             ShiftOp::Kind::kShiftRightLogical,
+    auto shl = t.Asm().Shift(value, 7, ShiftOp::Kind::kShiftLeft,
+                             WordRepresentation::Word32());
+    auto shr = t.Asm().Shift(value, 25, ShiftOp::Kind::kShiftRightLogical,
                              WordRepresentation::Word32());
 
     auto or1 = t.Asm().WordBinop(shl, other1, WordBinopOp::Kind::kBitwiseOr,
@@ -100,11 +97,9 @@ TEST_F(MachineOptimizationReducerTest, ReduceToWord32RorWithXorTree) {
     auto other1 = t.template GetParameter<Word32>(1);
     auto other2 = t.template GetParameter<Word32>(2);
 
-    auto shl =
-        t.Asm().Shift(value, t.Asm().Word32Constant(7),
-                      ShiftOp::Kind::kShiftLeft, WordRepresentation::Word32());
-    auto shr = t.Asm().Shift(value, t.Asm().Word32Constant(25),
-                             ShiftOp::Kind::kShiftRightLogical,
+    auto shl = t.Asm().Shift(value, 7, ShiftOp::Kind::kShiftLeft,
+                             WordRepresentation::Word32());
+    auto shr = t.Asm().Shift(value, 25, ShiftOp::Kind::kShiftRightLogical,
                              WordRepresentation::Word32());
 
     auto xor_left =
@@ -143,11 +138,9 @@ TEST_F(MachineOptimizationReducerTest,
   auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
     auto value = t.template GetParameter<Word32>(0);
 
-    auto shl =
-        t.Asm().Shift(value, t.Asm().Word32Constant(7),
-                      ShiftOp::Kind::kShiftLeft, WordRepresentation::Word32());
-    auto shr = t.Asm().Shift(value, t.Asm().Word32Constant(25),
-                             ShiftOp::Kind::kShiftRightLogical,
+    auto shl = t.Asm().Shift(value, 7, ShiftOp::Kind::kShiftLeft,
+                             WordRepresentation::Word32());
+    auto shr = t.Asm().Shift(value, 25, ShiftOp::Kind::kShiftRightLogical,
                              WordRepresentation::Word32());
 
     auto curr = shl;
@@ -204,11 +197,9 @@ TEST_F(MachineOptimizationReducerTest,
   auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
     auto value = t.template GetParameter<Word32>(0);
 
-    auto shl =
-        t.Asm().Shift(value, t.Asm().Word32Constant(7),
-                      ShiftOp::Kind::kShiftLeft, WordRepresentation::Word32());
-    auto shr = t.Asm().Shift(value, t.Asm().Word32Constant(25),
-                             ShiftOp::Kind::kShiftRightLogical,
+    auto shl = t.Asm().Shift(value, 7, ShiftOp::Kind::kShiftLeft,
+                             WordRepresentation::Word32());
+    auto shr = t.Asm().Shift(value, 25, ShiftOp::Kind::kShiftRightLogical,
                              WordRepresentation::Word32());
 
     auto curr = shl;
@@ -277,9 +268,7 @@ TEST_F(MachineOptimizationReducerTest, DropRedundantShiftAmountMask) {
     auto test = CreateFromGraph(base::VectorOf(reps), [mask](auto& t) {
       auto value = t.template GetParameter<Word32>(0);
       auto amount = t.template GetParameter<Word32>(1);
-      V<Word32> masked = V<Word32>::Cast(t.Asm().WordBinop(
-          amount, t.Asm().Word32Constant(mask), WordBinopOp::Kind::kBitwiseAnd,
-          WordRepresentation::Word32()));
+      V<Word32> masked = t.Asm().Word32BitwiseAnd(amount, mask);
       t.Asm().Return(
           t.Capture(t.Asm().Shift(value, masked, ShiftOp::Kind::kShiftLeft,
                                   WordRepresentation::Word32()),
@@ -305,9 +294,7 @@ TEST_F(MachineOptimizationReducerTest, KeepNarrowingShiftAmountMask) {
   auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
     auto value = t.template GetParameter<Word32>(0);
     auto amount = t.template GetParameter<Word32>(1);
-    V<Word32> masked = V<Word32>::Cast(t.Asm().WordBinop(
-        amount, t.Asm().Word32Constant(0x0f), WordBinopOp::Kind::kBitwiseAnd,
-        WordRepresentation::Word32()));
+    V<Word32> masked = t.Asm().Word32BitwiseAnd(amount, 0x0f);
     t.Asm().Return(
         t.Capture(t.Asm().Shift(value, masked, ShiftOp::Kind::kShiftLeft,
                                 WordRepresentation::Word32()),
@@ -321,6 +308,329 @@ TEST_F(MachineOptimizationReducerTest, KeepNarrowingShiftAmountMask) {
   EXPECT_TRUE(test.graph()
                   .Get(shift->right())
                   .template Is<Opmask::kWord32BitwiseAnd>());
+}
+
+TEST_F(MachineOptimizationReducerTest,
+       MakeTupleOpExcludedFromUseCountAndUseMap) {
+  OpIndex tuple;
+  OpIndex proj0;
+  OpIndex proj1;
+  OpIndex consumer;
+
+  const RegisterRepresentation rep32 = RegisterRepresentation::Word32();
+  base::SmallVector<RegisterRepresentation, 2> reps = {rep32, rep32};
+  auto test = CreateFromGraph(base::VectorOf(reps), [&](auto& t) {
+    auto a = t.template GetParameter<Word32>(0);
+    auto b = t.template GetParameter<Word32>(1);
+
+    auto binop = t.Asm().OverflowCheckedBinop(
+        a, b, OverflowCheckedBinopOp::Kind::kSignedAdd,
+        WordRepresentation::Word32());
+    tuple = binop;
+    auto p0 = t.Asm().template Projection<0>(binop, rep32);
+    auto p1 = t.Asm().template Projection<1>(binop, rep32);
+    proj0 = p0;
+    proj1 = p1;
+
+    // MakeTupleOp itself must have 0 uses.
+    EXPECT_TRUE(t.graph().Get(tuple).saturated_use_count.Is(0));
+    // Both projections should initially have 0 uses despite being bundled in
+    // MakeTupleOp.
+    EXPECT_TRUE(t.graph().Get(proj0).saturated_use_count.Is(0));
+    EXPECT_TRUE(t.graph().Get(proj1).saturated_use_count.Is(0));
+
+    // Adding a temporary consumer increments proj0's saturated_use_count to 1.
+    t.Asm().Word32Add(V<Word32>::Cast(proj0), a);
+    EXPECT_TRUE(t.graph().Get(proj0).saturated_use_count.Is(1));
+
+    // Removing the consumer decrements proj0's saturated_use_count back to 0.
+    t.graph().RemoveLast();
+    EXPECT_TRUE(t.graph().Get(proj0).saturated_use_count.Is(0));
+
+    // Adding the actual consumer leaves saturated_use_count at 1.
+    consumer = t.Asm().Word32Add(V<Word32>::Cast(proj0), a);
+    EXPECT_TRUE(t.graph().Get(proj0).saturated_use_count.Is(1));
+    EXPECT_TRUE(
+        t.graph().Get(consumer).IsOnlyUserOf(t.graph().Get(proj0), t.graph()));
+
+    // Adding and removing a MakeTupleOp leaves proj0's saturated_use_count
+    // unchanged at 1.
+    t.Asm().MakeTuple(proj0, proj1);
+    t.graph().RemoveLast();
+    EXPECT_TRUE(t.graph().Get(proj0).saturated_use_count.Is(1));
+
+    t.Asm().Return(consumer);
+  });
+
+  const Graph& graph = test.graph();
+  const Operation& tuple_op = graph.Get(tuple);
+  EXPECT_TRUE(tuple_op.Is<MakeTupleOp>());
+  EXPECT_TRUE(tuple_op.saturated_use_count.Is(0));
+
+  const Operation& proj0_op = graph.Get(proj0);
+  const Operation& proj1_op = graph.Get(proj1);
+  EXPECT_TRUE(proj0_op.Is<ProjectionOp>());
+  EXPECT_TRUE(proj1_op.Is<ProjectionOp>());
+  EXPECT_TRUE(proj0_op.saturated_use_count.Is(1));
+  EXPECT_TRUE(proj1_op.saturated_use_count.Is(0));
+  EXPECT_TRUE(graph.Get(consumer).IsOnlyUserOf(proj0_op, graph));
+
+  // Verify UseMap ignores MakeTupleOp: unused projection has no uses, and used
+  // projection has only consumer (not MakeTupleOp).
+  UseMap use_map(graph, test.zone());
+  EXPECT_TRUE(use_map.uses(proj1).empty());
+  auto proj0_uses = use_map.uses(proj0);
+  ASSERT_EQ(proj0_uses.size(), 1u);
+  EXPECT_EQ(proj0_uses[0], consumer);
+}
+
+#if defined(V8_TARGET_ARCH_X64) || defined(V8_TARGET_ARCH_ARM64) ||      \
+    defined(V8_TARGET_ARCH_LOONG64) || defined(V8_TARGET_ARCH_MIPS64) || \
+    defined(V8_TARGET_ARCH_RISCV64)
+TEST_F(MachineOptimizationReducerTest, ReduceNestedWord64Add128ToWord64Add3) {
+  const RegisterRepresentation rep64 = RegisterRepresentation::Word64();
+  base::SmallVector<RegisterRepresentation, 3> reps = {rep64, rep64, rep64};
+  auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+    auto a = t.template GetParameter<Word64>(0);
+    auto b = t.template GetParameter<Word64>(1);
+    auto c = t.template GetParameter<Word64>(2);
+    auto zero = t.Asm().Word64Constant(uint64_t{0});
+
+    auto add1 = t.Asm().Add128(a, zero, b, zero);
+    auto add1_low = t.Asm().template Projection<0>(add1);
+    auto add1_high = t.Asm().template Projection<1>(add1);
+
+    auto add2 = t.Asm().Add128(add1_low, add1_high, c, zero);
+    auto sum = t.Asm().template Projection<0>(add2);
+    t.Asm().Return(sum);
+  });
+
+  test.Run<MachineOptimizationReducer>();
+
+  bool found_add3 = false;
+  for (OpIndex index : test.graph().AllOperationIndices()) {
+    if (test.graph().Get(index).Is<Word64Add3Op>()) {
+      found_add3 = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_add3);
+}
+#endif
+
+TEST_F(MachineOptimizationReducerTest, SelfComparisonLessThanOrEqual) {
+  {
+    // Word32
+    const RegisterRepresentation rep32 = RegisterRepresentation::Word32();
+    base::SmallVector<RegisterRepresentation, 1> reps = {rep32};
+    for (ComparisonOp::Kind kind :
+         {ComparisonOp::Kind::kSignedLessThanOrEqual,
+          ComparisonOp::Kind::kUnsignedLessThanOrEqual}) {
+      auto test = CreateFromGraph(base::VectorOf(reps), [kind](auto& t) {
+        auto x = t.template GetParameter<Word32>(0);
+        auto cmp =
+            t.Asm().Comparison(x, x, kind, RegisterRepresentation::Word32());
+        t.Asm().Return(cmp);
+      });
+
+      test.Run<MachineOptimizationReducer>();
+
+      const ReturnOp* ret = test.graph()
+                                .Get(test.graph().LastOperation())
+                                .template TryCast<ReturnOp>();
+      ASSERT_NE(ret, nullptr);
+      ASSERT_EQ(ret->return_values().size(), 1u);
+
+      const ConstantOp* constant = test.graph()
+                                       .Get(ret->return_values()[0])
+                                       .template TryCast<ConstantOp>();
+      ASSERT_NE(constant, nullptr);
+      EXPECT_EQ(constant->kind, ConstantOp::Kind::kWord32);
+      EXPECT_EQ(constant->word32(), 1u);
+      EXPECT_EQ(test.CountOp(Opcode::kComparison), 0u);
+    }
+  }
+  {
+    // Word64
+    const RegisterRepresentation rep64 = RegisterRepresentation::Word64();
+    base::SmallVector<RegisterRepresentation, 1> reps = {rep64};
+    for (ComparisonOp::Kind kind :
+         {ComparisonOp::Kind::kSignedLessThanOrEqual,
+          ComparisonOp::Kind::kUnsignedLessThanOrEqual}) {
+      auto test = CreateFromGraph(base::VectorOf(reps), [kind](auto& t) {
+        auto x = t.template GetParameter<Word64>(0);
+        auto cmp =
+            t.Asm().Comparison(x, x, kind, RegisterRepresentation::Word64());
+        t.Asm().Return(cmp);
+      });
+
+      test.Run<MachineOptimizationReducer>();
+
+      const ReturnOp* ret = test.graph()
+                                .Get(test.graph().LastOperation())
+                                .template TryCast<ReturnOp>();
+      ASSERT_NE(ret, nullptr);
+      ASSERT_EQ(ret->return_values().size(), 1u);
+
+      const ConstantOp* constant = test.graph()
+                                       .Get(ret->return_values()[0])
+                                       .template TryCast<ConstantOp>();
+      ASSERT_NE(constant, nullptr);
+      EXPECT_EQ(constant->kind, ConstantOp::Kind::kWord32);
+      EXPECT_EQ(constant->word32(), 1u);
+      EXPECT_EQ(test.CountOp(Opcode::kComparison), 0u);
+    }
+  }
+}
+
+TEST_F(MachineOptimizationReducerTest, SelfComparisonLessThan) {
+  {
+    // Word32
+    const RegisterRepresentation rep32 = RegisterRepresentation::Word32();
+    base::SmallVector<RegisterRepresentation, 1> reps = {rep32};
+    for (ComparisonOp::Kind kind : {ComparisonOp::Kind::kSignedLessThan,
+                                    ComparisonOp::Kind::kUnsignedLessThan}) {
+      auto test = CreateFromGraph(base::VectorOf(reps), [kind](auto& t) {
+        auto x = t.template GetParameter<Word32>(0);
+        auto cmp =
+            t.Asm().Comparison(x, x, kind, RegisterRepresentation::Word32());
+        t.Asm().Return(cmp);
+      });
+
+      test.Run<MachineOptimizationReducer>();
+
+      const ReturnOp* ret = test.graph()
+                                .Get(test.graph().LastOperation())
+                                .template TryCast<ReturnOp>();
+      ASSERT_NE(ret, nullptr);
+      ASSERT_EQ(ret->return_values().size(), 1u);
+
+      const ConstantOp* constant = test.graph()
+                                       .Get(ret->return_values()[0])
+                                       .template TryCast<ConstantOp>();
+      ASSERT_NE(constant, nullptr);
+      EXPECT_EQ(constant->kind, ConstantOp::Kind::kWord32);
+      EXPECT_EQ(constant->word32(), 0u);
+      EXPECT_EQ(test.CountOp(Opcode::kComparison), 0u);
+    }
+  }
+  {
+    // Word64
+    const RegisterRepresentation rep64 = RegisterRepresentation::Word64();
+    base::SmallVector<RegisterRepresentation, 1> reps = {rep64};
+    for (ComparisonOp::Kind kind : {ComparisonOp::Kind::kSignedLessThan,
+                                    ComparisonOp::Kind::kUnsignedLessThan}) {
+      auto test = CreateFromGraph(base::VectorOf(reps), [kind](auto& t) {
+        auto x = t.template GetParameter<Word64>(0);
+        auto cmp =
+            t.Asm().Comparison(x, x, kind, RegisterRepresentation::Word64());
+        t.Asm().Return(cmp);
+      });
+
+      test.Run<MachineOptimizationReducer>();
+
+      const ReturnOp* ret = test.graph()
+                                .Get(test.graph().LastOperation())
+                                .template TryCast<ReturnOp>();
+      ASSERT_NE(ret, nullptr);
+      ASSERT_EQ(ret->return_values().size(), 1u);
+
+      const ConstantOp* constant = test.graph()
+                                       .Get(ret->return_values()[0])
+                                       .template TryCast<ConstantOp>();
+      ASSERT_NE(constant, nullptr);
+      EXPECT_EQ(constant->kind, ConstantOp::Kind::kWord32);
+      EXPECT_EQ(constant->word32(), 0u);
+      EXPECT_EQ(test.CountOp(Opcode::kComparison), 0u);
+    }
+  }
+}
+
+TEST_F(MachineOptimizationReducerTest, Float64ToInt64ToFloat64Reversibility) {
+  const RegisterRepresentation rep_f64 = RegisterRepresentation::Float64();
+  base::SmallVector<RegisterRepresentation, 1> reps = {rep_f64};
+
+  // ReversibleFloat64ToInt64 excludes -0, so converting back to Float64 folds
+  // to the original input parameter.
+  {
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      auto x = t.template GetParameter<Float64>(0);
+      auto i64 = t.Asm().ReversibleFloat64ToInt64(x);
+      auto f64 = t.Asm().ReversibleInt64ToFloat64(i64);
+      t.Asm().Return(f64);
+    });
+
+    test.Run<MachineOptimizationReducer>();
+    const ReturnOp* ret =
+        test.graph().Get(test.graph().LastOperation()).TryCast<ReturnOp>();
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->return_values().size(), 1u);
+    EXPECT_TRUE(test.graph().Get(ret->return_values()[0]).Is<ParameterOp>());
+  }
+
+  // TruncateFloat64ToInt64OverflowUndefined maps -0 to 0, so converting back to
+  // Float64 must not fold to the original input.
+  {
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      auto x = t.template GetParameter<Float64>(0);
+      auto i64 = t.Asm().TruncateFloat64ToInt64OverflowUndefined(x);
+      auto f64 = t.Asm().ReversibleInt64ToFloat64(i64);
+      t.Asm().Return(f64);
+    });
+
+    test.Run<MachineOptimizationReducer>();
+    const ReturnOp* ret =
+        test.graph().Get(test.graph().LastOperation()).TryCast<ReturnOp>();
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->return_values().size(), 1u);
+    EXPECT_TRUE(test.graph().Get(ret->return_values()[0]).Is<ChangeOp>());
+  }
+}
+
+TEST_F(MachineOptimizationReducerTest, DoubleEqualZeroOnBit) {
+  const RegisterRepresentation rep32 = RegisterRepresentation::Word32();
+
+  // (cmp == 0) == 0 => cmp when `cmp` is a ComparisonOp (IsBit).
+  {
+    base::SmallVector<RegisterRepresentation, 2> reps = {rep32, rep32};
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      auto x = t.template GetParameter<Word32>(0);
+      auto y = t.template GetParameter<Word32>(1);
+      auto cmp = t.Asm().Comparison(x, y, ComparisonOp::Kind::kSignedLessThan,
+                                    RegisterRepresentation::Word32());
+      t.Asm().Return(t.Asm().IsNonZero(cmp));
+    });
+
+    test.Run<MachineOptimizationReducer>();
+    const ReturnOp* ret =
+        test.graph().Get(test.graph().LastOperation()).TryCast<ReturnOp>();
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->return_values().size(), 1u);
+    const ComparisonOp* cmp =
+        test.graph().Get(ret->return_values()[0]).TryCast<ComparisonOp>();
+    ASSERT_NE(cmp, nullptr);
+    EXPECT_EQ(cmp->kind, ComparisonOp::Kind::kSignedLessThan);
+  }
+
+  // (x == 0) == 0 must not fold to `x` for an arbitrary non-bit Word32 input.
+  {
+    base::SmallVector<RegisterRepresentation, 1> reps = {rep32};
+    auto test = CreateFromGraph(base::VectorOf(reps), [](auto& t) {
+      auto x = t.template GetParameter<Word32>(0);
+      t.Asm().Return(t.Asm().IsNonZero(x));
+    });
+
+    test.Run<MachineOptimizationReducer>();
+    const ReturnOp* ret =
+        test.graph().Get(test.graph().LastOperation()).TryCast<ReturnOp>();
+    ASSERT_NE(ret, nullptr);
+    ASSERT_EQ(ret->return_values().size(), 1u);
+    const ComparisonOp* cmp =
+        test.graph().Get(ret->return_values()[0]).TryCast<ComparisonOp>();
+    ASSERT_NE(cmp, nullptr);
+    EXPECT_EQ(cmp->kind, ComparisonOp::Kind::kEqual);
+    EXPECT_EQ(test.CountOp(Opcode::kComparison), 2u);
+  }
 }
 
 }  // namespace v8::internal::compiler::turboshaft

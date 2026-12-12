@@ -21,6 +21,7 @@ class Map;
 #define INSTANCE_TYPE_CHECKERS_SINGLE(V) \
   INSTANCE_TYPE_LIST_SINGLE(V)           \
   V(BigInt, BIGINT_TYPE)                 \
+  V(JSObjectExact, JS_OBJECT_TYPE)       \
   V(FixedArrayExact, FIXED_ARRAY_TYPE)
 
 #define INSTANCE_TYPE_CHECKERS_RANGE(V)                  \
@@ -40,7 +41,6 @@ class Map;
   V(InternalizedString)                  \
   V(JSApiWrapperObject)                  \
   V(MaybeReadOnlyJSObject)               \
-  V(PropertyDictionary)                  \
   V(SeqOneByteString)                    \
   V(SeqString)                           \
   V(SeqTwoByteString)                    \

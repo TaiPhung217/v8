@@ -2,15 +2,12 @@
 # Copyright 2026 the V8 project authors. All rights reserved.
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
-"""Entry point for metagen instance-type generation.
+"""Generates instance types and object layouts from the C++ class
+definitions.
 
-Drives a libclang harvest of V8_OBJECT / V8_IT_-annotated C++ class
-declarations and emits `instance-types.h`. One invocation per build
-dir; ninja calls us from `tools/metagen/BUILD.gn`.
-
-Layout-mode generation (`extern class Foo extends ...` Torque emission
-from the same C++ headers) is a follow-up; the prototype lives on the
-stacked `metagen-layout` branch and is not part of this CL.
+Parses the V8_OBJECT classes with libclang and writes `instance-types.h`,
+`layouts.json` for Torque, and optionally `sandbox-field-offsets.cc` for
+SandboxTesting. The build runs this once per toolchain.
 """
 
 from __future__ import annotations
@@ -20,32 +17,29 @@ import os
 import sys
 
 if __name__ == "__main__":
-  # Running this file as a script -- ninja runs `python3
-  # tools/metagen/metagen.py`, Bazel's launcher execs it out of the
-  # runfiles tree -- puts tools/metagen/ on sys.path, not its parent, so
-  # the `metagen` package is not importable yet.
+  # Both build systems run this file as a script. That puts tools/metagen/
+  # on sys.path, but importing the `metagen` package needs its parent.
   _PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
   if _PARENT not in sys.path:
     sys.path.insert(0, _PARENT)
 
-# Don't import cpp_hier yet -- it pulls in clang.cindex at module-load
-# time, which requires the bindings to be resolvable. We bootstrap that
-# in main() once the flags say where they come from.
+# parse and layout_extract import clang.cindex, so main() imports them
+# after it has set up libclang.
 from metagen import compile_flags  # noqa: E402
 from metagen import instance_types as it  # noqa: E402
+from metagen import layout_ir  # noqa: E402
+from metagen import sandbox_offsets  # noqa: E402
 
 
 def _write_depfile(depfile: str, output: str, deps: list[str]) -> None:
   """Write a ninja depfile recording `deps` as inputs of `output`.
 
-  The parse's inputs are not declared as action inputs -- the build
-  file declares only the driver -- so this is what ties the output to
-  the headers it was derived from.
+  The build declares only the driver as an input. The depfile adds the
+  headers it includes.
 
-  Paths are written relative to the process's cwd, which ninja sets to
-  the build dir -- the directory it also resolves depfile paths
-  against. Spaces are escaped; ninja's depfile parser treats an
-  unescaped one as a separator.
+  Paths are relative to the current directory. Ninja runs the action in
+  the build dir and resolves depfile paths against it. Spaces are
+  escaped because ninja's depfile parser splits on them.
   """
 
   def rel(p: str) -> str:
@@ -68,20 +62,15 @@ def main() -> int:
   p.add_argument(
       "--libclang-dir",
       default=None,
-      help="Absolute or build-dir-relative path to the llvm-libclang "
-      "package root (the dir containing bindings/python/ and "
-      "lib/libclang.so -- i.e. .../third_party/llvm-libclang/). The GN "
-      "and standalone-Bazel actions resolve and pass this; DEPS "
-      "guarantees the package is present, so metagen does not search "
-      "for it. Mutually exclusive with --libclang-from-python-env.")
+      help="Path to the llvm-libclang package (third_party/llvm-libclang), "
+      "which contains bindings/python/ and lib/libclang.so. Mutually "
+      "exclusive with --libclang-from-python-env and --libclang-so.")
   p.add_argument(
       "--libclang-from-python-env",
       action="store_true",
-      help="Take clang.cindex from the Python environment instead, for "
-      "build systems whose dependency graph supplies a self-configuring "
-      "bindings module (it loads its own native libclang, so there is no "
-      "path to pass). Opt-in on purpose: metagen never falls back to an "
-      "ambient module just because --libclang-dir was omitted.")
+      help="Import clang.cindex from the Python environment. For build "
+      "systems that provide a bindings module which loads its own native "
+      "libclang.")
   p.add_argument(
       "--libclang-so",
       default=None,
@@ -102,56 +91,56 @@ def main() -> int:
       "toolchain whose builtin headers metagen parses against.")
   p.add_argument(
       "--clang-resource-dir",
-      default=None,
+      required=True,
       help="Path to the clang toolchain's resource dir (lib/clang/<N>, "
       "the directory whose include/ holds stddef.h, stdarg.h and the arch "
       "intrinsics). Passed to the parse as -resource-dir=, which lets the "
-      "driver order the builtin headers itself. Preferred over "
-      "--clang-builtin-headers-dir wherever the canonical layout exists. "
-      "Mutually exclusive with it.")
-  p.add_argument(
-      "--clang-builtin-headers-dir",
-      default=None,
-      help="Directory holding the clang builtin headers, for build systems "
-      "that stage them flat, with no lib/clang/<N> hierarchy for "
-      "-resource-dir= to point at (Bazel). Appended as a system-include dir "
-      "instead, which takes the path directly. Never probed for: the build "
-      "system knows where it staged them, and in a sandbox any path we "
-      "guessed would be an undeclared input. Mutually exclusive with "
-      "--clang-resource-dir.")
+      "driver order the builtin headers itself.")
   p.add_argument(
       "--driver",
       required=True,
-      help="Path to the checked-in C++ driver whose active direct includes "
-      "are harvested.")
+      help="Path to the C++ file to parse (tools/metagen/parse-driver.cc).")
   p.add_argument(
       "--out",
       required=True,
-      help="Directory to write instance-types.h into. The only "
-      "directory metagen writes to.")
+      help="Directory to write instance-types.h and layouts.json into; "
+      "--enable-layout-positions adds layout-positions.json and "
+      "--emit-sandbox-field-offsets adds sandbox-field-offsets.cc.")
+  p.add_argument(
+      "--enable-layout-positions",
+      action="store_true",
+      help="Also write per-member C++ source positions to "
+      "layout-positions.json. This is separate so "
+      "position-only changes need not invalidate layout consumers.")
+  p.add_argument(
+      "--emit-sandbox-field-offsets",
+      action="store_true",
+      help="Also write sandbox-field-offsets.cc with in-sandbox instance types "
+      "and field offsets for SandboxTesting.")
   p.add_argument(
       "--depfile",
       default=None,
-      help="Path to write a ninja depfile recording the files the "
-      "harvest read a class declaration, base or marker definition out "
-      "of. Only the driver is a declared build input, so without this "
-      "an edit to one of them leaves the output stale.")
+      help="Path of the ninja depfile to write. It lists the checkout "
+      "headers that the driver includes.")
   # TODO(jgruber): Remove --check once metagen is the sole IT source and the
-  # Torque reference path (v8_use_metagen_instance_types=false) is gone.
+  # Torque reference path (v8_use_metagen=false) is gone.
   p.add_argument(
       "--check",
       action="store_true",
       help="Diff against the reference instance-types.h under "
       "out/x64.optdebug/gen/torque-generated/ and exit non-zero on "
-      "mismatch. Comment-insensitive: the position comments point at "
-      "C++ headers here but at .tq sources in Torque's emission.")
+      "mismatch. Comments are ignored.")
   p.add_argument(
       "--build-dir",
       default=None,
-      help="Path to a configured V8 build dir (out/<config>). The tool "
-      "runs `gn desc` against it (see --flags-from-target) to harvest the "
-      "cflags clang uses for that target. Mutually exclusive with "
-      "--compile-commands.")
+      help="Path to a V8 build dir (out/<config>). The parse flags are read "
+      "from it with `gn desc` (see --flags-from-target). Mutually exclusive "
+      "with --compile-commands.")
+  p.add_argument(
+      "--driver-mode",
+      choices=("gcc", "cl"),
+      required=True,
+      help="Libclang driver mode selected by the build's C++ toolchain.")
   p.add_argument(
       "--source-root",
       default=None,
@@ -173,26 +162,25 @@ def main() -> int:
   p.add_argument(
       "--flags-dependency",
       default=None,
-      help="File materializing the GN target flags, recorded in --depfile "
-      "so a flag change reruns metagen. Required with --build-dir when "
-      "--depfile is used.")
+      help="File that changes when the GN target's flags change. Added to "
+      "--depfile so that a flag change reruns metagen. Required with "
+      "--build-dir and --depfile.")
   p.add_argument(
       "--extra-flag",
       action="append",
       default=[],
       metavar="FLAG",
-      help="A parse flag the build system supplies outside the target's "
-      "cflags, repeatable. Windows: the SDK/UCRT include flags, which the "
-      "toolchain interpolates into its tool command template rather than "
-      "into cflags, so `gn desc` never reports them.")
+      help="An additional parse flag, repeatable. Used on Windows for the "
+      "SDK and UCRT include flags, which are not part of the target's cflags "
+      "and so not reported by `gn desc`.")
   p.add_argument(
       "-v", "--verbose", action="store_true", help="Enable verbose logging.")
   p.add_argument(
       "--compile-commands",
       default=None,
-      help="Path to a compile_commands.json the build system already "
-      "wrote (Bazel emits one synthesized via cc_common). Same shape "
-      "as compile_commands.json. Mutually exclusive with --build-dir.")
+      help="Path to a compile_commands.json with one entry, whose flags "
+      "are used for the parse. Written by the Bazel rule. Mutually exclusive "
+      "with --build-dir.")
   args = p.parse_args()
 
   def verbose_print(msg: str) -> None:
@@ -201,10 +189,7 @@ def main() -> int:
 
   v8_root = os.path.abspath(args.v8_root)
 
-  # Deep V8 class hierarchies (js-objects.h et al.) overflow the
-  # libclang ctypes visitor's default recursion budget. Cheap and
-  # global; bump before any traversal, and before the bootstrap so it
-  # applies whichever mode supplies the bindings.
+  # The AST walk exceeds Python's default recursion limit on V8's headers.
   sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
 
   _modes = [
@@ -218,7 +203,6 @@ def main() -> int:
         "--libclang-from-python-env or --libclang-so is required.",
         file=sys.stderr)
     return 1
-  # A matched pair: one without the other is always a misconfiguration.
   if bool(args.libclang_so) != bool(args.libclang_bindings_dir):
     print(
         "error: --libclang-so and --libclang-bindings-dir must be given "
@@ -226,8 +210,7 @@ def main() -> int:
         file=sys.stderr)
     return 1
 
-  # Bootstrap libclang *before* importing cpp_hier -- it references
-  # clang.cindex at module-load time.
+  # Configure libclang before importing modules that use clang.cindex.
   from metagen import clang_bootstrap  # noqa: E402
   if args.libclang_from_python_env:
     clang_bootstrap.bootstrap_from_python_env()
@@ -237,12 +220,9 @@ def main() -> int:
         bindings_dir=os.path.abspath(args.libclang_bindings_dir),
         expect_major=args.expect_libclang_major)
   else:
-    # GN and Bazel rebase the path against the build root before passing
-    # it, so a relative value is relative to the current working
-    # directory (which ninja/bazel set to the build root).
-    # `os.path.abspath` honors that.
     clang_bootstrap.bootstrap(libclang_dir=os.path.abspath(args.libclang_dir))
-  from metagen import cpp_hier  # noqa: E402
+  from metagen import parse  # noqa: E402
+  from metagen import layout_extract  # noqa: E402
 
   if bool(args.build_dir) == bool(args.compile_commands):
     print(
@@ -268,14 +248,18 @@ def main() -> int:
     flags_target = args.flags_from_target
     if args.flags_toolchain:
       flags_target = f"{flags_target}({args.flags_toolchain})"
-    raw_flags, parse_cwd, cl_mode = compile_flags.get_compile_args_from_gn_desc(
-        build_dir, flags_target, os.path.abspath(args.source_root))
+    try:
+      raw_flags, parse_cwd = compile_flags.get_compile_args_from_gn_desc(
+          build_dir, flags_target, os.path.abspath(args.source_root))
+    except RuntimeError as e:
+      print(e, file=sys.stderr)
+      return 1
     flags_source = f"build_dir={build_dir} (gn desc {flags_target})"
   else:
     cc_json = os.path.abspath(args.compile_commands)
-    raw_flags, parse_cwd, cl_mode = compile_flags.get_compile_args_from_file(
-        cc_json)
+    raw_flags, parse_cwd = compile_flags.get_compile_args_from_file(cc_json)
     flags_source = f"compile_commands={cc_json}"
+  cl_mode = args.driver_mode == "cl"
 
   flags_dependency = None
   if args.flags_dependency:
@@ -295,158 +279,118 @@ def main() -> int:
         file=sys.stderr)
     return 1
 
-  # Builtin headers (stddef.h etc.). llvm-libclang ships only the .so and
-  # bindings, so its own resource dir has no headers in it. We take them
-  # from the clang toolchain package instead, which rolls from the same
-  # LLVM revision and so always matches the parsing library.
-  if bool(args.clang_resource_dir) == bool(args.clang_builtin_headers_dir):
+  # The llvm-libclang package has no builtin headers (stddef.h etc.). Use
+  # those of the clang toolchain, which is built from the same LLVM
+  # revision.
+  resource_dir = os.path.abspath(args.clang_resource_dir)
+  stddef = os.path.join(resource_dir, "include", "stddef.h")
+  if not os.path.isfile(stddef):
     print(
-        "error: exactly one of --clang-resource-dir or "
-        "--clang-builtin-headers-dir is required.",
+        f"[metagen] --clang-resource-dir does not hold clang's builtin "
+        f"headers:\n  {stddef} not found",
         file=sys.stderr)
     return 1
-  resource_dir = None
-  builtin_headers_dir = None
-  if args.clang_resource_dir:
-    resource_dir = os.path.abspath(args.clang_resource_dir)
-    flag = "--clang-resource-dir"
-    probe = os.path.join(resource_dir, "include", "stddef.h")
-  else:
-    builtin_headers_dir = os.path.abspath(args.clang_builtin_headers_dir)
-    flag = "--clang-builtin-headers-dir"
-    probe = os.path.join(builtin_headers_dir, "stddef.h")
-  if not os.path.isfile(probe):
-    print(
-        f"[metagen] {flag} does not hold clang's builtin headers:\n"
-        f"  {probe} not found",
-        file=sys.stderr)
-    return 1
-  # -fsyntax-only, -ferror-limit=, -resource-dir= and -D carry `CLOption`
-  # visibility in clang's Options.td, so one spelling works under both
-  # drivers. -isystem does NOT: the clang-cl driver drops it with an
-  # ignorable -Wunknown-argument warning, and the parse then fails on the
-  # first intrinsics header. Its cl-mode equivalent is -imsvc.
-  sysinclude = "-imsvc" if cl_mode else "-isystem"
 
   prefix = [
       "-fsyntax-only",
-      # The harvest aborts on the first error either way, so this buys
-      # nothing but diagnostics: uncapped, a failure we cannot reproduce
-      # locally reports every error in one bot log rather than the first
-      # 19 and a "too many errors emitted". Note the `/clang:` forward
-      # form is silently dropped by libclang in cl-mode (the default cap
-      # still fires); the bare form works.
+      # Report all errors instead of the first 19, which helps with
+      # failures that only happen on a bot. In cl mode libclang ignores the
+      # `/clang:-ferror-limit=0` spelling but accepts this one.
       "-ferror-limit=0",
-      # A sanitizer build's -fsanitize= flags are kept, so that
-      # __has_feature() agrees with the -D_LIBCPP_INSTRUMENTED_WITH_*
-      # the same build passes. Their ignore lists are not: clang looks for
-      # the implicit ones in the resource dir, where we'd either find
-      # nothing or read files this action never declared.
+      # The -fsanitize= flags are kept (see compile_flags.py) but their
+      # ignore lists are not. clang looks for the default lists in the
+      # resource dir, and they are not inputs of this action.
       "-fno-sanitize-ignorelist",
-      # Tell src/objects/instance-type.h to skip its file-scope
-      # references to IT symbols metagen hasn't emitted yet. See the
-      # guards there.
+      # Makes the parsed headers skip code that needs generated files,
+      # including the instance types generated here.
       "-DV8_METAGEN_GENERATION_PASS",
-      # Make DECL_PRINTER / DECL_VERIFIER expand to declarations in
-      # every config (release builds define neither), so the harvest
-      # can detect Name##Print / Name##Verify and the emitted
-      # diagnostic-dispatch list is config-independent.
+      # Make DECL_PRINTER and DECL_VERIFIER declare Name##Print and
+      # Name##Verify in every build configuration, so that
+      # HEAP_OBJECT_DIAGNOSTIC_DISPATCH_LIST does not depend on it.
       "-DOBJECT_PRINT",
       "-DVERIFY_HEAP",
   ]
   if cl_mode:
     prefix.insert(0, "--driver-mode=cl")
 
-  # Tracing declares nothing the harvest reads, but all-objects.h reaches
-  # src/tracing/trace-event.h, whose perfetto path pulls in generated protos
-  # (perfetto is on in Chromium builds). Taking the non-perfetto path instead
-  # of ordering the action after protoc keeps the harvest at the front of the
-  # build; the harvested set is the same either way. These have to follow the
-  # queried flags to override the -D they carry, and the SDK and JSON-export
-  # defines go with it because v8config.h requires them to imply
-  # V8_USE_PERFETTO.
+  # all-objects.h includes src/tracing/trace-event.h, which with perfetto
+  # includes generated protos. Disable perfetto for the parse so that the
+  # action does not have to wait for protoc; the tracing headers declare no
+  # heap objects. The -U flags must come after the build's flags to override
+  # them. v8config.h requires that the SDK and JSON export defines imply
+  # V8_USE_PERFETTO, so undefine them too.
   no_perfetto = [
       "-UV8_USE_PERFETTO",
       "-UV8_USE_PERFETTO_JSON_EXPORT",
       "-UV8_USE_PERFETTO_SDK",
   ]
 
-  # --extra-flag goes ahead of the queried flags, matching where the
-  # toolchain's command template puts them.
+  # --extra-flag comes before the build's flags, as in the toolchain's
+  # compile command.
   flags = prefix + args.extra_flag + raw_flags + no_perfetto
 
-  # The builtin headers have to sit after libc++'s include dir and before
-  # the platform SDK's.
-  #
-  # -resource-dir= lets the driver place them, and it gets that right in
-  # both modes, so prefer it. That relies on libc++ arriving as -I, since
-  # the driver sorts -imsvc dirs after the resource dir. Only a flat
-  # staging dir needs the include-dir spelling, which we append: right for
-  # libc++, and right on Windows only while the SDK dirs arrive as
-  # /winsysroot.
-  if resource_dir:
-    flags.append(f"-resource-dir={resource_dir}")
-  else:
-    flags.append(f"{sysinclude}{builtin_headers_dir}")
+  # The driver places builtin headers after libc++ and before the SDK.
+  # In cl-mode, libc++ must arrive as -I to precede the resource dir.
+  flags.append(f"-resource-dir={resource_dir}")
 
-  verbose_print(f"Harvesting class hierarchy from "
+  verbose_print(f"Parsing "
                 f"{os.path.relpath(driver_path, v8_root)} ({flags_source})...")
   out_dir = os.path.abspath(args.out)
   os.makedirs(out_dir, exist_ok=True)
   path = os.path.join(out_dir, "instance-types.h")
 
-  cpp_res = cpp_hier.scan_cpp(v8_root, driver_path, flags, parse_cwd=parse_cwd)
-  verbose_print(f"  {len(cpp_res.classes)} classes, "
-                f"{len(cpp_res.provenance)} provenance files (from C++)")
-  classes = cpp_res.classes
+  result = parse.parse_driver(v8_root, driver_path, flags, parse_cwd=parse_cwd)
 
-  # The files the harvest read a fact out of, not everything the parse
-  # opened. The closure is ~17x larger and mostly the inline layer and
-  # the sysroot, none of which can move a class head; depending on it
-  # would put the harvest on the critical path of edits that cannot
-  # change its output. Provenance is derived from the walk rather than
-  # filtered by hand, so it stays correct when a declaration moves --
-  # and once metagen emits object layout, field types become one more
-  # provenance source rather than a reason to widen the whole set.
-  #
-  # Written ahead of the write-if-changed check below: ninja requires
-  # the depfile to exist after the action runs, including on the run
-  # that leaves the output untouched. --check writes no output, so a
-  # depfile naming one would be meaningless.
+  try:
+    layout_config = layout_extract.extract_config(result.parsed)
+    layouts = layout_extract.extract_layouts(result.parsed, v8_root)
+    tagged_types = layout_extract.extract_tagged_types(result.parsed)
+    layout_json = layout_ir.serialize_document(layout_config, layouts,
+                                               tagged_types)
+    if args.enable_layout_positions:
+      layout_positions_json = layout_ir.serialize_positions(layouts)
+  except layout_ir.LayoutError as e:
+    print(f"[metagen] layout extraction failed: {e}", file=sys.stderr)
+    return 1
+  verbose_print(
+      f"  extracted {len(layouts)} layouts, {len(tagged_types)} tagged types")
+
+  included_files = parse.included_files(
+      result.parsed.tu, v8_root, parse_cwd=parse_cwd)
+  verbose_print(f"  {len(result.classes)} classes, "
+                f"{len(included_files)} included files")
+  classes = result.classes
+
+  # --check writes no output, so it needs no depfile.
   if args.depfile and not args.check:
-    deps = cpp_res.provenance
+    deps = included_files
     if flags_dependency:
       deps = deps + [flags_dependency]
     _write_depfile(args.depfile, path, deps)
 
-  # Solve the IT tree and emit instance-types.h: the IT enum macros,
-  # the bucket lists that drive auto-emission of IsX predicates /
-  # InstanceTypeTraits / heap snapshot labels, and the Print/Verify
-  # dispatch list.
   tree = it.assign_instance_types(classes)
-  generated = ("#ifndef V8_GEN_TORQUE_GENERATED_INSTANCE_TYPES_H_\n"
-               "#define V8_GEN_TORQUE_GENERATED_INSTANCE_TYPES_H_\n"
-               "\n" + it.emit_enum_macros(tree) + it.emit_bucket_macros(tree) +
-               it.emit_dispatch_macro(tree) +
-               "#endif  // V8_GEN_TORQUE_GENERATED_INSTANCE_TYPES_H_\n")
+  generated = (
+      "// This file is automatically generated by tools/metagen/metagen.py.\n"
+      "// Do not edit manually.\n"
+      "\n"
+      "#ifndef V8_GEN_METAGEN_INSTANCE_TYPES_H_\n"
+      "#define V8_GEN_METAGEN_INSTANCE_TYPES_H_\n"
+      "\n" + it.emit_enum_macros(tree) + it.emit_checker_lists(tree) +
+      it.emit_dispatch_macro(tree) +
+      "#endif  // V8_GEN_METAGEN_INSTANCE_TYPES_H_\n")
 
   if args.check:
     import difflib
     import re
 
     def normalize(text: str) -> list[str]:
-      # Comment-insensitive comparison: /* ... */ position comments
-      # legitimately differ (C++ header links here, .tq links in
-      # Torque's emission), as do // prose comments and the include
-      # guard / V8_USE_METAGEN_INSTANCE_TYPES scaffolding around the macro
-      # blocks. The diagnostic-dispatch list is also skipped: it has no
-      # literal counterpart in Torque's emission (the torque path
-      # aliases it to the debug-reader lists, see
-      # src/objects/instance-types-gen.h). Only the remaining macro
-      # definitions must match.
-      scaffold = re.compile(r"^#(ifndef V8_GEN_TORQUE_GENERATED_"
-                            r"|define V8_GEN_TORQUE_GENERATED_"
-                            r"|endif|if !V8_USE_METAGEN_INSTANCE_TYPES)")
+      # Compare only the macro definitions. Comments, include guards and
+      # the V8_USE_METAGEN guards differ between the two generators.
+      # HEAP_OBJECT_DIAGNOSTIC_DISPATCH_LIST is skipped as well: Torque
+      # does not generate it (see src/objects/instance-types-gen.h).
+      scaffold = re.compile(r"^#(ifndef V8_GEN_(TORQUE_GENERATED|METAGEN)_"
+                            r"|define V8_GEN_(TORQUE_GENERATED|METAGEN)_"
+                            r"|endif|if !V8_USE_METAGEN)")
       out: list[str] = []
       in_dispatch = False
       for ln in text.splitlines():
@@ -465,10 +409,9 @@ def main() -> int:
           out.append(ln + "\n")
       return out
 
-    # The torque path splits its emission: the IT enum lands in
-    # instance-types.h, the bucket lists in
-    # instance-type-checker-lists.h. metagen emits both into one file,
-    # in the same order.
+    # Torque writes the instance types to instance-types.h and the checker
+    # lists to instance-type-checker-lists.h. metagen writes both to one
+    # file, in that order.
     ref_dir = os.path.join(v8_root, "out/x64.optdebug/gen/torque-generated")
     reference: list[str] = []
     for ref_name in ("instance-types.h", "instance-type-checker-lists.h"):
@@ -491,19 +434,35 @@ def main() -> int:
       sys.stdout.write(line)
     return 1
 
-  # Write-if-changed: the GN action rule carries restat=1, so leaving
-  # the mtime alone when the content is identical prunes the (near-
-  # global, via instance-type.h) set of dependents whenever an edit
-  # to one of the input headers doesn't change the IT assignment.
+  # Preserve unchanged outputs so their dependents do not rebuild.
+  _write_if_changed(path, generated, verbose_print)
+  _write_if_changed(
+      os.path.join(out_dir, "layouts.json"), layout_json, verbose_print)
+  if args.enable_layout_positions:
+    _write_if_changed(
+        os.path.join(out_dir, "layout-positions.json"), layout_positions_json,
+        verbose_print)
+  if args.emit_sandbox_field_offsets:
+    try:
+      sandbox_cc = sandbox_offsets.emit_sandbox_field_offsets(tree, layouts)
+    except ValueError as e:
+      print(f"[metagen] sandbox field offsets failed: {e}", file=sys.stderr)
+      return 1
+    _write_if_changed(
+        os.path.join(out_dir, "sandbox-field-offsets.cc"), sandbox_cc,
+        verbose_print)
+  return 0
+
+
+def _write_if_changed(path: str, content: str, verbose_print) -> None:
   if os.path.exists(path):
     with open(path) as f:
-      if f.read() == generated:
+      if f.read() == content:
         verbose_print(f"Unchanged {path}")
-        return 0
+        return
   with open(path, "w") as f:
-    f.write(generated)
+    f.write(content)
   verbose_print(f"Wrote {path}")
-  return 0
 
 
 if __name__ == "__main__":

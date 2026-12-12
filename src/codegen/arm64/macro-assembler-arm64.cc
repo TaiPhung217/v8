@@ -54,6 +54,19 @@ constexpr bool kSaveFullFPRegistersOnStack = true;
 constexpr bool kSaveFullFPRegistersOnStack = false;
 #endif  // V8_ENABLE_WEBASSEMBLY
 
+#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+// A tagged value points into the read-only reservation iff none of these bits
+// of its compressed half is set, the check MemoryChunk::InReadOnlySpace()
+// makes: the reservation is a power of two at the base of the cage. The mask
+// is a logical immediate, so the test is a single tst, whereas the reservation
+// size, one past the largest add/sub immediate, would have to be materialized
+// for a cmp.
+constexpr uint32_t kReadOnlyReservationMask =
+    static_cast<uint32_t>(kContiguousReadOnlySpaceMask);
+static_assert(kReadOnlyReservationMask ==
+              ~static_cast<uint32_t>(kContiguousReadOnlyReservationSize - 1));
+#endif  // CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+
 }  // namespace
 
 void MacroAssembler::PushCPURegList(CPURegList registers) {
@@ -979,11 +992,11 @@ void MacroAssembler::LoadStoreMacroComplex(const CPURegister& rt,
     // Post-index beyond unscaled addressing range.
     DCHECK(!is_imm_unscaled);
     LoadStore(rt, MemOperand(addr.base()), op);
-    add(addr.base(), addr.base(), offset);
+    Add(addr.base(), addr.base(), offset);
   } else {
     // Pre-index beyond unscaled addressing range.
     DCHECK(!is_imm_unscaled && addr.IsPreIndex());
-    add(addr.base(), addr.base(), offset);
+    Add(addr.base(), addr.base(), offset);
     LoadStore(rt, MemOperand(addr.base()), op);
   }
 }
@@ -1552,10 +1565,7 @@ void MacroAssembler::AssertSpAligned() {
 }
 
 void MacroAssembler::AssertFPCRState(Register fpcr) {
-  // TODO(olivf, 382005099) This check is currently behind `slow_debug_code` as
-  // a temporary hack to not have it enabled on dcheck enabled canaries. The
-  // reason is that this check is violated by callbacks from webaudio.
-  if (!v8_flags.slow_debug_code) return;
+  if (!v8_flags.debug_code) return;
   ASM_CODE_COMMENT(this);
   Label unexpected_mode, done;
   UseScratchRegisterScope temps(this);
@@ -1566,8 +1576,7 @@ void MacroAssembler::AssertFPCRState(Register fpcr) {
 
   // Settings left to their default values:
   //   - Assert that flush-to-zero is not set.
-  // TODO(leszeks): Reenable check based on isolate flag.
-  // Tbnz(fpcr, FZ_offset, &unexpected_mode);
+  Tbnz(fpcr, FZ_offset, &unexpected_mode);
   //   - Assert that the rounding mode is nearest-with-ties-to-even.
   static_assert(FPTieEven == 0);
   Tst(fpcr, RMode_mask);
@@ -1598,8 +1607,8 @@ void MacroAssembler::AssertNotSmi(Register object, AbortReason reason) {
 void MacroAssembler::AssertZeroExtended(Register int32_register) {
   if (!v8_flags.slow_debug_code) return;
   ASM_CODE_COMMENT(this);
-  Tst(int32_register.X(), kMaxUInt32);
-  Check(ls, AbortReason::k32BitValueInRegisterIsNotZeroExtended);
+  Tst(int32_register.X(), ~uint64_t{kMaxUInt32});
+  Check(kZero, AbortReason::k32BitValueInRegisterIsNotZeroExtended);
 }
 
 void MacroAssembler::AssertMap(Register object) {
@@ -1947,11 +1956,13 @@ void MacroAssembler::Move(Register dst, Register src) {
 
 void MacroAssembler::MovePair(Register dst0, Register src0, Register dst1,
                               Register src1) {
-  DCHECK_NE(dst0, dst1);
-  if (dst0 != src1) {
+  DCHECK(!AreAliased(dst0, dst1));
+  DCHECK(AreSameSizeAndType(dst0, src0, dst1, src1));
+  DCHECK(dst0.Is64Bits());
+  if (!dst0.Aliases(src1)) {
     Mov(dst0, src0);
     Mov(dst1, src1);
-  } else if (dst1 != src0) {
+  } else if (!dst1.Aliases(src0)) {
     // Swap the order of the moves to resolve the overlap.
     Mov(dst1, src1);
     Mov(dst0, src0);
@@ -2489,7 +2500,7 @@ void MacroAssembler::JumpCodeObject(Register code_object, CodeEntrypointTag tag,
 }
 
 void MacroAssembler::CallJSFunction(Register function_object,
-                                    uint16_t argument_count) {
+                                    uint16_t expected_parameter_count) {
   Register code = kJavaScriptCallCodeStartRegister;
   Register dispatch_handle = kJavaScriptCallDispatchHandleRegister;
   Register parameter_count = x20;
@@ -2499,12 +2510,26 @@ void MacroAssembler::CallJSFunction(Register function_object,
       FieldMemOperand(function_object, offsetof(JSFunction, dispatch_handle_)));
   LoadEntrypointAndParameterCountFromJSDispatchTable(code, parameter_count,
                                                      dispatch_handle, scratch);
-  // Force a safe crash if the parameter count doesn't match.
+  // Force a safe crash if the parameter count doesn't match the expected count
+  // assumed at the call site, which would corrupt the stack on underapplication
+  // (caller pushes max(actual_argc, expected) slots; callee pops
+  // max(actual_argc, parameter_count) slots).
   // TODO(412398354): to avoid this runtime check, we should switch all
   // remaining users to call the function via its dispatch handle instead. See
   // CallJSDispatchEntry below and crbug.com/412398354 for more details.
-  Cmp(parameter_count, Immediate(argument_count));
-  SbxCheck(le, AbortReason::kJSSignatureMismatch);
+  if (expected_parameter_count <= 1) {
+    // Both kDontAdaptArgumentsSentinel (0) and JSParameterCount(0) (1) are
+    // valid here: since actual_argc >= 1 (includes receiver), neither pads
+    // arguments and both pop actual_argc slots upon return. We cannot use an
+    // exact equality check because WasmToJS wrappers compute expected_arity
+    // via SFI::internal_formal_parameter_count_without_receiver(), which maps
+    // both cases to JSParameterCount(0) (1).
+    Cmp(parameter_count, Immediate(1));
+    SbxCheck(le, AbortReason::kJSSignatureMismatch);
+  } else {
+    Cmp(parameter_count, Immediate(expected_parameter_count));
+    SbxCheck(eq, AbortReason::kJSSignatureMismatch);
+  }
   Call(code);
 }
 
@@ -2708,6 +2733,8 @@ void MacroAssembler::StackOverflowCheck(Register num_args,
   B(le, stack_overflow);
 }
 
+// Must preserve x20: InvokeFunctionCode loads the code entry point into it
+// before calling this.
 void MacroAssembler::InvokePrologue(Register formal_parameter_count,
                                     Register actual_argument_count,
                                     InvokeType type) {
@@ -2898,33 +2925,44 @@ void MacroAssembler::InvokeFunctionCode(
     LoadRoot(x3, RootIndex::kUndefinedValue);
   }
 
-  Register scratch = x20;
-  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
-    Register expected_parameter_count = x2;
-    LoadParameterCountFromJSDispatchTable(expected_parameter_count,
-                                          dispatch_handle, scratch);
-    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
-  }
-
   // We call indirectly through the code field in the function to
   // allow recompilation to take effect without changing any of the
   // call sites.
-  LoadEntrypointFromJSDispatchTable(kJavaScriptCallCodeStartRegister,
-                                    dispatch_handle, scratch);
+  if (argument_adaption_mode == ArgumentAdaptionMode::kAdapt) {
+    // InvokePrologue clobbers x2 but preserves x20.
+    Register expected_parameter_count = x2;
+    Register entrypoint = x20;
+    LoadEntrypointAndParameterCountFromJSDispatchTable(
+        entrypoint, expected_parameter_count, dispatch_handle, x5);
+    InvokePrologue(expected_parameter_count, actual_parameter_count, type);
+    if (v8_flags.debug_code) {
+      Register reloaded_entrypoint = expected_parameter_count;
+      LoadEntrypointFromJSDispatchTable(reloaded_entrypoint, dispatch_handle,
+                                        x5);
+      Cmp(entrypoint, reloaded_entrypoint);
+      Check(eq, AbortReason::kWrongFunctionCodeStart);
+    }
+    Mov(kJavaScriptCallCodeStartRegister, entrypoint);
+  } else {
+    LoadEntrypointFromJSDispatchTable(kJavaScriptCallCodeStartRegister,
+                                      dispatch_handle, x20);
+  }
+  Label done;
   switch (type) {
     case InvokeType::kCall:
       Call(kJavaScriptCallCodeStartRegister);
+      B(&done);
       break;
     case InvokeType::kJump:
       // We jump through x17 here because for Branch Identification (BTI) we use
       // "Call" (`bti c`) rather than "Jump" (`bti j`) landing pads for
       // tail-called code. See TailCallBuiltin for more information.
+      // The tail jump does not return, so jumping to `done` here would be
+      // unreachable dead code.
       Mov(x17, kJavaScriptCallCodeStartRegister);
       Jump(x17);
       break;
   }
-  Label done;
-  B(&done);
 
   // Deferred debug hook.
   bind(&debug_hook);
@@ -2979,24 +3017,10 @@ void MacroAssembler::TryConvertDoubleToInt64(Register result,
   B(vc, done);
 }
 
-void MacroAssembler::TruncateDoubleToI(Isolate* isolate, Zone* zone,
-                                       Register result,
-                                       DoubleRegister double_input,
-                                       StubCallMode stub_mode,
-                                       LinkRegisterStatus lr_status) {
+void MacroAssembler::CallDoubleToI(Register result, DoubleRegister double_input,
+                                   StubCallMode stub_mode,
+                                   LinkRegisterStatus lr_status) {
   ASM_CODE_COMMENT(this);
-  if (CpuFeatures::IsSupported(JSCVT)) {
-    Fjcvtzs(result.W(), double_input);
-    return;
-  }
-
-  Label done;
-
-  // Try to convert the double to an int64. If successful, the bottom 32 bits
-  // contain our truncated int32 result.
-  TryConvertDoubleToInt64(result, double_input, &done);
-
-  // If we fell through then inline version didn't succeed - call stub instead.
   if (lr_status == kLRHasNotBeenSaved) {
     Push<MacroAssembler::kSignLR>(lr, double_input);
   } else {
@@ -3014,7 +3038,8 @@ void MacroAssembler::TruncateDoubleToI(Isolate* isolate, Zone* zone,
   } else {
     CallBuiltin(Builtin::kDoubleToI);
   }
-  Ldr(result, MemOperand(sp, 0));
+  // Loading the low word leaves the upper 32 bits of the result zero.
+  Ldr(result.W(), MemOperand(sp, 0));
 
   DCHECK_EQ(xzr.SizeInBytes(), double_input.SizeInBytes());
 
@@ -3024,10 +3049,6 @@ void MacroAssembler::TruncateDoubleToI(Isolate* isolate, Zone* zone,
   } else {
     Drop(2);
   }
-
-  Bind(&done);
-  // Keep our invariant that the upper 32 bits are zero.
-  Uxtw(result.W(), result.W());
 }
 
 void MacroAssembler::Float64Mod(VRegister out, VRegister left,
@@ -3466,12 +3487,26 @@ void MacroAssembler::LoadElementsKindFromMap(Register result, Register map) {
   DecodeField<Map::Bits2::ElementsKindBits>(result);
 }
 
-void MacroAssembler::CompareTaggedRoot(const Register& obj, RootIndex index) {
+void MacroAssembler::CompareTaggedRoot(const Register& obj, RootIndex index,
+                                       ComparisonMode mode) {
   ASM_CODE_COMMENT(this);
+  DCHECK_NE(mode, ComparisonMode::kFullPointer);
   AssertSmiOrHeapObjectInMainCompressionCage(obj);
   UseScratchRegisterScope temps(this);
   if (V8_STATIC_ROOTS_BOOL && RootsTable::IsReadOnly(index)) {
-    CmpTagged(obj, Immediate(ReadOnlyRootPtr(index)));
+    Tagged_t ptr = ReadOnlyRootPtr(index);
+    // When only equality matters, a pointer that would need a movz/movk pair
+    // (wider than 16 bits and not an add/sub immediate) can be compared in two
+    // encodable 12-bit halves instead. This covers the holes after the_hole,
+    // which sit at 0x?fffd because each one ends just below a 64 KiB boundary.
+    if (mode == ComparisonMode::kEqualityOnly && is_uint24(ptr) &&
+        !is_uint16(ptr) && !IsImmAddSub(ptr)) {
+      Register temp = temps.AcquireW();
+      Sub(temp, obj.W(), ptr & ~0xfff);
+      Cmp(temp, ptr & 0xfff);
+      return;
+    }
+    CmpTagged(obj, Immediate(ptr));
     return;
   }
   // Some smi roots contain system pointer size values like stack limits.
@@ -3497,18 +3532,18 @@ void MacroAssembler::CompareRoot(const Register& obj, RootIndex index,
     Cmp(obj, temp);
     return;
   }
-  CompareTaggedRoot(obj, index);
+  CompareTaggedRoot(obj, index, mode);
 }
 
 void MacroAssembler::JumpIfRoot(const Register& obj, RootIndex index,
                                 Label* if_equal) {
-  CompareRoot(obj, index);
+  CompareRoot(obj, index, ComparisonMode::kEqualityOnly);
   B(eq, if_equal);
 }
 
 void MacroAssembler::JumpIfNotRoot(const Register& obj, RootIndex index,
                                    Label* if_not_equal) {
-  CompareRoot(obj, index);
+  CompareRoot(obj, index, ComparisonMode::kEqualityOnly);
   B(ne, if_not_equal);
 }
 
@@ -3583,15 +3618,102 @@ void MacroAssembler::StoreTaggedField(const Register& value,
   }
 }
 
-void MacroAssembler::AtomicStoreTaggedField(const Register& value,
-                                            const Register& dst_base,
-                                            const Register& dst_index,
-                                            const Register& temp) {
-  Add(temp, dst_base, dst_index);
+// Note: Ldar* is used for both acquire and seq-cst loads and therefore must
+// emit RCsc `ldar*` rather than FEAT_LRCPC2 `ldapur*` (which only provides
+// weaker RCpc acquire semantics and can be reordered before a preceding
+// `stlr`/`stlur` to a different address). By contrast, Stlr* below can use
+// FEAT_LRCPC2 `stlur*` unconditionally because both `stlr*` and `stlur*`
+// provide full RCsc store-release semantics.
+#define DEFINE_LDA_MEM_OP(FN, OP)                                           \
+  int MacroAssembler::FN(const Register& rt, const MemOperand& src) {       \
+    DCHECK(allow_macro_instructions());                                     \
+    if (src.IsImmediateOffset() && src.offset() == 0) {                     \
+      int pc_offset_of_load = pc_offset();                                  \
+      OP(rt, src.base());                                                   \
+      return pc_offset_of_load;                                             \
+    }                                                                       \
+    UseScratchRegisterScope temps(this);                                    \
+    Register temp = temps.AcquireX();                                       \
+    if (src.IsImmediateOffset()) {                                          \
+      int64_t offset = src.offset();                                        \
+      if (IsImmAddSub(offset) ||                                            \
+          (offset < 0 && offset != std::numeric_limits<int64_t>::min() &&   \
+           IsImmAddSub(-offset))) {                                         \
+        Add(temp, src.base(), offset);                                      \
+      } else {                                                              \
+        Mov(temp, offset);                                                  \
+        Add(temp, src.base(), temp);                                        \
+      }                                                                     \
+    } else {                                                                \
+      DCHECK(src.IsRegisterOffset());                                       \
+      Operand offset_op =                                                   \
+          (src.shift() != NO_SHIFT)                                         \
+              ? Operand(src.regoffset(), src.shift(), src.shift_amount())   \
+              : Operand(src.regoffset(), src.extend(), src.shift_amount()); \
+      Add(temp, src.base(), offset_op);                                     \
+    }                                                                       \
+    int pc_offset_of_load = pc_offset();                                    \
+    OP(rt, temp);                                                           \
+    return pc_offset_of_load;                                               \
+  }
+DEFINE_LDA_MEM_OP(Ldarb, ldarb)
+DEFINE_LDA_MEM_OP(Ldarh, ldarh)
+DEFINE_LDA_MEM_OP(Ldar, ldar)
+#undef DEFINE_LDA_MEM_OP
+
+#define DEFINE_STL_MEM_OP(FN, OP, UNSCALED_OP)                            \
+  int MacroAssembler::FN(const Register& rt, const MemOperand& dst) {     \
+    DCHECK(allow_macro_instructions());                                   \
+    if (dst.IsImmediateOffset()) {                                        \
+      int64_t offset = dst.offset();                                      \
+      if (offset == 0) {                                                  \
+        int pc_offset_of_store = pc_offset();                             \
+        OP(rt, dst.base());                                               \
+        return pc_offset_of_store;                                        \
+      }                                                                   \
+      if (IsImmLSUnscaled(offset) && CpuFeatures::IsSupported(LRCPC2)) {  \
+        CpuFeatureScope scope(this, LRCPC2);                              \
+        int pc_offset_of_store = pc_offset();                             \
+        UNSCALED_OP(rt, dst);                                             \
+        return pc_offset_of_store;                                        \
+      }                                                                   \
+      UseScratchRegisterScope temps(this);                                \
+      Register temp = temps.AcquireX();                                   \
+      if (IsImmAddSub(offset) ||                                          \
+          (offset < 0 && offset != std::numeric_limits<int64_t>::min() && \
+           IsImmAddSub(-offset))) {                                       \
+        Add(temp, dst.base(), offset);                                    \
+      } else {                                                            \
+        Mov(temp, offset);                                                \
+        Add(temp, dst.base(), temp);                                      \
+      }                                                                   \
+      int pc_offset_of_store = pc_offset();                               \
+      OP(rt, temp);                                                       \
+      return pc_offset_of_store;                                          \
+    }                                                                     \
+    DCHECK(dst.IsRegisterOffset());                                       \
+    UseScratchRegisterScope temps(this);                                  \
+    Register temp = temps.AcquireX();                                     \
+    Operand offset_op =                                                   \
+        (dst.shift() != NO_SHIFT)                                         \
+            ? Operand(dst.regoffset(), dst.shift(), dst.shift_amount())   \
+            : Operand(dst.regoffset(), dst.extend(), dst.shift_amount()); \
+    Add(temp, dst.base(), offset_op);                                     \
+    int pc_offset_of_store = pc_offset();                                 \
+    OP(rt, temp);                                                         \
+    return pc_offset_of_store;                                            \
+  }
+DEFINE_STL_MEM_OP(Stlrb, stlrb, stlurb)
+DEFINE_STL_MEM_OP(Stlrh, stlrh, stlurh)
+DEFINE_STL_MEM_OP(Stlr, stlr, stlur)
+#undef DEFINE_STL_MEM_OP
+
+int MacroAssembler::AtomicStoreTaggedField(
+    const Register& value, const MemOperand& dst_field_operand) {
   if (COMPRESS_POINTERS_BOOL) {
-    Stlr(value.W(), temp);
+    return Stlr(value.W(), dst_field_operand);
   } else {
-    Stlr(value, temp);
+    return Stlr(value, dst_field_operand);
   }
 }
 
@@ -3664,28 +3786,22 @@ void MacroAssembler::DecompressProtected(const Register& destination,
 #endif  // V8_ENABLE_SANDBOX
 }
 
-void MacroAssembler::AtomicDecompressTaggedSigned(const Register& destination,
-                                                  const Register& base,
-                                                  const Register& index,
-                                                  const Register& temp) {
+int MacroAssembler::AtomicDecompressTaggedSigned(
+    const Register& destination, const MemOperand& field_operand) {
   ASM_CODE_COMMENT(this);
-  Add(temp, base, index);
-  Ldar(destination.W(), temp);
+  int pc_offset_of_load = Ldar(destination.W(), field_operand);
   if (v8_flags.slow_debug_code) {
     // Corrupt the top 32 bits. Made up of 16 fixed bits and 16 pc offset bits.
     Add(destination, destination,
         ((kDebugZapValue << 16) | (pc_offset() & 0xffff)) << 32);
   }
+  return pc_offset_of_load;
 }
 
 int MacroAssembler::AtomicDecompressTagged(const Register& destination,
-                                           const Register& base,
-                                           const Register& index,
-                                           const Register& temp) {
+                                           const MemOperand& field_operand) {
   ASM_CODE_COMMENT(this);
-  Add(temp, base, index);
-  int pc_offset_of_load = pc_offset();
-  Ldar(destination.W(), temp);
+  int pc_offset_of_load = Ldar(destination.W(), field_operand);
   Orr(destination, kPtrComprCageBaseRegister, destination);
   return pc_offset_of_load;
 }
@@ -3743,7 +3859,7 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   }
 
 #if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, ok);
+  TestAndBranchIfAllClear(value.W(), kReadOnlyReservationMask, ok);
 #else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
   // Write barier can also be removed if value is in read-only space.
   CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, ne, ok);
@@ -3792,7 +3908,7 @@ void MacroAssembler::MaybeJumpIfReadOnlyOrSmallSmi(Register value,
   constexpr int kLastStaticRootPage =
       RoundUp<kRegularPageSize>(StaticReadOnlyRoot::kLastAllocatedRoot);
   static_assert(kLastStaticRootPage <= kContiguousReadOnlyReservationSize);
-  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, dest);
+  TestAndBranchIfAllClear(value.W(), kReadOnlyReservationMask, dest);
 #endif  // V8_STATIC_ROOTS_BOOL && CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
 }
 
@@ -3870,7 +3986,7 @@ void MacroAssembler::LoadExternalPointerField(Register destination,
                                               Register isolate_root) {
   DCHECK(!AreAliased(destination, isolate_root));
   ASM_CODE_COMMENT(this);
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
   DCHECK(!tag_range.IsEmpty());
   DCHECK(!IsSharedExternalPointerType(tag_range));
   UseScratchRegisterScope temps(this);
@@ -3915,14 +4031,19 @@ void MacroAssembler::LoadExternalPointerField(Register destination,
   }
 #else
   Ldr(destination, field_operand);
-#endif  // V8_ENABLE_SANDBOX
+#endif  // V8_COMPRESS_POINTERS
 }
 
 void MacroAssembler::LoadTrustedPointerField(Register destination,
                                              MemOperand field_operand,
-                                             IndirectPointerTag tag) {
+                                             TrustedPointerTagRange tag_range) {
 #ifdef V8_ENABLE_SANDBOX
-  LoadIndirectPointerField(destination, field_operand, tag);
+  ASM_CODE_COMMENT(this);
+  UseScratchRegisterScope temps(this);
+
+  Register handle = temps.AcquireX();
+  Ldr(handle.W(), field_operand);
+  ResolveTrustedPointerHandle(destination, handle, tag_range);
 #else
   LoadTaggedField(destination, field_operand);
 #endif
@@ -3945,10 +4066,10 @@ void MacroAssembler::LoadTrustedUnknownPointerField(
     Register handle = scratch;
     Ldr(handle.W(), field_operand);
 
-    static_assert(kNullIndirectPointerHandle == 0);
+    static_assert(kNullTrustedPointerHandle == 0);
     Cbz(handle, is_unavailable);
 
-    ResolveIndirectPointerHandle(destination, handle, kAllIndirectPointerTags);
+    ResolveTrustedPointerHandle(destination, handle, kAllTrustedPointerTags);
   }
 #else
   LoadTaggedField(destination, field_operand);
@@ -3981,44 +4102,20 @@ void MacroAssembler::LoadTrustedUnknownPointerField(
 void MacroAssembler::StoreTrustedPointerField(Register value,
                                               MemOperand dst_field_operand) {
 #ifdef V8_ENABLE_SANDBOX
-  StoreIndirectPointerField(value, dst_field_operand);
+  ASM_CODE_COMMENT(this);
+  UseScratchRegisterScope temps(this);
+  Register scratch = temps.AcquireX();
+  Ldr(scratch.W(), FieldMemOperand(value, offsetof(ExposedTrustedObject,
+                                                   self_trusted_pointer_)));
+  Str(scratch.W(), dst_field_operand);
 #else
   StoreTaggedField(value, dst_field_operand);
 #endif
 }
 
-void MacroAssembler::LoadIndirectPointerField(
-    Register destination, MemOperand field_operand,
-    IndirectPointerTagRange tag_range) {
 #ifdef V8_ENABLE_SANDBOX
-  ASM_CODE_COMMENT(this);
-  UseScratchRegisterScope temps(this);
-
-  Register handle = temps.AcquireX();
-  Ldr(handle.W(), field_operand);
-  ResolveIndirectPointerHandle(destination, handle, tag_range);
-#else
-  UNREACHABLE();
-#endif  // V8_ENABLE_SANDBOX
-}
-
-void MacroAssembler::StoreIndirectPointerField(Register value,
-                                               MemOperand dst_field_operand) {
-#ifdef V8_ENABLE_SANDBOX
-  ASM_CODE_COMMENT(this);
-  UseScratchRegisterScope temps(this);
-  Register scratch = temps.AcquireX();
-  Ldr(scratch.W(), FieldMemOperand(value, offsetof(ExposedTrustedObject,
-                                                   self_indirect_pointer_)));
-  Str(scratch.W(), dst_field_operand);
-#else
-  UNREACHABLE();
-#endif  // V8_ENABLE_SANDBOX
-}
-
-#ifdef V8_ENABLE_SANDBOX
-void MacroAssembler::ResolveIndirectPointerHandle(
-    Register destination, Register handle, IndirectPointerTagRange tag_range) {
+void MacroAssembler::ResolveTrustedPointerHandle(
+    Register destination, Register handle, TrustedPointerTagRange tag_range) {
   DCHECK(!AreAliased(handle, destination));
 
   Register table = destination;
@@ -4029,8 +4126,8 @@ void MacroAssembler::ResolveIndirectPointerHandle(
   Ldr(destination,
       MemOperand(table, handle, LSL, kTrustedPointerTableEntrySizeLog2));
 
-  if (IsFastIndirectPointerTagRange(tag_range)) {
-    uint64_t mask = ComputeUntaggingMaskForFastIndirectPointerTag(tag_range);
+  if (IsFastTrustedPointerTagRange(tag_range)) {
+    uint64_t mask = ComputeUntaggingMaskForFastTrustedPointerTag(tag_range);
     And(destination, destination, Immediate(mask));
   } else {
     Register tag_reg = handle;
@@ -4104,6 +4201,7 @@ void MacroAssembler::PushDispatchHandle(Register dispatch_handle,
 #ifdef V8_ENABLE_SANDBOX
   DCHECK(!AreAliased(dispatch_handle, other, scratch1, scratch2));
   AssertZeroExtended(dispatch_handle);
+  Bic(dispatch_handle, dispatch_handle, (1 << kJSDispatchHandleShift) - 1);
   LoadParameterCountFromJSDispatchTable(scratch1, dispatch_handle, scratch2);
   Bfi(dispatch_handle, scratch1, 32, 32);
 #endif
@@ -4174,22 +4272,21 @@ void MacroAssembler::CallEphemeronKeyBarrier(Register object, Operand offset,
   MaybeRestoreRegisters(registers);
 }
 
-void MacroAssembler::CallIndirectPointerBarrier(Register object, Operand offset,
-                                                SaveFPRegsMode fp_mode,
-                                                IndirectPointerTag tag) {
+void MacroAssembler::CallTrustedPointerBarrier(Register object, Operand offset,
+                                               SaveFPRegsMode fp_mode,
+                                               TrustedPointerTag tag) {
   ASM_CODE_COMMENT(this);
   RegList registers =
-      IndirectPointerWriteBarrierDescriptor::ComputeSavedRegisters(object);
+      TrustedPointerWriteBarrierDescriptor::ComputeSavedRegisters(object);
   MaybeSaveRegisters(registers);
 
-  MoveObjectAndSlot(
-      IndirectPointerWriteBarrierDescriptor::ObjectRegister(),
-      IndirectPointerWriteBarrierDescriptor::SlotAddressRegister(), object,
-      offset);
-  Mov(IndirectPointerWriteBarrierDescriptor::IndirectPointerTagRegister(),
+  MoveObjectAndSlot(TrustedPointerWriteBarrierDescriptor::ObjectRegister(),
+                    TrustedPointerWriteBarrierDescriptor::SlotAddressRegister(),
+                    object, offset);
+  Mov(TrustedPointerWriteBarrierDescriptor::TrustedPointerTagRegister(),
       Operand(tag));
 
-  CallBuiltin(Builtins::IndirectPointerBarrier(fp_mode));
+  CallBuiltin(Builtins::TrustedPointerBarrier(fp_mode));
   MaybeRestoreRegisters(registers);
 }
 
@@ -4246,38 +4343,40 @@ void MacroAssembler::CallVerifySkippedWriteBarrierStub(Register object,
                 SetIsolateDataSlots::kNo);
 }
 
-void MacroAssembler::CallVerifySkippedIndirectWriteBarrierStubSaveRegisters(
+void MacroAssembler::CallVerifySkippedTrustedWriteBarrierStubSaveRegisters(
     Register object, Register value, SaveFPRegsMode fp_mode) {
   ASM_CODE_COMMENT(this);
   PushCallerSaved(fp_mode);
-  CallVerifySkippedIndirectWriteBarrierStub(object, value);
+  CallVerifySkippedTrustedWriteBarrierStub(object, value);
   PopCallerSaved(fp_mode);
 }
 
-void MacroAssembler::CallVerifySkippedIndirectWriteBarrierStub(Register object,
-                                                               Register value) {
+void MacroAssembler::CallVerifySkippedTrustedWriteBarrierStub(Register object,
+                                                              Register value) {
   ASM_CODE_COMMENT(this);
   MovePair(kCArgRegs[0], object, kCArgRegs[1], value);
-  CallCFunction(ExternalReference::verify_skipped_indirect_write_barrier(), 2,
+  CallCFunction(ExternalReference::verify_skipped_trusted_write_barrier(), 2,
                 SetIsolateDataSlots::kNo);
 }
 
 void MacroAssembler::MoveObjectAndSlot(Register dst_object, Register dst_slot,
                                        Register object, Operand offset) {
   ASM_CODE_COMMENT(this);
-  DCHECK_NE(dst_object, dst_slot);
+  DCHECK(!AreAliased(dst_object, dst_slot));
+  DCHECK(AreSameSizeAndType(dst_object, dst_slot, object));
+  DCHECK(object.Is64Bits());
   // If `offset` is a register, it cannot overlap with `object`.
   DCHECK_IMPLIES(!offset.IsImmediate(), !offset.reg().Aliases(object));
 
   // If the slot register does not overlap with the object register, we can
   // overwrite it.
-  if (dst_slot != object) {
+  if (!dst_slot.Aliases(object)) {
     Add(dst_slot, object, offset);
     Mov(dst_object, object);
     return;
   }
 
-  DCHECK_EQ(dst_slot, object);
+  DCHECK(dst_slot.Aliases(object));
 
   // If the destination object register does not overlap with the offset
   // register, we can overwrite it.
@@ -4314,9 +4413,9 @@ void MacroAssembler::RecordWrite(Register object, Operand offset,
     Register temp = temps.AcquireX();
     DCHECK(!AreAliased(object, value, temp));
     Add(temp, object, offset);
-    if (slot.contains_indirect_pointer()) {
-      LoadIndirectPointerField(temp, MemOperand(temp),
-                               slot.indirect_pointer_tag());
+    if (slot.contains_trusted_pointer()) {
+      LoadTrustedPointerField(temp, MemOperand(temp),
+                              slot.trusted_pointer_tag());
     } else {
       DCHECK(slot.contains_direct_pointer());
       LoadTaggedField(temp, MemOperand(temp));
@@ -4343,7 +4442,7 @@ void MacroAssembler::RecordWrite(Register object, Operand offset,
     JumpIfSmi(value, &done);
   }
 
-  if (slot.contains_indirect_pointer()) {
+  if (slot.contains_trusted_pointer()) {
     // The indirect pointer write barrier is only enabled during marking.
     JumpIfNotMarking(&done);
   } else {
@@ -4367,9 +4466,9 @@ void MacroAssembler::RecordWrite(Register object, Operand offset,
     CallRecordWriteStub(object, slot_address, fp_mode,
                         StubCallMode::kCallBuiltinPointer);
   } else {
-    DCHECK(slot.contains_indirect_pointer());
-    CallIndirectPointerBarrier(object, offset, fp_mode,
-                               slot.indirect_pointer_tag());
+    DCHECK(slot.contains_trusted_pointer());
+    CallTrustedPointerBarrier(object, offset, fp_mode,
+                              slot.trusted_pointer_tag());
   }
   if (lr_status == kLRHasNotBeenSaved) {
     Pop<MacroAssembler::kAuthLR>(lr, padreg);

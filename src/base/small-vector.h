@@ -6,22 +6,25 @@
 #define V8_BASE_SMALL_VECTOR_H_
 
 #include <algorithm>
+#include <bit>
+#include <span>
 #include <type_traits>
 #include <utility>
 
 #include "include/v8config.h"
-#include "src/base/bits.h"
 #include "src/base/macros.h"
 #include "src/base/memcopy.h"
-#include "src/base/vector.h"
 
 namespace v8 {
 namespace base {
 
 // Minimal SmallVector implementation. Uses inline storage first, switches to
 // dynamic storage when it overflows.
+// The alignment is necessary for 32-bit MSVC: When passing SmallVector by
+// value, it ends up being 4-byte aligned only (and so does `inline_storage`),
+// unless we specify alignment here.
 template <typename T, size_t kSize, typename Allocator = std::allocator<T>>
-class SmallVector {
+class alignas(std::max(alignof(T), alignof(T*))) SmallVector {
   // TODO(mliedtke): Remove kHasTrivialElement and replace usages with the
   // proper conditions.
   static constexpr bool kHasTrivialElement =
@@ -78,7 +81,7 @@ class SmallVector {
     std::uninitialized_move(init.begin(), init.end(), begin_);
     end_ = begin_ + init.size();
   }
-  explicit V8_INLINE SmallVector(base::Vector<const T> init,
+  explicit V8_INLINE SmallVector(std::span<const T> init,
                                  const Allocator& allocator = Allocator())
       : allocator_(allocator) {
     if (init.size() > capacity()) Grow(init.size());
@@ -108,7 +111,7 @@ class SmallVector {
         std::uninitialized_copy(other.begin_ + to_copy, other.end_,
                                 begin_ + to_copy);
       } else {
-        std::destroy_n(begin_ + to_copy, size() - to_copy);
+        DestroyRange(begin_ + to_copy, end_);
       }
     }
     end_ = begin_ + other_size;
@@ -136,7 +139,7 @@ class SmallVector {
           std::uninitialized_move(other.begin_ + to_move, other.end_,
                                   begin_ + to_move);
         } else {
-          std::destroy_n(begin_ + to_move, size() - to_move);
+          DestroyRange(begin_ + to_move, end_);
         }
       }
       end_ = begin_ + other_size;
@@ -223,7 +226,7 @@ class SmallVector {
   void pop_back(size_t count = 1) {
     DCHECK_GE(size(), count);
     end_ -= count;
-    std::destroy_n(end_, count);
+    DestroyRange(end_, end_ + count);
   }
 
   T* insert(T* pos, const T& value) V8_LIFETIME_BOUND {
@@ -273,12 +276,20 @@ class SmallVector {
     DCHECK_LE(erase_start, erase_end);
     DCHECK_LE(erase_end, end_);
     T* new_end = std::move(erase_end, end_, erase_start);
-    std::destroy(new_end, end_);
+    DestroyRange(new_end, end_);
     end_ = new_end;
     return erase_start;
   }
 
   T* erase(T* pos) V8_LIFETIME_BOUND { return erase(pos, pos + 1); }
+
+  // Truncates the SmallVector to `new_size` (which must be <= current size).
+  V8_INLINE void truncate(size_t new_size) {
+    DCHECK_LE(new_size, size());
+    T* new_end = begin_ + new_size;
+    DestroyRange(new_end, end_);
+    end_ = new_end;
+  }
 
   // Resizes the SmallVector to the provided `new_size`. If `new_size` is larger
   // than the current size, the new elements will not be default-initialized,
@@ -301,7 +312,7 @@ class SmallVector {
     if (new_end > end_) {
       std::uninitialized_default_construct(end_, new_end);
     } else {
-      std::destroy(new_end, end_);
+      DestroyRange(new_end, end_);
     }
     end_ = new_end;
   }
@@ -312,7 +323,7 @@ class SmallVector {
     if (new_end > end_) {
       std::uninitialized_fill(end_, new_end, initial_value);
     } else {
-      std::destroy(new_end, end_);
+      DestroyRange(new_end, end_);
     }
     end_ = new_end;
   }
@@ -323,7 +334,7 @@ class SmallVector {
 
   // Clear without reverting back to inline storage.
   void clear() {
-    std::destroy(begin_, end_);
+    DestroyRange(begin_, end_);
     end_ = begin_;
   }
 
@@ -355,8 +366,7 @@ class SmallVector {
   // Grows the backing store by a factor of two, and at least to {min_capacity}.
   V8_NOINLINE V8_PRESERVE_MOST void Grow(size_t min_capacity) {
     size_t in_use = end_ - begin_;
-    size_t new_capacity =
-        base::bits::RoundUpToPowerOfTwo(std::max(min_capacity, 2 * capacity()));
+    size_t new_capacity = std::bit_ceil(std::max(min_capacity, 2 * capacity()));
     T* new_storage = AllocateDynamicStorage(new_capacity);
     if (new_storage == nullptr) {
       FatalOOM(OOMType::kProcess, "base::SmallVector::Grow");
@@ -372,17 +382,30 @@ class SmallVector {
     return allocator_.allocate(number_of_elements);
   }
 
-  V8_NOINLINE V8_PRESERVE_MOST void FreeStorage() {
-    std::destroy(begin_, end_);
-    if (is_big()) allocator_.deallocate(begin_, end_of_storage_ - begin_);
+  // Destroys the elements in [first, last). This is a no-op for trivially
+  // destructible types. We avoid calling {std::destroy} in that case, because
+  // hardened libc++ adds a null check per element to {std::destroy_at}, which
+  // prevents the compiler from eliminating the (otherwise empty) loop.
+  static V8_INLINE void DestroyRange(T* first, T* last) {
+    if constexpr (!std::is_trivially_destructible_v<T>) {
+      std::destroy(first, last);
+    }
+  }
+
+  V8_NOINLINE V8_PRESERVE_MOST void FreeDynamicStorage() {
+    DCHECK(is_big());
+    allocator_.deallocate(begin_, end_of_storage_ - begin_);
+  }
+
+  void FreeStorage() {
+    DestroyRange(begin_, end_);
+    if (V8_UNLIKELY(is_big())) FreeDynamicStorage();
   }
 
   // Clear and go back to inline storage. Dynamic storage is *not* freed. For
   // internal use only.
   void reset_to_inline_storage() {
-    if constexpr (!kHasTrivialElement) {
-      if (!is_big()) std::destroy(begin_, end_);
-    }
+    if (!is_big()) DestroyRange(begin_, end_);
     begin_ = inline_storage_begin();
     end_ = begin_;
     end_of_storage_ = begin_ + kInlineSize;

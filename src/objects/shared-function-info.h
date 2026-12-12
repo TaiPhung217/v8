@@ -14,6 +14,7 @@
 #include "src/builtins/builtins.h"
 #include "src/codegen/bailout-reason.h"
 #include "src/common/globals.h"
+#include "src/objects/bit-field-group.h"
 #include "src/objects/compressed-slots.h"
 #include "src/objects/function-kind.h"
 #include "src/objects/function-syntax-kind.h"
@@ -78,11 +79,12 @@ using CreateSourcePositions =
 // +-------------------------------+
 V8_OBJECT class PreparseData : public HeapObject {
  public:
+  inline PreparseData(const AllocationWitness& witness, int data_length,
+                      int children_length);
+
   int32_t data_length() const { return data_length_; }
-  void set_data_length(int32_t value) { data_length_ = value; }
 
   int32_t children_length() const { return children_length_; }
-  void set_children_length(int32_t value) { children_length_ = value; }
 
   inline uint8_t get(int index) const;
   inline void set(int index, uint8_t value);
@@ -126,8 +128,9 @@ V8_OBJECT class PreparseData : public HeapObject {
 
   inline int children_start_offset() const;
 
-  int32_t data_length_;
-  int32_t children_length_;
+  const int32_t data_length_;
+  const int32_t children_length_;
+  V8_TQ_NO_TAIL;
   FLEXIBLE_ARRAY_MEMBER(char, data_and_children);
 } V8_OBJECT_END;
 
@@ -265,41 +268,87 @@ using NameOrScopeInfoT = UnionOf<Smi, String, ScopeInfo>;
 // shared by multiple instances of the function.
 V8_OBJECT class SharedFunctionInfo : public HeapObject {
  public:
-  // Bit positions in |flags|.
-  using FunctionKindBits = base::BitField<FunctionKind, 0, 5, uint32_t>;
-  using IsNativeBit = FunctionKindBits::Next<bool, 1>;
-  using IsStrictBit = IsNativeBit::Next<bool, 1>;
-  using FunctionSyntaxKindBits = IsStrictBit::Next<FunctionSyntaxKind, 3>;
-  using IsClassConstructorBit = FunctionSyntaxKindBits::Next<bool, 1>;
-  using HasDuplicateParametersBit = IsClassConstructorBit::Next<bool, 1>;
-  using AllowLazyCompilationBit = HasDuplicateParametersBit::Next<bool, 1>;
-  using FunctionMapIndexBits = AllowLazyCompilationBit::Next<uint32_t, 5>;
-  using DisabledOptimizationReasonBits =
-      FunctionMapIndexBits::Next<BailoutReason, 4>;
-  using RequiresInstanceMembersInitializerBit =
-      DisabledOptimizationReasonBits::Next<bool, 1>;
-  using ConstructAsBuiltinBit =
-      RequiresInstanceMembersInitializerBit::Next<bool, 1>;
-  using NameShouldPrintAsAnonymousBit = ConstructAsBuiltinBit::Next<bool, 1>;
-  using HasReportedBinaryCoverageBit =
-      NameShouldPrintAsAnonymousBit::Next<bool, 1>;
-  using IsTopLevelBit = HasReportedBinaryCoverageBit::Next<bool, 1>;
-  using PropertiesAreFinalBit = IsTopLevelBit::Next<bool, 1>;
-  using PrivateNameLookupSkipsOuterClassBit =
-      PropertiesAreFinalBit::Next<bool, 1>;
-  using IsHoistedInContextBit =
-      PrivateNameLookupSkipsOuterClassBit::Next<bool, 1>;
-  // Bit positions in |flags2|.
-  using ClassScopeHasPrivateBrandBit = base::BitField<bool, 0, 1, uint8_t>;
-  using HasStaticPrivateMethodsOrAccessorsBit =
-      ClassScopeHasPrivateBrandBit::Next<bool, 1>;
-  using IsSparkplugCompilingBit =
-      HasStaticPrivateMethodsOrAccessorsBit::Next<bool, 1>;
-  using MaglevCompilationFailedBit = IsSparkplugCompilingBit::Next<bool, 1>;
-  using CachedTieringDecisionBits =
-      MaglevCompilationFailedBit::Next<CachedTieringDecision, 3>;
-  using FunctionContextIndependentCompiledBit =
-      CachedTieringDecisionBits::Next<bool, 1>;
+  struct Flags : BitFieldGroup<Flags, uint32_t> {
+    using BitFieldGroup::BitFieldGroup;
+
+    using FunctionKindBits = base::BitField<FunctionKind, 0, 5, uint32_t>;
+    using IsNativeBit = FunctionKindBits::Next<bool, 1>;
+    using IsStrictBit = IsNativeBit::Next<bool, 1>;
+    using FunctionSyntaxKindBits = IsStrictBit::Next<FunctionSyntaxKind, 3>;
+    using IsClassConstructorBit = FunctionSyntaxKindBits::Next<bool, 1>;
+    using HasDuplicateParametersBit = IsClassConstructorBit::Next<bool, 1>;
+    using AllowLazyCompilationBit = HasDuplicateParametersBit::Next<bool, 1>;
+    using FunctionMapIndexBits = AllowLazyCompilationBit::Next<uint32_t, 5>;
+    using DisabledOptimizationReasonBits =
+        FunctionMapIndexBits::Next<BailoutReason, 4>;
+    using RequiresInstanceMembersInitializerBit =
+        DisabledOptimizationReasonBits::Next<bool, 1>;
+    using ConstructAsBuiltinBit =
+        RequiresInstanceMembersInitializerBit::Next<bool, 1>;
+    using NameShouldPrintAsAnonymousBit = ConstructAsBuiltinBit::Next<bool, 1>;
+    using HasReportedBinaryCoverageBit =
+        NameShouldPrintAsAnonymousBit::Next<bool, 1>;
+    using IsTopLevelBit = HasReportedBinaryCoverageBit::Next<bool, 1>;
+    using PropertiesAreFinalBit = IsTopLevelBit::Next<bool, 1>;
+    using PrivateNameLookupSkipsOuterClassBit =
+        PropertiesAreFinalBit::Next<bool, 1>;
+    using IsHoistedInContextBit =
+        PrivateNameLookupSkipsOuterClassBit::Next<bool, 1>;
+    using ClassInitializerAllowsAwaitBit = IsHoistedInContextBit::Next<bool, 1>;
+
+    BIT_FIELD_GROUP_ACCESSORS(function_kind, FunctionKindBits)
+    BIT_FIELD_GROUP_ACCESSORS(is_native, IsNativeBit)
+    BIT_FIELD_GROUP_ACCESSORS(is_strict, IsStrictBit)
+    BIT_FIELD_GROUP_ACCESSORS(function_syntax_kind, FunctionSyntaxKindBits)
+    BIT_FIELD_GROUP_ACCESSORS(is_class_constructor, IsClassConstructorBit)
+    BIT_FIELD_GROUP_ACCESSORS(has_duplicate_parameters,
+                              HasDuplicateParametersBit)
+    BIT_FIELD_GROUP_ACCESSORS(allow_lazy_compilation, AllowLazyCompilationBit)
+    BIT_FIELD_GROUP_ACCESSORS(function_map_index, FunctionMapIndexBits)
+    BIT_FIELD_GROUP_ACCESSORS(disabled_optimization_reason,
+                              DisabledOptimizationReasonBits)
+    BIT_FIELD_GROUP_ACCESSORS(requires_instance_members_initializer,
+                              RequiresInstanceMembersInitializerBit)
+    BIT_FIELD_GROUP_ACCESSORS(construct_as_builtin, ConstructAsBuiltinBit)
+    BIT_FIELD_GROUP_ACCESSORS(name_should_print_as_anonymous,
+                              NameShouldPrintAsAnonymousBit)
+    BIT_FIELD_GROUP_ACCESSORS(has_reported_binary_coverage,
+                              HasReportedBinaryCoverageBit)
+    BIT_FIELD_GROUP_ACCESSORS(is_top_level, IsTopLevelBit)
+    BIT_FIELD_GROUP_ACCESSORS(properties_are_final, PropertiesAreFinalBit)
+    BIT_FIELD_GROUP_ACCESSORS(private_name_lookup_skips_outer_class,
+                              PrivateNameLookupSkipsOuterClassBit)
+    BIT_FIELD_GROUP_ACCESSORS(is_hoisted_in_context, IsHoistedInContextBit)
+    BIT_FIELD_GROUP_ACCESSORS(class_initializer_allows_await,
+                              ClassInitializerAllowsAwaitBit)
+  };
+
+  struct Flags2 : BitFieldGroup<Flags2, uint8_t> {
+    using BitFieldGroup::BitFieldGroup;
+
+    using ClassScopeHasPrivateBrandBit = base::BitField<bool, 0, 1, uint8_t>;
+    using HasStaticPrivateMethodsOrAccessorsBit =
+        ClassScopeHasPrivateBrandBit::Next<bool, 1>;
+    using IsSparkplugCompilingBit =
+        HasStaticPrivateMethodsOrAccessorsBit::Next<bool, 1>;
+    using MaglevCompilationFailedBit = IsSparkplugCompilingBit::Next<bool, 1>;
+    using CachedTieringDecisionBits =
+        MaglevCompilationFailedBit::Next<CachedTieringDecision, 3>;
+    using FunctionContextIndependentCompiledBit =
+        CachedTieringDecisionBits::Next<bool, 1>;
+
+    BIT_FIELD_GROUP_ACCESSORS(class_scope_has_private_brand,
+                              ClassScopeHasPrivateBrandBit)
+    BIT_FIELD_GROUP_ACCESSORS(has_static_private_methods_or_accessors,
+                              HasStaticPrivateMethodsOrAccessorsBit)
+    BIT_FIELD_GROUP_ACCESSORS(is_sparkplug_compiling, IsSparkplugCompilingBit)
+    BIT_FIELD_GROUP_ACCESSORS(maglev_compilation_failed,
+                              MaglevCompilationFailedBit)
+    BIT_FIELD_GROUP_ACCESSORS(cached_tiering_decision,
+                              CachedTieringDecisionBits)
+    BIT_FIELD_GROUP_ACCESSORS(function_context_independent_compiled,
+                              FunctionContextIndependentCompiledBit)
+  };
 
   // Primitive header accessors (equivalents of the previously Torque-
   // generated inline getters/setters). Kept in the same order as the
@@ -330,15 +379,29 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   inline int32_t unique_id() const;
   inline void set_unique_id(int32_t value);
 
-  inline uint16_t feedback_slot() const;
-  inline void set_feedback_slot(uint16_t value);
+  // [feedback_slot]: ClosureFeedbackCellArray slot index in the enclosing
+  // function for closures assigned in a consecutive prototype assignment
+  // sequence (SetPrototypeProperties), used for lazy closure instantiation
+  // (see InstantiateLazyClosureGetter). Stored shifted by +1 in feedback_slot_
+  // so kNoFeedbackSlot (0) means unset.
+  static constexpr uint16_t kNoFeedbackSlot = 0;
+  static constexpr int kMaxFeedbackSlot = kMaxUInt16 - 1;
 
-  // This initializes the SharedFunctionInfo after allocation. It must
-  // initialize all fields, and leave the SharedFunctionInfo in a state where
-  // it is safe for the GC to visit it.
+  // Returns true if a prototype closure feedback slot was assigned at compile
+  // time.
+  inline bool has_feedback_slot() const;
+  // Returns the 0-based ClosureFeedbackCellArray slot index. Requires
+  // has_feedback_slot().
+  inline uint16_t feedback_slot() const;
+
+  // Initializes the SharedFunctionInfo after allocation. Leaves the
+  // SharedFunctionInfo in a state where it is safe for the GC to visit it.
   //
-  // Important: This function MUST not allocate.
-  void Init(ReadOnlyRoots roots, int unique_id);
+  // Important: These constructors MUST not allocate.
+  SharedFunctionInfo(const AllocationWitness& witness, int unique_id);
+  SharedFunctionInfo(const AllocationWitness& witness,
+                     Tagged<SharedFunctionInfo> other, int unique_id,
+                     IsolateForSandbox isolate);
 
   V8_EXPORT_PRIVATE static constexpr Tagged<Smi> const kNoSharedNameSentinel =
       Smi::zero();
@@ -346,6 +409,11 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // [name]: Returns shared name if it exists or an empty string otherwise.
   inline Tagged<String> Name() const;
   inline void SetName(Tagged<String> name);
+
+  // For wrapped functions (created via ScriptCompiler::CompileFunction),
+  // returns the number of outer WITH_SCOPE context extensions in the outer
+  // ScopeInfo chain.
+  inline uint32_t context_extension_count() const;
 
   // Get the code object which represents the execution of this function.
   V8_EXPORT_PRIVATE Tagged<Code> GetCode(Isolate* isolate) const;
@@ -362,10 +430,18 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
                                    int function_literal_id,
                                    bool reset_preparsed_scope_data = true);
 
-  // Copy the data from another SharedFunctionInfo. Used for copying data into
-  // and out of a placeholder SharedFunctionInfo, for off-thread compilation
-  // which is not allowed to touch a main-thread-visible SharedFunctionInfo.
-  void CopyFrom(Tagged<SharedFunctionInfo> other, IsolateForSandbox isolate);
+  // Copy compiled data from another SharedFunctionInfo onto `this`, preserving
+  // `script_` and `unique_id_`. Immutable identity fields (`length_`,
+  // `formal_parameter_count_`, `function_token_offset_`, and
+  // `function_literal_id_`) must already match. Never mutates `other` itself
+  // (since `CloneSharedFunctionInfo` calls `CopyFrom` off-thread with live
+  // main-thread `other`); when `this` has an inline `v8::Function::SetName`
+  // and `other` has a non-RO `ScopeInfo`, propagates the inline name onto
+  // `other`'s `ScopeInfo::FunctionName` and recomputes `this`'s
+  // `function_map_index`. Used when cloning SFIs or installing merged or
+  // background-compiled data onto an existing main-thread SharedFunctionInfo.
+  V8_EXPORT_PRIVATE void CopyFrom(Tagged<SharedFunctionInfo> other,
+                                  IsolateForSandbox isolate);
 
   // Layout description of the optimized code map.
   static const int kEntriesStart = 0;
@@ -391,6 +467,31 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   inline void set_raw_scope_info(Tagged<ScopeInfo> scope_info,
                                  WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
 
+  // Controls whether `ReuseScopeInfo` backfills unset sentinel/undefined name
+  // slots on `scope_info`. Only safe when no live SFI already owns
+  // `scope_info` (e.g. a ScopeInfo leaked via a child SFI's `outer_scope_info`
+  // from an aborted parallel compile); when an existing SFI owns `scope_info`,
+  // mutating `FunctionName` would desync that SFI's `function_map_index`.
+  using BackfillUnsetNames =
+      base::StrongAlias<struct BackfillUnsetNamesTag, bool>;
+
+  // Attach an existing ScopeInfo without overwriting already-initialized name
+  // slots (optionally backfilling unset sentinel/undefined slots when no live
+  // SFI owns `scope_info`), and update function_map_index to match the
+  // ScopeInfo's shared name. `BackfillUnsetNames{true}` must only be used on
+  // the main thread inside `DisallowGarbageCollection`.
+  inline void ReuseScopeInfo(Tagged<ScopeInfo> scope_info,
+                             BackfillUnsetNames backfill_unset_names,
+                             WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
+
+  // Detach compiled data, outer scope/feedback metadata, and ScopeInfo from a
+  // discarded new-script SFI (e.g. a deserialized or streamed SFI not published
+  // into the cached Script) so it neither shares a BytecodeArray with the
+  // surviving SFI (which GC bytecode flushing would morph in place using
+  // missing source positions) nor shares a live ScopeInfo whose FunctionName
+  // mutations could desync function_map_index before GC sweeps it.
+  inline void ClearOnDiscard();
+
   inline void SetScopeInfo(Tagged<ScopeInfo> scope_info,
                            WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
 
@@ -412,8 +513,19 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // Get the outer scope info whether this function is compiled or not.
   inline bool HasOuterScopeInfo() const;
   inline Tagged<ScopeInfo> GetOuterScopeInfo() const;
-  inline Tagged<ScopeInfo> TryGetScopeInfoForMerge() const;
-  inline Tagged<ScopeInfo> TryGetOuterScopeInfo() const;
+  enum class MergeScopeInfoKind {
+    kOwn,
+    kOuter,
+    kEmpty,
+  };
+  // Concurrently-safe read of the own ScopeInfo (setting `*kind` to kOwn) or
+  // outer ScopeInfo (if uncompiled without own ScopeInfo, setting `*kind` to
+  // kOuter) for background merging. Re-reads and returns the newly installed
+  // own ScopeInfo if a concurrent compile overwrites raw outer scope info with
+  // FeedbackMetadata, and returns empty_scope_info (setting `*kind` to kEmpty)
+  // only if neither is present.
+  inline Tagged<ScopeInfo> TryGetScopeInfoForMerge(
+      MergeScopeInfoKind* kind) const;
 
   // [feedback metadata] Metadata template for feedback vectors of instances of
   // this function.
@@ -482,7 +594,7 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   inline Tagged<Object> GetUntrustedData() const;
 
   // Helper function for use when a specific data type is expected.
-  template <typename T, IndirectPointerTagRange tag_range>
+  template <typename T, TrustedPointerTagRange tag_range>
   inline Tagged<T> GetTrustedData(IsolateForSandbox isolate) const;
 
   // Some code may encounter unreachable unusable objects and needs to skip
@@ -497,7 +609,7 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // "trusted" part containing a trusted pointer and the regular/untrusted part
   // containing a tagged pointer. In that case, code accessing the data field
   // will first load the trusted data field. If that is empty (i.e.
-  // kNullIndirectPointerHandle), it will then load the regular field. With
+  // kNullTrustedPointerHandle), it will then load the regular field. With
   // that, the only racy transition would be a tagged -> trusted transition
   // (one thread may first read the empty trusted pointer, then another thread
   // transitions to the trusted field, clearing the tagged field, and then the
@@ -519,8 +631,8 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   inline bool HasUntrustedData() const;
 
  public:
-  static constexpr IndirectPointerTagRange kTrustedDataIndirectPointerRange =
-      kSFITrustedDataIndirectPointerRange;
+  static constexpr TrustedPointerTagRange kTrustedDataTrustedPointerRange =
+      kSFITrustedDataTrustedPointerRange;
 
   inline bool IsApiFunction() const;
   inline bool is_class_constructor() const;
@@ -546,7 +658,13 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
       WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
   DECL_GETTER(HasBaselineCode, bool)
   DECL_RELEASE_ACQUIRE_ACCESSORS(baseline_code, Tagged<Code>)
-  inline void FlushBaselineCode();
+  // Returns the baseline code that was flushed.
+  inline Tagged<Code> FlushBaselineCode();
+  struct BytecodeArrays {
+    Tagged<BytecodeArray> original;
+    Tagged<BytecodeArray> active;
+  };
+  inline BytecodeArrays GetBytecodeArrays(Isolate* isolate) const;
   inline Tagged<BytecodeArray> GetActiveBytecodeArray(Isolate* isolate) const;
   inline void SetActiveBytecodeArray(Tagged<BytecodeArray> bytecode,
                                      IsolateForSandbox isolate);
@@ -599,7 +717,7 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
 
   // All DebugInfo accessors forward to the Debug object which stores DebugInfo
   // objects in a sidetable.
-  bool HasDebugInfo(Isolate* isolate) const;
+  V8_EXPORT_PRIVATE bool HasDebugInfo(Isolate* isolate) const;
   V8_EXPORT_PRIVATE Tagged<DebugInfo> GetDebugInfo(Isolate* isolate) const;
   V8_EXPORT_PRIVATE std::optional<Tagged<DebugInfo>> TryGetDebugInfo(
       Isolate* isolate) const;
@@ -645,9 +763,9 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   inline bool HasSharedName() const;
 
   // [flags] Bit field containing various flags about the function.
-  DECL_RELAXED_INT32_ACCESSORS(flags)
+  DECL_RELAXED_PRIMITIVE_ACCESSORS(flags, Flags)
   DECL_RELAXED_INT32_ACCESSORS(function_literal_id)
-  DECL_UINT8_ACCESSORS(flags2)
+  DECL_PRIMITIVE_ACCESSORS(flags2, Flags2)
 
   DECL_UINT16_ACCESSORS(age)
 
@@ -708,6 +826,9 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // Indicates that the function is a hoisted-in-context declaration.
   DECL_BOOLEAN_ACCESSORS(is_hoisted_in_context)
 
+  // Indicates that a class initializer's enclosing scope allowed await.
+  DECL_BOOLEAN_ACCESSORS(class_initializer_allows_await)
+
   inline FunctionKind kind() const;
 
   int UniqueIdInScript() const;
@@ -730,7 +851,8 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
 
   // Disable (further) attempted optimization of all functions sharing this
   // shared function info.
-  void DisableOptimization(Isolate* isolate, BailoutReason reason);
+  V8_EXPORT_PRIVATE void DisableOptimization(Isolate* isolate,
+                                             BailoutReason reason);
 
   // This class constructor needs to call out to an instance fields
   // initializer. This flag is set when creating the
@@ -825,13 +947,13 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   void SetFunctionTokenPosition(int function_token_position,
                                 int start_position);
 
-  static void EnsureBytecodeArrayAvailable(
+  V8_EXPORT_PRIVATE static void EnsureBytecodeArrayAvailable(
       Isolate* isolate, Handle<SharedFunctionInfo> shared_info,
       IsCompiledScope* is_compiled_scope,
       CreateSourcePositions flag = CreateSourcePositions{false});
 
   inline bool CanCollectSourcePosition(Isolate* isolate);
-  static void EnsureSourcePositionsAvailable(
+  V8_EXPORT_PRIVATE static void EnsureSourcePositionsAvailable(
       Isolate* isolate, DirectHandle<SharedFunctionInfo> shared_info);
 
   template <typename IsolateT>
@@ -903,21 +1025,22 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   class BodyDescriptor;
 
   // Bailout reasons must fit in the DisabledOptimizationReason bitfield.
-  static_assert(DisabledOptimizationReasonBits::is_valid(
+  static_assert(Flags::DisabledOptimizationReasonBits::is_valid(
       BailoutReason::kLastErrorMessage));
 
-  static_assert(FunctionKindBits::is_valid(FunctionKind::kLastFunctionKind));
-  static_assert(FunctionSyntaxKindBits::is_valid(
+  static_assert(
+      Flags::FunctionKindBits::is_valid(FunctionKind::kLastFunctionKind));
+  static_assert(Flags::FunctionSyntaxKindBits::is_valid(
       FunctionSyntaxKind::kLastFunctionSyntaxKind));
 
-  // Sets the bytecode in {shared}'s DebugInfo as the bytecode to
+  // Sets the bytecode in {debug_info} as the bytecode to
   // be returned by following calls to GetActiveBytecodeArray. Stores a
   // reference to the original bytecode in the DebugInfo.
-  static void InstallDebugBytecode(DirectHandle<SharedFunctionInfo> shared,
+  static void InstallDebugBytecode(DirectHandle<DebugInfo> debug_info,
                                    Isolate* isolate);
   // Removes the debug bytecode and restores the original bytecode to be
   // returned by following calls to GetActiveBytecodeArray.
-  static void UninstallDebugBytecode(Tagged<SharedFunctionInfo> shared,
+  static void UninstallDebugBytecode(Tagged<DebugInfo> debug_info,
                                      Isolate* isolate);
 
 #ifdef DEBUG
@@ -949,8 +1072,8 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   inline uint16_t get_property_estimate_from_literal(FunctionLiteral* literal);
 
   // For ease of use of the BITFIELD macro.
-  inline int32_t relaxed_flags() const;
-  inline void set_relaxed_flags(int32_t flags);
+  inline Flags relaxed_flags() const;
+  inline void set_relaxed_flags(Flags flags);
 
   template <typename Impl>
   friend class FactoryBase;
@@ -959,25 +1082,32 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   FRIEND_TEST(PreParserTest, LazyFunctionLength);
 
   inline Tagged<BytecodeArray> GetBytecodeArrayInternal(Isolate* isolate) const;
+  // Sets the 0-based ClosureFeedbackCellArray slot index for lazy prototype
+  // closure instantiation. Must only be called once during SharedFunctionInfo
+  // initialization.
+  inline void set_feedback_slot(int slot);
 
  public:
-  TrustedPointerMember<ExposedTrustedObject, kTrustedDataIndirectPointerRange>
+  V8_TQ_CUSTOM_WEAK
+  TrustedPointerMember<ExposedTrustedObject, kTrustedDataTrustedPointerRange>
       trusted_function_data_;
   TaggedMember<Object> untrusted_function_data_;
-  TaggedMember<NameOrScopeInfoT> name_or_scope_info_;
+  TaggedMember<UnionOf<Smi, String, ScopeInfo>> name_or_scope_info_;
   TaggedMember<UnionOf<ScopeInfo, FeedbackMetadata, TheHole>>
       outer_scope_info_or_feedback_metadata_;
-  TaggedMember<HeapObject> script_;
-  uint16_t length_;
-  uint16_t formal_parameter_count_;
-  uint16_t function_token_offset_;
-  uint8_t expected_nof_properties_;
-  uint8_t flags2_;
-  std::atomic<uint32_t> flags_;
-  std::atomic<int32_t> function_literal_id_;
+  TaggedMember<HeapObject> script_ V8_TQ_TYPE(Script | Undefined);
+  uint16_t length_ = 0;
+  uint16_t formal_parameter_count_ = JSParameterCount(0);
+  uint16_t function_token_offset_ = 0;
+  uint8_t expected_nof_properties_ = 0;
+  Flags2 flags2_;
+  // All flags default to false or 0, except ConstructAsBuiltinBit just because
+  // we're using the kIllegal builtin.
+  std::atomic<Flags> flags_ = Flags().with_construct_as_builtin(true);
+  std::atomic<int32_t> function_literal_id_ = kInvalidInfoId;
   int32_t unique_id_;
-  std::atomic<uint16_t> age_;
-  std::atomic<uint16_t> feedback_slot_;
+  std::atomic<uint16_t> age_ = 0;
+  uint16_t feedback_slot_ = kNoFeedbackSlot;
 } V8_OBJECT_END;
 
 inline constexpr int SharedFunctionInfo::kEndOfStrongFieldsOffset =
@@ -1101,9 +1231,9 @@ V8_OBJECT class OnHeapBasicBlockProfilerData : public HeapObject {
     return sizeof(OnHeapBasicBlockProfilerData);
   }
 
-  TaggedMember<ByteArray> block_ids_;
-  TaggedMember<ByteArray> counts_;
-  TaggedMember<ByteArray> branches_;
+  TaggedMember<ByteArray> block_ids_ V8_TQ_TYPE(FixedInt32Array);
+  TaggedMember<ByteArray> counts_ V8_TQ_TYPE(FixedUInt32Array);
+  TaggedMember<ByteArray> branches_ V8_TQ_TYPE(PodArrayOfIntegerPairs);
   TaggedMember<String> name_;
   TaggedMember<String> schedule_;
   TaggedMember<String> code_;

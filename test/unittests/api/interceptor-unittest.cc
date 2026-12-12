@@ -86,6 +86,45 @@ TEST_F(InterceptorTest, GetPropertyDescriptorWithObjectPrototypeProps) {
 
 namespace {
 
+// Calls the function passed as data and reports no keys.
+void NamedEnumeratorCallingData(const PropertyCallbackInfo<Array>& info) {
+  v8::Isolate* isolate = info.GetIsolate();
+  Local<Function> callback = info.Data().As<Value>().As<Function>();
+  callback
+      ->Call(isolate->GetCurrentContext(), v8::Undefined(isolate), 0, nullptr)
+      .ToLocalChecked();
+}
+
+}  // namespace
+
+TEST_F(InterceptorTest, ForInWithNamedEnumeratorMutatingReceiver) {
+  v8::HandleScope scope(isolate());
+
+  Local<Value> callback = RunJS("(function() { delete receiver.b; })");
+  Local<FunctionTemplate> tmpl = FunctionTemplate::New(isolate());
+  tmpl->InstanceTemplate()->SetHandler(
+      NamedPropertyHandlerConfiguration(NamedGetter, nullptr, nullptr, nullptr,
+                                        NamedEnumeratorCallingData, callback));
+
+  Local<Function> ctor = tmpl->GetFunction(context()).ToLocalChecked();
+  Local<Object> obj = ctor->NewInstance(context()).ToLocalChecked();
+  SetGlobalProperty("obj", obj);
+
+  // The enumerator normalizes the receiver while the keys of its prototype
+  // chain are collected. The remaining own property must still be enumerated.
+  v8::String::Utf8Value keys(isolate(), RunJS(R"(
+      Object.setPrototypeOf(obj, {p: 1});
+      var receiver = {a: 1, b: 2};
+      Object.setPrototypeOf(receiver, obj);
+      var keys = [];
+      for (var key in receiver) keys.push(key);
+      keys.join();
+    )"));
+  EXPECT_STREQ("a,p", *keys);
+}
+
+namespace {
+
 struct InterceptorData {
   int call_count = 0;
   std::vector<int> items = {11, 22, 33};
@@ -348,6 +387,7 @@ TEST_F(InterceptorTest, IndexedInterceptorIterableToList_ValidityCellBypass) {
   i::DirectHandle<i::JSObject> i_prototype =
       i::Cast<i::JSObject>(v8::Utils::OpenDirectHandle(*prototype));
   ASSERT_TRUE(i_prototype->map()->is_dictionary_map());
+  ASSERT_FALSE(i_prototype->map()->should_be_fast_prototype_map());
 
   // 2. Make Symbol.iterator mutable but keep the value unchanged.
   RunJS(R"(
@@ -360,7 +400,9 @@ TEST_F(InterceptorTest, IndexedInterceptorIterableToList_ValidityCellBypass) {
   // 3. Trigger fast path and let it switch the prototype to fast mode and
   // perform the necessary checks.
   RunJS("Array.from(obj);");
-  ASSERT_EQ(data.call_count, 1);
+  ASSERT_EQ(V8_DICT_PROTOTYPES_BOOL ? 0 : 1, data.call_count);
+  ASSERT_TRUE(i_prototype->map()->should_be_fast_prototype_map());
+  ASSERT_EQ(!V8_DICT_PROTOTYPES_BOOL, i_prototype->HasFastProperties());
 
   // 4. Modify Symbol.iterator again, the fast path shouldn't be taken.
   RunJS("proto[Symbol.iterator] = function*() { yield 42; };");
@@ -377,6 +419,33 @@ TEST_F(InterceptorTest, IndexedInterceptorIterableToList_ValidityCellBypass) {
   // and the bug will cause the assertion to fail.
   ASSERT_EQ(1u, arr->Length());
   ASSERT_EQ(42, arr->Get(context(), 0).ToLocalChecked().As<Integer>()->Value());
+}
+
+TEST_F(InterceptorTest,
+       IndexedInterceptorIterableToList_PrototypeBecomesFastOnPropertyAccess) {
+  i::FlagScope<bool> enable_flag(&i::v8_flags.fast_api_iterable_to_list, true);
+  v8::HandleScope scope(isolate());
+  InterceptorData data;
+
+  Local<FunctionTemplate> tmpl =
+      CreateIterableToListInterceptorTemplate(isolate(), &data);
+  Local<Function> ctor = tmpl->GetFunction(context()).ToLocalChecked();
+  Local<Object> obj = ctor->NewInstance(context()).ToLocalChecked();
+  SetGlobalProperty("obj", obj);
+
+  Local<Object> prototype = obj->GetPrototype().As<Object>();
+  i::DirectHandle<i::JSObject> i_prototype =
+      i::Cast<i::JSObject>(v8::Utils::OpenDirectHandle(*prototype));
+  ASSERT_TRUE(i_prototype->map()->is_dictionary_map());
+  ASSERT_FALSE(i_prototype->map()->should_be_fast_prototype_map());
+
+  // Accessing a property on the prototype via LoadIC (without calling
+  // Array.from or spread) must transition the prototype out of setup mode.
+  Local<Value> res = RunJS("obj.length");
+  ASSERT_EQ(3, res.As<Integer>()->Value());
+  ASSERT_EQ(0, data.call_count);
+  ASSERT_TRUE(i_prototype->map()->should_be_fast_prototype_map());
+  ASSERT_EQ(!V8_DICT_PROTOTYPES_BOOL, i_prototype->HasFastProperties());
 }
 
 TEST_F(InterceptorTest, IndexedInterceptorIterableToList_SetPrototypeBypass) {
@@ -429,6 +498,38 @@ TEST_F(InterceptorTest, IndexedInterceptorIterableToList_SetPrototypeBypass) {
       }
     )");
   ASSERT_TRUE(is_error->IsTrue());
+}
+
+TEST_F(InterceptorTest,
+       IndexedInterceptorIterableToList_ArrayIteratorProtector) {
+  i::FlagScope<bool> enable_flag(&i::v8_flags.fast_api_iterable_to_list, true);
+  v8::HandleScope scope(isolate());
+  InterceptorData data;
+
+  Local<FunctionTemplate> tmpl =
+      CreateIterableToListInterceptorTemplate(isolate(), &data);
+  Local<Function> ctor = tmpl->GetFunction(context()).ToLocalChecked();
+  Local<Object> obj = ctor->NewInstance(context()).ToLocalChecked();
+  SetGlobalProperty("obj", obj);
+
+  // Invalidate the ArrayIterator protector.
+  RunJS(
+      "Object.getPrototypeOf([][Symbol.iterator]()).next = function(){return "
+      "{done:true}};");
+
+  int initial_count = data.call_count;
+
+  Local<Value> res_from = RunJS("Array.from(obj)");
+  ASSERT_TRUE(res_from->IsArray());
+  Local<Array> arr_from = res_from.As<Array>();
+  ASSERT_EQ(0u, arr_from->Length());
+
+  Local<Value> res_spread = RunJS("((...a)=>a)(...obj)");
+  ASSERT_TRUE(res_spread->IsArray());
+  Local<Array> arr_spread = res_spread.As<Array>();
+  ASSERT_EQ(0u, arr_spread->Length());
+
+  ASSERT_EQ(initial_count, data.call_count);
 }
 
 // namespace internal {

@@ -6,6 +6,7 @@
 #define V8_INSPECTOR_V8_INSPECTOR_SESSION_IMPL_H_
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "include/cppgc/macros.h"
@@ -127,9 +128,12 @@ class V8InspectorSessionImpl : public V8InspectorSession,
                           bool includeCommandLineAPI = false) override;
   void stop() override;
 
-  V8Inspector::ClientTrustLevel clientTrustLevel() {
+  V8Inspector::ClientTrustLevel clientTrustLevel() const {
     return m_clientTrustLevel;
   }
+  uint64_t isolateId() const;
+
+  void restore(StringView savedState);
 
   void setWeakThis(std::weak_ptr<V8InspectorSessionImpl> weakThis) {
     m_weakThis = std::move(weakThis);
@@ -150,7 +154,8 @@ class V8InspectorSessionImpl : public V8InspectorSession,
   void FlushProtocolNotifications() override;
 
   std::unique_ptr<StringBuffer> serializeForFrontend(
-      std::unique_ptr<protocol::Serializable> message);
+      std::unique_ptr<protocol::Serializable> message,
+      std::optional<int> callId = std::nullopt);
   int m_contextGroupId;
   int m_sessionId;
   V8InspectorImpl* m_inspector;

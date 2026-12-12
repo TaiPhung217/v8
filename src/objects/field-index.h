@@ -33,6 +33,9 @@ class FieldIndex final {
   static inline FieldIndex ForDescriptor(Tagged<Map> map,
                                          InternalIndex descriptor_index);
   static inline FieldIndex ForDetails(Tagged<Map> map, PropertyDetails details);
+  static inline FieldIndex ForDetails(PropertyDetails details,
+                                      int inobject_property_count,
+                                      int first_inobject_offset);
 
   inline int GetLoadByFieldIndex() const;
 
@@ -117,6 +120,14 @@ class FieldIndex final {
   static constexpr int kOffsetBitsSize =
       (kDescriptorIndexBitCount + 1 + kTaggedSizeLog2);
 
+ public:
+  // Maximum byte offset (inclusive of a kTaggedSize access) encodable in a
+  // FieldIndex.
+  static constexpr int kMaxOffset = 1 << kOffsetBitsSize;
+  static_assert(kMaxOffset ==
+                (PropertyDetails::OffsetInWordsField::kMax + 1) * kTaggedSize);
+
+ private:
   static constexpr int kPropertyArrayDataStartBitCount = 2 + kTaggedSizeLog2;
 
   // Index from beginning of object.

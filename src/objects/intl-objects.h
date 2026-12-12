@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 
 #include "include/v8-internal.h"
 #include "src/base/compiler-specific.h"
@@ -33,7 +34,6 @@ class ListFormatter;
 class RelativeDateTimeFormatter;
 class SimpleDateFormat;
 class DateIntervalFormat;
-class PluralRules;
 class Collator;
 class FormattedValue;
 class StringEnumeration;
@@ -55,7 +55,6 @@ namespace v8::internal {
   V(icu::RelativeDateTimeFormatter, kIcuRelativeDateTimeFormatterTag) \
   V(icu::ListFormatter, kIcuListFormatterTag)                         \
   V(icu::Collator, kIcuCollatorTag)                                   \
-  V(icu::PluralRules, kIcuPluralRulesTag)                             \
   V(icu::number::LocalizedNumberFormatter, kIcuLocalizedNumberFormatterTag)
 ICU_EXTERNAL_POINTER_TAG_LIST(ASSIGN_EXTERNAL_POINTER_TAG_FOR_MANAGED)
 #undef ICU_EXTERNAL_POINTER_TAG_LIST
@@ -183,11 +182,8 @@ class Intl {
       DirectHandle<Object> locales_in, DirectHandle<Object> options_in);
 
   // https://tc39.es/ecma402/#sec-canonicalizelocalelist
-  // {only_return_one_result} is an optimization for callers that only
-  // care about the first result.
   static Maybe<std::vector<std::string>> CanonicalizeLocaleList(
-      Isolate* isolate, DirectHandle<Object> locales,
-      bool only_return_one_result = false);
+      Isolate* isolate, DirectHandle<Object> locales);
 
   // ecma-402 https://tc39.es/ecma262/#sec-intl.getcanonicallocales
   V8_WARN_UNUSED_RESULT static MaybeDirectHandle<JSArray> GetCanonicalLocales(
@@ -198,6 +194,10 @@ class Intl {
       Isolate* isolate, DirectHandle<Object> key);
 
   // For locale sensitive functions
+  static constexpr std::string_view kCaseMappingSpecialLocales[] = {"az", "el",
+                                                                    "lt", "tr"};
+  static bool LocaleRequiresSpecialCaseMapping(std::string_view locale);
+
   V8_WARN_UNUSED_RESULT static MaybeDirectHandle<String>
   StringLocaleConvertCase(Isolate* isolate, DirectHandle<String> s,
                           bool is_upper, DirectHandle<Object> locales);
@@ -382,8 +382,11 @@ class Intl {
     std::map<std::string, std::string> extensions;
   };
 
+  using AvailableLocalesGetter = const std::set<std::string>& (*)();
+
+  // Calls `get_available_locales` only if needed; building the set is slow.
   static Maybe<ResolvedLocale> ResolveLocale(
-      Isolate* isolate, const std::set<std::string>& available_locales,
+      Isolate* isolate, AvailableLocalesGetter get_available_locales,
       const std::vector<std::string>& requested_locales, MatcherOption options,
       const std::set<std::string>& relevant_extension_keys);
 
@@ -464,6 +467,8 @@ class Intl {
       const std::function<bool(const char*)>& removes, bool sort);
 
   static bool RemoveCollation(const char* collation);
+
+  static bool IsLegacyIslamicCalendar(const char* calendar);
 
   static std::set<std::string> SanctionedSimpleUnits();
 

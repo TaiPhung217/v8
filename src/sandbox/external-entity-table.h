@@ -37,7 +37,7 @@ class TableEntryPrinter;
  * from within it. When an external entity table is used, objects located
  * inside the sandbox reference outside objects through indices into the table.
  *
- * The ExternalEntityTable class should be seen an an incomplete class that
+ * The ExternalEntityTable class should be seen as an incomplete class that
  * needs to be extended by a concrete implementation class, such as the
  * ExternalPointerTable class, as it is lacking some functionality. In
  * particular, while the ExternalEntityTable implements basic table memory
@@ -233,6 +233,8 @@ class V8_EXPORT_PRIVATE ExternalEntityTable
   // constant can be used to static_assert this property in locations that rely
   // on a table (not) supporting compaction.
   static constexpr bool kSupportsCompaction = false;
+
+  static constexpr uint64_t kTagAndMarkBitMask = Entry::kTagAndMarkBitMask;
 
   // Initializes the table by reserving the backing memory, allocating an
   // initial segment, and populating the freelist.

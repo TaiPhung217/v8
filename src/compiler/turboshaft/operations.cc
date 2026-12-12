@@ -12,7 +12,6 @@
 
 #include "src/base/logging.h"
 #include "src/base/platform/mutex.h"
-#include "src/base/string-format.h"
 #include "src/base/strong-alias.h"
 #include "src/builtins/builtins.h"
 #include "src/codegen/bailout-reason.h"
@@ -62,7 +61,10 @@ std::optional<Builtin> TryGetBuiltinId(const ConstantOp* target,
 }
 
 void CallOp::PrintOptions(std::ostream& os) const {
-  os << '[' << *descriptor->descriptor << ']';
+  os << '[' << *descriptor->descriptor;
+  if (descriptor->can_throw) os << ", can throw";
+  if (descriptor->lazy_deopt_on_throw) os << ", lazy deopt on throw";
+  os << ']';
 }
 
 void TailCallOp::PrintOptions(std::ostream& os) const {
@@ -117,6 +119,14 @@ void ValidateOpInputRep(
                                  RegisterRepresentation::WordPtr())) {
         return;
       }
+    }
+    if (const ConstantOp* constant = input_op.TryCast<ConstantOp>();
+        constant != nullptr &&
+        constant->kind == ConstantOp::Kind::kTrustedHeapObject) {
+      // A trusted heap constant is a WordPtr in the graph, but the instruction
+      // selector marks it as tagged. It can thus also be passed where a tagged
+      // value is expected, e.g. to a builtin that takes a trusted object.
+      if (expected_rep == RegisterRepresentation::Tagged()) return;
     }
     if (input_rep.AllowImplicitRepresentationChangeTo(
             expected_rep, graph.IsCreatedFromTurbofan(), graph.IsTurbolev())) {
@@ -568,7 +578,8 @@ void ConstantOp::PrintOptions(std::ostream& os) const {
       os << "smi: " << smi();
       break;
     case Kind::kNumber:
-      os << "number: " << number().get_scalar();
+      os << "number: " << number().get_scalar() << " (0x" << std::hex
+         << number().get_bits() << std::dec << ')';
       break;
     case Kind::kTaggedIndex:
       os << "tagged index: " << tagged_index();
@@ -578,28 +589,25 @@ void ConstantOp::PrintOptions(std::ostream& os) const {
       if (float64().is_hole_nan()) {
         os << " (hole nan: 0x" << std::hex << float64().get_bits() << std::dec
            << ')';
-      } else if (float64().is_nan()) {
+      } else {
         os << " (0x" << std::hex << float64().get_bits() << std::dec << ')';
       }
       break;
     case Kind::kFloat32:
-      os << "float32: " << float32().get_scalar();
-      if (float32().is_nan()) {
-        os << " (0x" << std::hex << base::bit_cast<uint32_t>(storage.float32)
-           << std::dec << ')';
-      }
+      os << "float32: " << float32().get_scalar() << " (0x" << std::hex
+         << float32().get_bits() << std::dec << ')';
       break;
     case Kind::kExternal:
       os << "external: " << external_reference();
       break;
     case Kind::kHeapObject:
-      os << "heap object: " << base::JSONEscaped(handle());
+      os << "heap object: " << handle();
       break;
     case Kind::kCompressedHeapObject:
-      os << "compressed heap object: " << base::JSONEscaped(handle());
+      os << "compressed heap object: " << handle();
       break;
     case Kind::kTrustedHeapObject:
-      os << "trusted heap object: " << base::JSONEscaped(handle());
+      os << "trusted heap object: " << handle();
       break;
     case Kind::kRelocatableWasmCall:
       os << "relocatable wasm call: 0x" << std::hex << storage.integral
@@ -664,12 +672,17 @@ void LoadOp::PrintOptions(std::ostream& os) const {
   if (kind.maybe_unaligned) os << ", unaligned";
   if (kind.with_trap_handler) os << ", trapping";
   if (kind.is_immutable) os << ", immutable";
+  if (kind.is_atomic()) {
+    os << ", atomic with memory order " << *kind.memory_order();
+  }
   os << ", " << loaded_rep;
   os << ", " << result_rep;
   if (element_size_log2 != 0) {
     os << ", element size: 2^" << int{element_size_log2};
   }
   if (offset != 0) os << ", offset: " << offset;
+  if (!kind.load_eliminable) os << ", not load eliminable";
+  if (kind.shared_base) os << ", shared_base";
   os << ']';
 }
 
@@ -688,7 +701,9 @@ void AtomicRMWOp::PrintInputs(std::ostream& os,
 
 void AtomicRMWOp::PrintOptions(std::ostream& os) const {
   os << '[' << "binop: " << bin_op << ", in_out_rep: " << in_out_rep
-     << ", memory_rep: " << memory_rep << ", base_rep: " << base_rep << ']';
+     << ", memory_rep: " << memory_rep
+     << ", access_kind: " << memory_access_kind << ", base_rep: " << base_rep
+     << ']';
 }
 
 void AtomicWord32PairOp::PrintInputs(std::ostream& os,
@@ -714,7 +729,9 @@ void AtomicWord32PairOp::PrintInputs(std::ostream& os,
 }
 
 void AtomicWord32PairOp::PrintOptions(std::ostream& os) const {
-  os << "[opkind: " << kind << ']';
+  os << "[opkind: " << kind;
+  if (offset != 0) os << ", offset: " << offset;
+  os << ']';
 }
 
 #ifdef V8_ENABLE_SANDBOX_HARDWARE_SUPPORT
@@ -754,21 +771,25 @@ void StoreOp::PrintOptions(std::ostream& os) const {
   if (kind.with_trap_handler) os << ", trapping";
   os << ", " << stored_rep;
   os << ", " << write_barrier;
-  if (kind.is_atomic) os << ", atomic with memory order " << memory_order_;
+  if (kind.is_atomic()) {
+    os << ", atomic with memory order " << *kind.memory_order();
+  }
   if (element_size_log2 != 0) {
     os << ", element size: 2^" << int{element_size_log2};
   }
   if (offset != 0) os << ", offset: " << offset;
   if (maybe_initializing_or_transitioning) os << ", initializing";
-  if (indirect_pointer_tag() != kIndirectPointerNullTag) {
-    os << ", indirect pointer tag: " << indirect_pointer_tag();
+  if (trusted_pointer_tag() != kTrustedPointerNullTag) {
+    os << ", trusted pointer tag: " << trusted_pointer_tag();
   }
+  if (!kind.load_eliminable) os << ", not load eliminable";
   os << ']';
 }
 
 void TaggedBitcastOp::Validate(const Graph& graph) const {
   if (kind == Kind::kSmi) {
-    DCHECK((from.IsWord() && to.IsTaggedOrCompressed()) ||
+    DCHECK((from == RegisterRepresentation::WordPtr() &&
+            to == RegisterRepresentation::Tagged()) ||
            (from.IsTaggedOrCompressed() && to.IsWord()));
     DCHECK_IMPLIES(from == RegisterRepresentation::Word64() ||
                        to == RegisterRepresentation::Word64(),
@@ -791,7 +812,7 @@ void TaggedBitcastOp::Validate(const Graph& graph) const {
       // Tagged. This is safe for load elimination because we don't
       // load-eliminate atomic loads anyways.
       DCHECK(!graph.Get(input()).Is<LoadOp>() ||
-             graph.Get(input()).Cast<LoadOp>().kind.is_atomic);
+             graph.Get(input()).Cast<LoadOp>().kind.is_atomic());
     }
   }
 }
@@ -812,7 +833,7 @@ void AllocateOp::PrintOptions(std::ostream& os) const {
   os << ']';
 }
 
-#if V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
 void LoadExternalPointerOp::PrintOptions(std::ostream& os) const {
   os << '[';
   os << "tag_range: [" << tag_range.first << ", " << tag_range.last << "]";
@@ -1228,9 +1249,9 @@ std::ostream& operator<<(std::ostream& os, base::Vector<EffectHandler> hs) {
   os << "effect handlers: ";
   for (auto& h : hs) {
     if (h.is_switch()) {
-      os << h.tag_index() << "[switch]" << (&h == &hs.last() ? "" : " ");
+      os << h.tag_index() << "[switch]" << (&h == &hs.back() ? "" : " ");
     } else {
-      os << h.tag_index() << ":" << h.block << (&h == &hs.last() ? "" : " ");
+      os << h.tag_index() << ":" << h.block << (&h == &hs.back() ? "" : " ");
     }
   }
   return os;
@@ -1269,6 +1290,7 @@ std::ostream& operator<<(std::ostream& os, OpEffects effects) {
   os << "\u2003";  // em space
   os << (effects.can_create_identity ? 'i' : '_');
   os << ' ' << (effects.can_allocate ? 'a' : '_');
+  os << ' ' << (effects.required_when_unused ? 'r' : '_');
   return os;
 }
 
@@ -1380,6 +1402,8 @@ std::ostream& operator<<(std::ostream& os, ConvertOp::Kind kind) {
   switch (kind) {
     case ConvertOp::Kind::kObject:
       return os << "Object";
+    case ConvertOp::Kind::kHeapObject:
+      return os << "HeapObject";
     case ConvertOp::Kind::kBoolean:
       return os << "Boolean";
     case ConvertOp::Kind::kNumber:
@@ -1712,7 +1736,7 @@ void PrintMapSet(std::ostream& os, const ZoneRefSet<Map>& maps) {
   os << "{";
   for (size_t i = 0; i < maps.size(); ++i) {
     if (i != 0) os << ",";
-    os << base::JSONEscaped(maps[i].object());
+    os << maps[i].object();
   }
   os << "}";
 }
@@ -2176,7 +2200,8 @@ std::ostream& operator<<(std::ostream& os, Simd256UnpackOp::Kind kind) {
 #if V8_ENABLE_WEBASSEMBLY
 
 void WasmAllocateArrayOp::PrintOptions(std::ostream& os) const {
-  os << '[' << array_type->element_type() << ", " << is_shared << ']';
+  os << '[' << array_type->element_type() << ", " << array_type->is_shared()
+     << ']';
 }
 
 void WasmAllocateStructOp::PrintOptions(std::ostream& os) const {
@@ -2220,6 +2245,7 @@ void ArrayGetOp::PrintOptions(std::ostream& os) const {
   } else {
     os << "non-atomic";
   }
+  if (shared_base) os << ", shared-base";
   os << ']';
 }
 
@@ -2324,11 +2350,11 @@ size_t CheckExceptionOp::hash_value(HashingStrategy strategy) const {
   if (strategy == HashingStrategy::kMakeSnapshotStable) {
     // Destructure here to cause a compilation error in case `options` is
     // changed.
-    auto [didnt_throw_block_value, catch_block_value, effects_value] =
-        options();
+    auto [didnt_throw_block_value, catch_block_value, effect_handlers_value,
+          throwing_op_effects_value] = options();
     return HashWithOptions(index_for_bound_block(didnt_throw_block_value),
                            index_for_bound_block(catch_block_value),
-                           effects_value);
+                           effect_handlers_value, throwing_op_effects_value);
   } else {
     return Base::hash_value(strategy);
   }
@@ -2494,6 +2520,22 @@ IsSmiDecision DecideObjectIsSmi(const Graph& graph, V<Object> idx, int depth) {
     }
     case Opcode::kAllocate:
       return IsSmiDecision::kFalse;
+    case Opcode::kConvert: {
+      switch (op.Cast<ConvertOp>().to) {
+        case ConvertOp::Kind::kHeapObject:
+        case ConvertOp::Kind::kBoolean:
+        case ConvertOp::Kind::kString:
+          return IsSmiDecision::kFalse;
+        case ConvertOp::Kind::kSmi:
+          return IsSmiDecision::kTrue;
+        case ConvertOp::Kind::kObject:
+        case ConvertOp::Kind::kNumber:
+        case ConvertOp::Kind::kNumberOrOddball:
+        case ConvertOp::Kind::kPlainPrimitive:
+          return IsSmiDecision::kUnknown;
+      }
+      UNREACHABLE();
+    }
     case Opcode::kConvertUntaggedToJSPrimitive: {
       using Kind = ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind;
       switch (op.Cast<ConvertUntaggedToJSPrimitiveOp>().kind) {

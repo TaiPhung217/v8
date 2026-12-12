@@ -110,18 +110,10 @@ class V8_EXPORT_PRIVATE JSNativeContextSpecialization final
                               AccessMode access_mode,
                               FeedbackSource const& source,
                               Node* key = nullptr);
-  Reduction ReduceProxyAccess(Node* node, Node* value,
-                              ProxyFeedback const& feedback,
-                              AccessMode access_mode,
-                              FeedbackSource const& source,
-                              Node* key = nullptr);
   Reduction ReduceHomomorphicAccess(
       Node* node, Node* value,
       HomomorphicPropertyAccessFeedback const& feedback, AccessMode access_mode,
       Node* key = nullptr);
-  Reduction ReduceMegaDOMPropertyAccess(
-      Node* node, Node* value, MegaDOMPropertyAccessFeedback const& feedback,
-      FeedbackSource const& source);
   Reduction ReduceGlobalAccess(Node* node, Node* lookup_start_object,
                                Node* receiver, Node* value, NameRef name,
                                AccessMode access_mode, Node* key,

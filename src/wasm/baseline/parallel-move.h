@@ -48,7 +48,7 @@ class ParallelMove {
 
     // Named constructors.
     static RegisterLoad Const(ValueKind kind, int32_t constant) {
-      V8_ASSUME(kind == kI32 || kind == kI64);
+      V8_ASSUME(kind == kI32 || kind == kI64 || kind == kF32 || kind == kF64);
       return {kConstant, kind, constant};
     }
     static RegisterLoad Stack(int32_t offset, ValueKind kind) {
@@ -87,16 +87,19 @@ class ParallelMove {
   }
 
   V8_INLINE void Transfer(const VarState& dst, const VarState& src) {
+    // Most merged slots are identical in both states; skip them with a single
+    // 64-bit comparison.
+    if (V8_LIKELY(dst.IsIdenticalTo(src))) return;
     DCHECK(CompatibleStackSlotTypes(dst.kind(), src.kind()));
     if (dst.is_stack()) {
-      if (V8_UNLIKELY(!(src.is_stack() && src.offset() == dst.offset()))) {
-        TransferToStack(dst.offset(), src);
-      }
-    } else if (dst.is_reg()) {
-      LoadIntoRegister(dst.reg(), src);
+      // Note: dst and src can still both be stack slots at the same offset if
+      // their kinds differ (kRef vs kRefNull), which TransferToStack handles.
+      TransferToStack(dst.offset(), src);
     } else {
-      DCHECK(dst.is_const());
-      DCHECK_EQ(dst.i32_const(), src.i32_const());
+      // Constants only appear in unchanged stack prefixes where dst and src
+      // are identical, so they are already handled by IsIdenticalTo above.
+      DCHECK(dst.is_reg());
+      LoadIntoRegister(dst.reg(), src);
     }
   }
 

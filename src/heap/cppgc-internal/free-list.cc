@@ -5,6 +5,7 @@
 #include "src/heap/cppgc-internal/free-list.h"
 
 #include <algorithm>
+#include <bit>
 
 #include "include/cppgc/internal/logging.h"
 #include "src/base/bits.h"
@@ -17,8 +18,7 @@ namespace internal {
 
 namespace {
 uint32_t BucketIndexForSize(uint32_t size) {
-  return v8::base::bits::WhichPowerOfTwo(
-      v8::base::bits::RoundDownToPowerOfTwo32(size));
+  return v8::base::bits::WhichPowerOfTwo(std::bit_floor(size));
 }
 }  // namespace
 
@@ -103,11 +103,13 @@ std::pair<Address, Address> FreeList::AddReturningUnusedBounds(Block block) {
 
 void FreeList::Append(FreeList&& other) {
   DCHECK_NE(this, &other);
-#if DEBUG
+#if defined(ENABLE_SLOW_DCHECKS)
   const size_t expected_size = Size() + other.Size();
 #endif
   // Newly created entries get added to the head.
   for (size_t index = 0; index < free_list_tails_.size(); ++index) {
+    DCHECK(IsConsistent(index));
+    DCHECK(other.IsConsistent(index));
     Entry* other_tail = other.free_list_tails_[index];
     Entry*& this_head = this->free_list_heads_[index];
     if (other_tail) {
@@ -119,12 +121,13 @@ void FreeList::Append(FreeList&& other) {
       other.free_list_heads_[index] = nullptr;
       other.free_list_tails_[index] = nullptr;
     }
+    DCHECK(IsConsistent(index));
   }
 
   biggest_free_list_index_ =
       std::max(biggest_free_list_index_, other.biggest_free_list_index_);
   other.biggest_free_list_index_ = 0;
-#if DEBUG
+#if defined(ENABLE_SLOW_DCHECKS)
   DCHECK_EQ(expected_size, Size());
 #endif
   DCHECK(other.IsEmpty());

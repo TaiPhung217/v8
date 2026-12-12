@@ -304,5 +304,103 @@ TEST_F(BitVectorTest, MoveAssignLarge) {
   EXPECT_FALSE(a.Contains(134));
 }
 
+TEST_F(BitVectorTest, BoundedAddRemoveAndCopyFrom) {
+  constexpr int kLength = 250;
+  for (int start : {0, 1, 7, 31, 32, 63, 64, 65, 127, 128, 190}) {
+    for (int count : {0, 1, 2, 5, 31, 32, 33, 63, 64, 65, 128, 135}) {
+      if (start + count > kLength) continue;
+
+      BitVector added(kLength, zone());
+      added.Add(start, count);
+      for (int i = 0; i < kLength; ++i) {
+        bool expected = (i >= start && i < start + count);
+        EXPECT_EQ(expected, added.Contains(i));
+      }
+
+      BitVector removed(kLength, zone());
+      removed.AddAll();
+      removed.Remove(start, count);
+      for (int i = 0; i < kLength; ++i) {
+        bool expected = (i < start || i >= start + count);
+        EXPECT_EQ(expected, removed.Contains(i));
+      }
+
+      BitVector src(kLength, zone());
+      for (int i = 0; i < kLength; ++i) {
+        if ((i * 7 + 3) % 5 < 2) src.Add(i);
+      }
+
+      BitVector dst_ones(kLength, zone());
+      dst_ones.AddAll();
+      dst_ones.CopyFrom(src, start, count);
+
+      BitVector dst_zeros(kLength, zone());
+      dst_zeros.CopyFrom(src, start, count);
+
+      for (int i = 0; i < kLength; ++i) {
+        if (i >= start && i < start + count) {
+          EXPECT_EQ(src.Contains(i), dst_ones.Contains(i));
+          EXPECT_EQ(src.Contains(i), dst_zeros.Contains(i));
+        } else {
+          EXPECT_TRUE(dst_ones.Contains(i));
+          EXPECT_FALSE(dst_zeros.Contains(i));
+        }
+      }
+    }
+  }
+}
+
+TEST_F(BitVectorTest, GrowableBitVectorRemove) {
+  GrowableBitVector v;
+  // Removing a value beyond the current length is a no-op.
+  v.Remove(5000);
+  EXPECT_TRUE(v.IsEmpty());
+  v.Add(5, zone());
+  v.Add(5000, zone());
+  v.Remove(5);
+  EXPECT_FALSE(v.Contains(5));
+  EXPECT_TRUE(v.Contains(5000));
+  v.Remove(5000);
+  EXPECT_TRUE(v.IsEmpty());
+}
+
+TEST_F(BitVectorTest, GrowableBitVectorInline) {
+  const size_t allocated = zone()->allocation_size();
+  GrowableBitVector v;
+  v.Add(0, zone());
+  v.Add(BitVector::kDataBits - 1, zone());
+  EXPECT_EQ(BitVector::kDataBits, v.length());
+  EXPECT_TRUE(v.Contains(0));
+  EXPECT_TRUE(v.Contains(BitVector::kDataBits - 1));
+  EXPECT_FALSE(v.Contains(BitVector::kDataBits));
+  // Still inline: nothing allocated in the Zone.
+  EXPECT_EQ(allocated, zone()->allocation_size());
+
+  // Moving an inline vector resets the source to empty inline.
+  GrowableBitVector inline_moved = std::move(v);
+  EXPECT_TRUE(v.IsEmpty());
+  EXPECT_EQ(0, v.length());
+  EXPECT_TRUE(inline_moved.Contains(0));
+  EXPECT_TRUE(inline_moved.Contains(BitVector::kDataBits - 1));
+
+  // Growing out of the inline word preserves existing bits.
+  inline_moved.Add(BitVector::kDataBits, zone());
+  EXPECT_EQ(2 * BitVector::kDataBits, inline_moved.length());
+  inline_moved.Add(300, zone());
+  EXPECT_EQ(512, inline_moved.length());
+  EXPECT_TRUE(inline_moved.Contains(0));
+  EXPECT_TRUE(inline_moved.Contains(BitVector::kDataBits));
+  EXPECT_TRUE(inline_moved.Contains(300));
+
+  // Moving a grown vector leaves it empty without stale pre-growth inline bits.
+  GrowableBitVector grown_moved = std::move(inline_moved);
+  EXPECT_TRUE(inline_moved.IsEmpty());
+  EXPECT_EQ(0, inline_moved.length());
+  EXPECT_TRUE(grown_moved.Contains(0));
+  EXPECT_TRUE(grown_moved.Contains(BitVector::kDataBits - 1));
+  EXPECT_TRUE(grown_moved.Contains(BitVector::kDataBits));
+  EXPECT_TRUE(grown_moved.Contains(300));
+}
+
 }  // namespace internal
 }  // namespace v8

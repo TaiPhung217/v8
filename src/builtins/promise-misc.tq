@@ -48,7 +48,7 @@ macro PromiseHasHandler(promise: JSPromise): bool {
 macro PromiseInit(promise: JSPromise): void {
   promise.reactions_or_result = kZero;
   promise.flags = SmiTag(JSPromiseFlags{
-    status: PromiseState::kPending,
+    status: PromisePromiseState::kPending,
     is_native_resolver_invoked: false,
     has_handler: false,
     is_silent: false,
@@ -68,7 +68,7 @@ macro InnerNewJSPromise(implicit context: Context)(): JSPromise {
   promise.elements = kEmptyFixedArray;
   promise.reactions_or_result = kZero;
   promise.flags = SmiTag(JSPromiseFlags{
-    status: PromiseState::kPending,
+    status: PromisePromiseState::kPending,
     is_native_resolver_invoked: false,
     has_handler: false,
     is_silent: false,
@@ -250,16 +250,21 @@ transitioning macro RunContextPromiseHook(
 
 transitioning macro RunAnyPromiseHookInit(
     implicit context: Context)(promise: JSPromise, parent: Object): void {
-  const promiseHookFlags = PromiseHookFlags();
-  // Fast return if no hooks are set.
-  if (promiseHookFlags == 0) return;
-  @if(V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS) {
-    if (IsContextPromiseHookEnabled(promiseHookFlags)) {
-      RunContextPromiseHookInit(promise, parent);
+  // Use potentially unused variables.
+  const _unusedPromise = promise;
+  const _unusedParent = parent;
+  @if(V8_ENABLE_PROMISE_HOOKS) {
+    const promiseHookFlags = PromiseHookFlags();
+    // Fast return if no hooks are set.
+    if (promiseHookFlags == 0) return;
+    @if(V8_ENABLE_JAVASCRIPT_PROMISE_HOOKS) {
+      if (IsContextPromiseHookEnabled(promiseHookFlags)) {
+        RunContextPromiseHookInit(promise, parent);
+      }
     }
-  }
-  if (IsIsolatePromiseHookEnabled(promiseHookFlags)) {
-    runtime::PromiseHookInit(promise, parent);
+    if (IsIsolatePromiseHookEnabled(promiseHookFlags)) {
+      runtime::PromiseHookInit(promise, parent);
+    }
   }
 }
 
@@ -288,9 +293,9 @@ transitioning macro NewJSPromise(implicit context: Context)(): JSPromise {
 // fields.
 @export
 transitioning macro NewJSPromise(
-    implicit context: Context)(status: constexpr PromiseState,
+    implicit context: Context)(status: constexpr PromisePromiseState,
     result: JSAny): JSPromise {
-  dcheck(status != PromiseState::kPending);
+  dcheck(status != PromisePromiseState::kPending);
 
   const instance = InnerNewJSPromise();
   instance.reactions_or_result = result;
@@ -401,11 +406,10 @@ transitioning macro InvokeThen<F: type>(
     const then =
         *NativeContextSlot(nativeContext, ContextSlot::PROMISE_THEN_INDEX);
     return callFunctor.Call(nativeContext, then, receiver, arg1, arg2);
-  } else
-    deferred {
-      const then = UnsafeCast<JSAny>(GetProperty(receiver, kThenString));
-      return callFunctor.Call(nativeContext, then, receiver, arg1, arg2);
-    }
+  } else deferred {
+    const then = UnsafeCast<JSAny>(GetProperty(receiver, kThenString));
+    return callFunctor.Call(nativeContext, then, receiver, arg1, arg2);
+  }
 }
 
 transitioning macro InvokeThen(

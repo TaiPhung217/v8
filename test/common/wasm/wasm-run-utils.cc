@@ -6,6 +6,7 @@
 
 #include <optional>
 
+#include "src/base/unique-array.h"
 #include "src/codegen/assembler-inl.h"
 #include "src/compiler/pipeline.h"
 #include "src/diagnostics/code-tracer.h"
@@ -17,6 +18,7 @@
 #include "src/wasm/module-compiler.h"
 #include "src/wasm/module-instantiate.h"
 #include "src/wasm/wasm-code-pointer-table-inl.h"
+#include "src/wasm/wasm-debug.h"
 #include "src/wasm/wasm-engine.h"
 #include "src/wasm/wasm-import-wrapper-cache.h"
 #include "src/wasm/wasm-objects-inl.h"
@@ -118,7 +120,7 @@ TestingModuleBuilder::TestingModuleBuilder(
   // constructor, therefore does not have slots for functions that get added
   // later. By disabling dynamic tiering, the tiering budget does not get
   // accessed by generated code.
-  v8_flags.wasm_dynamic_tiering = false;
+  v8_flags.wasm_dynamic_tiering.Set(false);
 
   WasmJs::Install(isolate_);
   module_->untagged_globals_buffer_size = kMaxGlobalsSize;
@@ -154,7 +156,7 @@ TestingModuleBuilder::TestingModuleBuilder(
     std::shared_ptr<wasm::WasmWrapperHandle> wrapper_handle =
         GetWasmImportWrapperCache()->GetCompiled(
             isolate,
-            {kind, sig, static_cast<int>(sig->parameter_count()), kNoSuspend});
+            {kind, sig, resolved.expected_arity(), resolved.suspend()});
 
     ImportedFunctionEntry(trusted_instance_data_, maybe_import_index)
         .SetWasmToWrapper(isolate_, callable, std::move(wrapper_handle),
@@ -163,6 +165,9 @@ TestingModuleBuilder::TestingModuleBuilder(
 }
 
 TestingModuleBuilder::~TestingModuleBuilder() {
+  if (native_module_->HasDebugInfo()) {
+    native_module_->GetDebugInfo()->RemoveIsolate(isolate_);
+  }
   // When the native module dies and is erased from the cache, it is expected to
   // have either valid bytes or no bytes at all.
   native_module_->SetWireBytes({});
@@ -183,14 +188,10 @@ uint8_t* TestingModuleBuilder::AddMemory(uint32_t size, SharedFlag shared,
           ? static_cast<uint32_t>(RoundUp(max_size.value(), kWasmPageSize) /
                                   kWasmPageSize)
           : initial_pages;
-  module_->memories.resize(1);
-  WasmMemory* memory = &module_->memories[0];
-  memory->initial_pages = initial_pages;
-  memory->maximum_pages = maximum_pages;
-  memory->address_type = address_type;
-  UpdateComputedInformation(memory);
 
-  // Create the WasmMemoryObject.
+  // Allocate heap objects before resizing module_->memories so heap
+  // verification sees consistent array lengths if GC triggers during
+  // allocation.
   DirectHandle<WasmMemoryObject> memory_object =
       WasmMemoryObject::New(isolate_, initial_pages, maximum_pages, shared,
                             address_type)
@@ -198,27 +199,41 @@ uint8_t* TestingModuleBuilder::AddMemory(uint32_t size, SharedFlag shared,
   DirectHandle<FixedArray> memory_objects =
       isolate_->factory()->NewFixedArray(1);
   memory_objects->set(0, *memory_object);
-  trusted_instance_data_->set_memory_objects(*memory_objects);
-
-  // Create the memory_bases_and_sizes array.
   DirectHandle<TrustedFixedAddressArray> memory_bases_and_sizes =
       TrustedFixedAddressArray::New(isolate_, 2);
-  uint8_t* mem_start = reinterpret_cast<uint8_t*>(
-      memory_object->backing_store()->buffer_start());
-  memory_bases_and_sizes->set(0, reinterpret_cast<Address>(mem_start));
-  memory_bases_and_sizes->set(1, size);
-  trusted_instance_data_->set_memory_bases_and_sizes(*memory_bases_and_sizes);
+  DirectHandle<ProtectedFixedArray> shared_memory_backing_stores =
+      shared.value() ? isolate_->factory()->NewProtectedFixedArray(1)
+                     : isolate_->factory()->empty_protected_fixed_array();
 
-  mem0_start_ = mem_start;
+  module_->memories.resize(1);
+  WasmMemory* memory = &module_->memories[0];
+  memory->initial_pages = initial_pages;
+  memory->maximum_pages = maximum_pages;
+  memory->address_type = address_type;
+  memory->is_shared = shared;
+  UpdateComputedInformation(memory);
+
+  trusted_instance_data_->set_memory_objects(*memory_objects);
+  trusted_instance_data_->set_memory_bases_and_sizes(*memory_bases_and_sizes);
+  trusted_instance_data_->set_shared_memory_backing_stores(
+      *shared_memory_backing_stores);
+
+  mem0_start_ = reinterpret_cast<uint8_t*>(
+      memory_object->backing_store()->buffer_start());
   mem0_size_ = size;
   CHECK(size == 0 || mem0_start_);
 
+  // Keep memory_bases_and_sizes zero-initialized until UseInInstance populates
+  // shared_memory_backing_stores and calls SetRawMemory, so heap verification
+  // succeeds if GC triggers inside UseInInstance.
   WasmMemoryObject::UseInInstance(isolate_, memory_object,
                                   trusted_instance_data_, 0);
-  // TODO(wasm): Delete the following line when test-run-wasm will use a
-  // multiple of kPageSize as memory size. At the moment, the effect of these
-  // two lines is used to shrink the memory for testing purposes.
-  trusted_instance_data_->SetRawMemory(0, mem0_start_, mem0_size_);
+  if (!shared.value()) {
+    // TODO(wasm): Delete the following line when test-run-wasm will use a
+    // multiple of kPageSize as memory size. At the moment, this is used to
+    // shrink non-shared memory to a sub-page size for testing purposes.
+    trusted_instance_data_->SetRawMemory(0, mem0_start_, mem0_size_);
+  }
   return mem0_start_;
 }
 
@@ -232,25 +247,22 @@ uint32_t TestingModuleBuilder::AddFunction(const FunctionSig* sig,
     module_->type_feedback.well_known_imports.Initialize(kMaxFunctions);
   }
   uint32_t index = static_cast<uint32_t>(module_->functions.size());
-  module_->functions.push_back({sig,                 // sig
-                                index,               // func_index
-                                ModuleTypeIndex{0},  // sig_index
-                                {0, 0},              // code
-                                false,               // imported
-                                false,               // exported
-                                false});             // declared
+  module_->functions.push_back(WasmFunction{
+      .sig = sig,
+      .func_index = index,
+      .sig_index = ModuleTypeIndex{0},
+  });
   if (type == kImport) {
-    DCHECK_EQ(0, module_->num_declared_functions);
+    DCHECK_EQ(0, module_->num_defined_functions);
     ++module_->num_imported_functions;
     module_->functions.back().imported = true;
   } else {
-    ++module_->num_declared_functions;
+    ++module_->num_defined_functions;
   }
   DCHECK_EQ(module_->functions.size(),
-            module_->num_imported_functions + module_->num_declared_functions);
+            module_->num_imported_functions + module_->num_defined_functions);
   if (name) {
-    base::Vector<const uint8_t> name_vec =
-        base::Vector<const uint8_t>::cast(base::CStrVector(name));
+    base::Vector<const uint8_t> name_vec = base::OneByteVector(name);
     module_->lazily_generated_names.AddForTesting(
         index, {AddBytes(name_vec), static_cast<uint32_t>(name_vec.size())});
   }
@@ -385,8 +397,8 @@ uint32_t TestingModuleBuilder::AddBytes(base::Vector<const uint8_t> bytes) {
   // set", e.g. for function names.
   uint32_t bytes_offset = old_size ? old_size : 1;
   size_t new_size = bytes_offset + bytes.size();
-  base::OwnedVector<uint8_t> new_bytes =
-      base::OwnedVector<uint8_t>::New(new_size);
+  base::UniqueArray<uint8_t> new_bytes =
+      base::UniqueArray<uint8_t>::New(new_size);
   if (old_size > 0) {
     memcpy(new_bytes.begin(), old_bytes.begin(), old_size);
   } else {
@@ -404,9 +416,9 @@ uint32_t TestingModuleBuilder::AddException(const FunctionSig* sig) {
   uint32_t index = static_cast<uint32_t>(module_->tags.size());
   module_->tags.emplace_back(sig, AddSignature(sig));
   DirectHandle<WasmExceptionTag> tag = WasmExceptionTag::New(isolate_, index);
-  DirectHandle<TrustedFixedArray> table(trusted_instance_data_->tags_table(),
-                                        isolate_);
-  table = isolate_->factory()->CopyTrustedFixedArrayAndGrow(table, 1);
+  DirectHandle<FixedArray> table(trusted_instance_data_->tags_table(),
+                                 isolate_);
+  table = isolate_->factory()->CopyFixedArrayAndGrow(table, 1);
   trusted_instance_data_->set_tags_table(*table);
   table->set(index, *tag);
   return index;
@@ -462,19 +474,19 @@ DirectHandle<WasmInstanceObject> TestingModuleBuilder::InitInstanceObject() {
   // functions later. Assume 1k of code per function.
   int estimated_code_section_length = kMaxFunctions * 1024;
   // Pretend to have `kMaxFunctions` already when allocating the `NativeModule`.
-  DCHECK_EQ(0, module_->num_declared_functions);
-  module_->num_declared_functions = kMaxFunctions;
+  DCHECK_EQ(0, module_->num_defined_functions);
+  module_->num_defined_functions = kMaxFunctions;
   size_t code_size_estimate =
       wasm::WasmCodeManager::EstimateNativeModuleCodeSize(
           kMaxFunctions, estimated_code_section_length);
   auto native_module = GetWasmEngine()->NewNativeModule(
       isolate_, enabled_features_, WasmDetectedFeatures{}, CompileTimeImports{},
       module_, code_size_estimate);
-  // Reset the declared functions; functions will be added later in the test.
-  module_->num_declared_functions = 0;
-  native_module->SetWireBytes(base::OwnedVector<const uint8_t>());
+  // Reset the defined functions; functions will be added later in the test.
+  module_->num_defined_functions = 0;
+  native_module->SetWireBytes(base::UniqueArray<const uint8_t>());
   native_module->compilation_state()->set_compilation_id(0);
-  constexpr base::Vector<const char> kNoSourceUrl{"", 0};
+  constexpr std::string_view kNoSourceUrl{"", 0};
   DirectHandle<Script> script =
       GetWasmEngine()->GetOrCreateScript(isolate_, native_module, kNoSourceUrl);
 
@@ -492,8 +504,7 @@ DirectHandle<WasmInstanceObject> TestingModuleBuilder::InitInstanceObject() {
   CHECK(trusted_data->has_instance_object());
   DirectHandle<WasmInstanceObject> instance_object(
       trusted_data->instance_object(), isolate_);
-  trusted_data->set_tags_table(
-      *isolate_->factory()->empty_trusted_fixed_array());
+  trusted_data->set_tags_table(ReadOnlyRoots{isolate_}.empty_fixed_array());
   trusted_data->set_untagged_globals_buffer(*globals_buffer);
   DirectHandle<FixedArray> feedback_vector =
       isolate_->factory()->NewFixedArrayWithZeroes(kMaxFunctions);
@@ -527,7 +538,7 @@ void WasmFunctionCompiler::Build(base::Vector<const uint8_t> bytes) {
 
   CompilationEnv env = CompilationEnv::ForModule(native_module);
   auto func_wire_bytes =
-      base::OwnedVector<uint8_t>::NewForOverwrite(function_->code.length());
+      base::UniqueArray<uint8_t>::NewForOverwrite(function_->code.length());
   memcpy(func_wire_bytes.begin(), wire_bytes.begin() + function_->code.offset(),
          func_wire_bytes.size());
 
@@ -537,12 +548,14 @@ void WasmFunctionCompiler::Build(base::Vector<const uint8_t> bytes) {
       native_module->IsInDebugState() ? kForDebugging : kNotForDebugging;
 
   WasmDetectedFeatures unused_detected_features;
+  FunctionBodyHints hints;
   DecodeResult validation_result =
       ValidateFunctionBody(zone_, env.enabled_features, env.module,
-                           &unused_detected_features, func_body);
+                           &unused_detected_features, func_body, &hints);
   if (validation_result.failed()) {
     FATAL("Validation failed: %s", validation_result.error().message().c_str());
   }
+  function_->set_hints(hints);
 
   if (v8_flags.wasm_jitless) return;
 
@@ -561,6 +574,16 @@ void WasmFunctionCompiler::Build(base::Vector<const uint8_t> bytes) {
     result.emplace(unit.ExecuteCompilation(
         &env, native_module->compilation_state()->GetWireBytesStorage().get(),
         native_module->counter_updates(), &unused_detected_features));
+    if (!result->succeeded() &&
+        builder_->execution_tier() == ExecutionTier::kLiftoff &&
+        !v8_flags.liftoff_only) {
+      WasmCompilationUnit turbofan_unit(function_->func_index,
+                                        ExecutionTier::kTurbofan, for_debugging,
+                                        kAlreadyValidated);
+      result.emplace(turbofan_unit.ExecuteCompilation(
+          &env, native_module->compilation_state()->GetWireBytesStorage().get(),
+          native_module->counter_updates(), &unused_detected_features));
+    }
   }
   CHECK(result->succeeded());
   WasmCode* code =

@@ -264,7 +264,7 @@ Node* GraphAssembler::TaggedEqual(Node* left, Node* right) {
 
 Node* GraphAssembler::SmiSub(Node* left, Node* right) {
   if (COMPRESS_POINTERS_BOOL) {
-    return BitcastWord32ToWord64(Int32Sub(left, right));
+    return ChangeUint32ToUint64(Int32Sub(left, right));
   } else {
     return IntSub(left, right);
   }
@@ -338,11 +338,10 @@ Node* JSGraphAssembler::StoreField(FieldAccess const& access, Node* object,
 }
 
 Node* JSGraphAssembler::ClearPendingMessage() {
-  ExternalReference const ref =
-      ExternalReference::address_of_pending_message(isolate());
-  return AddNode(graph()->NewNode(
-      simplified()->StoreMessage(), jsgraph()->ExternalConstant(ref),
-      jsgraph()->TheHoleConstant(), effect(), control()));
+  Node* const pending_message = IsolateField(IsolateFieldId::kPendingMessage);
+  return AddNode(graph()->NewNode(simplified()->StoreMessage(), pending_message,
+                                  jsgraph()->TheHoleConstant(), effect(),
+                                  control()));
 }
 
 #ifdef V8_MAP_PACKING
@@ -707,7 +706,10 @@ class ArrayBufferViewAccessBuilder {
 
       return a
           .MachineSelectIf<UintPtrT>(
-              a.UintPtrLessThanOrEqual(byte_offset, byte_length))
+              a.Word32And(a.UintPtrLessThanOrEqual(
+                              byte_length,
+                              a.UintPtrConstant(JSArrayBuffer::kMaxByteLength)),
+                          a.UintPtrLessThanOrEqual(byte_offset, byte_length)))
           .Then([&]() {
             // length = floor((byte_length - byte_offset) / element_size)
             return a.UintPtrDiv(a.UintPtrSub(byte_length, byte_offset),
@@ -732,7 +734,10 @@ class ArrayBufferViewAccessBuilder {
 
       return a
           .MachineSelectIf<UintPtrT>(
-              a.UintPtrLessThanOrEqual(byte_offset, byte_length))
+              a.Word32And(a.UintPtrLessThanOrEqual(
+                              byte_length,
+                              a.UintPtrConstant(JSArrayBuffer::kMaxByteLength)),
+                          a.UintPtrLessThanOrEqual(byte_offset, byte_length)))
           .Then([&]() {
             // length = floor((byte_length - byte_offset) / element_size)
             return a.UintPtrDiv(a.UintPtrSub(byte_length, byte_offset),
@@ -838,7 +843,10 @@ class ArrayBufferViewAccessBuilder {
 
       return a
           .MachineSelectIf<UintPtrT>(
-              a.UintPtrLessThanOrEqual(byte_offset, byte_length))
+              a.Word32And(a.UintPtrLessThanOrEqual(
+                              byte_length,
+                              a.UintPtrConstant(JSArrayBuffer::kMaxByteLength)),
+                          a.UintPtrLessThanOrEqual(byte_offset, byte_length)))
           .Then([&]() {
             return RoundDownToElementSize(
                 a.UintPtrSub(byte_length, byte_offset));
@@ -862,7 +870,10 @@ class ArrayBufferViewAccessBuilder {
 
       return a
           .MachineSelectIf<UintPtrT>(
-              a.UintPtrLessThanOrEqual(byte_offset, byte_length))
+              a.Word32And(a.UintPtrLessThanOrEqual(
+                              byte_length,
+                              a.UintPtrConstant(JSArrayBuffer::kMaxByteLength)),
+                          a.UintPtrLessThanOrEqual(byte_offset, byte_length)))
           .Then([&]() {
             return RoundDownToElementSize(
                 a.UintPtrSub(byte_length, byte_offset));
@@ -984,7 +995,7 @@ TNode<Word32T> JSGraphAssembler::ArrayBufferDetachedBit(
       LoadField<Word32T>(AccessBuilder::ForJSArrayBufferBitField(), buffer),
       UseInfo::TruncatingWord32());
   return Word32And(bitfield,
-                   Uint32Constant(JSArrayBuffer::WasDetachedBit::kMask));
+                   Uint32Constant(JSArrayBuffer::Bits::WasDetachedBit::kMask));
 }
 
 TNode<Word32T> JSGraphAssembler::ArrayBufferViewDetachedBit(
@@ -1283,7 +1294,7 @@ void GraphAssembler::TailCall(const CallDescriptor* call_descriptor,
 
   // Unlike ConnectUnreachableToEnd, the TailCall node terminates a block; to
   // keep it live, it *must* be connected to End (also in Turboprop schedules).
-  NodeProperties::MergeControlToEnd(graph(), common(), node);
+  MergeControlToEnd(node);
 
   // Setting effect, control to nullptr effectively terminates the current block
   // by disallowing the addition of new nodes until a new label has been bound.
@@ -1308,13 +1319,17 @@ void GraphAssembler::RuntimeAbort(AbortReason reason) {
   DebugBreak();
 }
 
-void GraphAssembler::ConnectUnreachableToEnd() {
-  DCHECK_EQ(effect()->opcode(), IrOpcode::kUnreachable);
-  Node* throw_node = graph()->NewNode(common()->Throw(), effect(), control());
-  NodeProperties::MergeControlToEnd(graph(), common(), throw_node);
+void GraphAssembler::MergeControlToEnd(Node* control) {
+  NodeProperties::MergeControlToEnd(graph(), common(), control);
   if (node_changed_callback_.has_value()) {
     (*node_changed_callback_)(graph()->end());
   }
+}
+
+void GraphAssembler::ConnectUnreachableToEnd() {
+  DCHECK_EQ(effect()->opcode(), IrOpcode::kUnreachable);
+  Node* throw_node = graph()->NewNode(common()->Throw(), effect(), control());
+  MergeControlToEnd(throw_node);
   effect_ = control_ = mcgraph()->Dead();
 }
 

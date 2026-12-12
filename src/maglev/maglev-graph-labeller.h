@@ -5,8 +5,7 @@
 #ifndef V8_MAGLEV_MAGLEV_GRAPH_LABELLER_H_
 #define V8_MAGLEV_MAGLEV_GRAPH_LABELLER_H_
 
-#include <map>
-
+#include "absl/container/flat_hash_map.h"
 #include "src/maglev/maglev-ir.h"
 #include "src/utils/utils.h"
 
@@ -37,26 +36,23 @@ class MaglevGraphLabeller {
       next_node_label_++;
     }
   }
-  void RegisterNode(const NodeBase* node, const Provenance* provenance) {
-    RegisterNode(node, provenance->unit, provenance->bytecode_offset,
-                 provenance->position);
+  void RegisterNode(const NodeBase* node, Provenance provenance) {
+    RegisterNode(node, provenance.unit, provenance.bytecode_offset,
+                 provenance.position);
   }
   void RegisterNode(const NodeBase* node) {
     RegisterNode(node, nullptr, BytecodeOffset::None(),
                  SourcePosition::Unknown());
   }
 
-  int NodeId(const NodeBase* node) { return nodes_[node].label; }
-  const Provenance& GetNodeProvenance(const NodeBase* node) {
-    return nodes_[node].provenance;
+  int NodeId(const NodeBase* node) const {
+    const auto it = nodes_.find(node);
+    return it == nodes_.end() ? -1 : it->second.label;
   }
+  V8_EXPORT_PRIVATE Provenance GetNodeProvenance(const NodeBase* node) const;
 
-  void SetNodeLineNumber(const NodeBase* node, int line_number) {
-    nodes_[node].line_number = line_number;
-  }
-  int GetNodeLineNumber(const NodeBase* node) {
-    return nodes_[node].line_number;
-  }
+  void SetNodeLineNumber(const NodeBase* node, int line_number);
+  int GetNodeLineNumber(const NodeBase* node) const;
 
   int max_node_id() const { return next_node_label_ - 1; }
 
@@ -95,14 +91,16 @@ class MaglevGraphLabeller {
       os << ":" << input.operand();
     }
   }
-  const std::map<const NodeBase*, NodeInfo>& nodes() const { return nodes_; }
+  const absl::flat_hash_map<const NodeBase*, NodeInfo>& nodes() const {
+    return nodes_;
+  }
 
  private:
-  std::map<const NodeBase*, NodeInfo> nodes_;
+  absl::flat_hash_map<const NodeBase*, NodeInfo> nodes_;
   int next_node_label_ = 1;
 };
 
-class MaglevGraphLabellerScope {
+class V8_EXPORT_PRIVATE MaglevGraphLabellerScope {
  public:
   explicit MaglevGraphLabellerScope(MaglevGraphLabeller* graph_labeller);
   ~MaglevGraphLabellerScope();

@@ -55,7 +55,8 @@ v8::AllocationProfile::Allocation SamplingHeapProfiler::ScaleSample(
 
 SamplingHeapProfiler::SamplingHeapProfiler(
     Heap* heap, StringsStorage* names, uint64_t rate, int stack_depth,
-    v8::HeapProfiler::SamplingFlags flags)
+    v8::HeapProfiler::SamplingFlags flags,
+    v8::SampleContextExtractor sample_context_extractor)
     : isolate_(Isolate::FromHeap(heap)),
       heap_(heap),
       allocation_observer_(heap_, static_cast<intptr_t>(rate), this,
@@ -65,7 +66,8 @@ SamplingHeapProfiler::SamplingHeapProfiler(
                     next_node_id()),
       stack_depth_(stack_depth),
       interval_(rate),
-      flags_(flags) {
+      flags_(flags),
+      sample_context_extractor_(sample_context_extractor) {
   CHECK_GT(interval_.load(std::memory_order_relaxed), 0u);
   heap_->AddAllocationObserversToAllSpaces(&allocation_observer_,
                                            &allocation_observer_);
@@ -91,18 +93,25 @@ void SamplingHeapProfiler::SampleObject(Address soon_object, size_t size) {
   DCHECK(obj.is_null() ||
          (IsSmi(*obj) ||
           (V8_EXTERNAL_CODE_SPACE_BOOL &&
-           TrustedHeapLayout::InCodeSpace(heap_object)) ||
-          TrustedHeapLayout::InTrustedSpace(heap_object) || !IsTheHole(*obj)));
+           TrustedHeapLayout::InCodeSpace(isolate_, heap_object)) ||
+          TrustedHeapLayout::InTrustedSpace(isolate_, heap_object) ||
+          !IsTheHole(*obj)));
   auto loc = Local<v8::Value>::FromSlot(obj.location());
 
   // Record the current sampling interval so that this sample is scaled
   // with the exact weight in effect at draw time.
   const uint64_t interval_at_sample =
       interval_.load(std::memory_order_relaxed);
+  void* context = nullptr;
+  if (sample_context_extractor_ != nullptr) {
+    DisallowJavascriptExecutionDebugOnly no_js(isolate_);
+    context =
+        sample_context_extractor_(reinterpret_cast<v8::Isolate*>(isolate_));
+  }
   AllocationNode* node = AddStack();
   node->allocations_[{size, interval_at_sample}]++;
-  auto sample = std::make_unique<Sample>(size, node, loc, this,
-                                         next_sample_id(), interval_at_sample);
+  auto sample = std::make_unique<Sample>(
+      size, node, loc, this, next_sample_id(), interval_at_sample, context);
   sample->global.SetWeak(sample.get(), OnWeakCallback,
                          WeakCallbackType::kParameter);
   samples_.emplace(sample.get(), std::move(sample));
@@ -112,8 +121,8 @@ void SamplingHeapProfiler::OnWeakCallback(
     const WeakCallbackInfo<Sample>& data) {
   Sample* sample = data.GetParameter();
   Heap* heap = reinterpret_cast<Isolate*>(data.GetIsolate())->heap();
-  bool is_minor_gc = Heap::IsYoungGenerationCollector(
-      heap->current_or_last_garbage_collector());
+  bool is_minor_gc =
+      heap->current_or_last_garbage_collector() == GarbageCollector::SCAVENGER;
   bool should_keep_sample =
       is_minor_gc
           ? (sample->profiler->flags_ &
@@ -150,7 +159,12 @@ SamplingHeapProfiler::AllocationNode* SamplingHeapProfiler::FindOrAddChildNode(
       AllocationNode::function_id(script_id, start_position, name);
   AllocationNode* child = parent->FindChildNode(id);
   if (child) {
-    DCHECK_EQ(strcmp(child->name_, name), 0);
+    // For script functions, the inferred debug name may change across bytecode
+    // flushing and SFI reclamation, or synthetic functions (e.g. default class
+    // constructors at offset 0) may share (script_id, start_position) with the
+    // top-level script. Only kNoScriptId nodes are keyed by name pointer.
+    DCHECK_IMPLIES(script_id == v8::UnboundScript::kNoScriptId,
+                   strcmp(child->name_, name) == 0);
     return child;
   }
   auto new_child = std::make_unique<AllocationNode>(
@@ -335,7 +349,7 @@ SamplingHeapProfiler::BuildSamples() const {
     samples.emplace_back(v8::AllocationProfile::Sample{
         sample->owner->id_, sample->size,
         ScaleSample(sample->size, 1, sample->sample_interval).count,
-        sample->sample_id, is_live, sample->sample_interval});
+        sample->sample_id, is_live, sample->sample_interval, sample->context});
   }
   return samples;
 }

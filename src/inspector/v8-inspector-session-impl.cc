@@ -152,6 +152,9 @@ V8InspectorSessionImpl::V8InspectorSessionImpl(
         this, this, agentState(protocol::Schema::Metainfo::domainName)));
     protocol::Schema::Dispatcher::wire(&m_dispatcher, m_schemaAgent.get());
   }
+}
+
+void V8InspectorSessionImpl::restore(StringView savedState) {
   if (savedState.length()) {
     m_runtimeAgent->restore();
     m_debuggerAgent->restore();
@@ -185,18 +188,30 @@ protocol::DictionaryValue* V8InspectorSessionImpl::agentState(
 }
 
 std::unique_ptr<StringBuffer> V8InspectorSessionImpl::serializeForFrontend(
-    std::unique_ptr<protocol::Serializable> message) {
+    std::unique_ptr<protocol::Serializable> message,
+    std::optional<int> callId) {
   std::vector<uint8_t> cbor = message->Serialize();
   DCHECK(CheckCBORMessage(SpanFrom(cbor)).ok());
   if (use_binary_protocol_) return StringBufferFrom(std::move(cbor));
   std::vector<uint8_t> json;
-  CHECK(ConvertCBORToJSON(SpanFrom(cbor), &json).ok());
+  v8_crdtp::Status status = ConvertCBORToJSON(SpanFrom(cbor), &json);
+  if (status.error == v8_crdtp::Error::CBOR_STACK_LIMIT_EXCEEDED &&
+      callId.has_value()) {
+    return serializeForFrontend(
+        v8_crdtp::CreateErrorResponse(
+            callId.value(), v8_crdtp::DispatchResponse::ServerError(
+                                "Failed to convert response to JSON: " +
+                                status.ToASCIIString())),
+        std::nullopt);
+  }
+  CHECK(status.ok());
   return StringBufferFrom(std::move(json));
 }
 
 void V8InspectorSessionImpl::SendProtocolResponse(
     int callId, std::unique_ptr<protocol::Serializable> message) {
-  m_channel->sendResponse(callId, serializeForFrontend(std::move(message)));
+  m_channel->sendResponse(callId,
+                          serializeForFrontend(std::move(message), callId));
 }
 
 void V8InspectorSessionImpl::SendProtocolNotification(
@@ -244,11 +259,17 @@ Response V8InspectorSessionImpl::findInjectedScript(
   return Response::Success();
 }
 
+uint64_t V8InspectorSessionImpl::isolateId() const {
+  return m_clientTrustLevel == V8Inspector::kFullyTrusted
+             ? m_inspector->isolateId()
+             : 0;
+}
+
 Response V8InspectorSessionImpl::findInjectedScript(
     RemoteObjectIdBase* objectId,
     std::shared_ptr<InjectedScript>& injectedScript,
     std::shared_ptr<InspectedContext>* inspectedContext) {
-  if (objectId->isolateId() != m_inspector->isolateId()) {
+  if (objectId->isolateId() != isolateId()) {
     return Response::ServerError("Cannot find context with specified id");
   }
   return findInjectedScript(objectId->contextId(), injectedScript,
@@ -330,10 +351,15 @@ V8InspectorSessionImpl::wrapObject(v8::Local<v8::Context> context,
                      &inspectedContext);
   if (!injectedScript) return nullptr;
   std::unique_ptr<protocol::Runtime::RemoteObject> result;
-  injectedScript->wrapObject(value, groupName,
-                             generatePreview ? WrapOptions({WrapMode::kPreview})
-                                             : WrapOptions({WrapMode::kIdOnly}),
-                             &result);
+  Response response = injectedScript->wrapObject(
+      value, groupName,
+      generatePreview ? WrapOptions({WrapMode::kPreview})
+                      : WrapOptions({WrapMode::kIdOnly}),
+      &result);
+  // Wrapping can fail after the remote object was partially built, e.g. when a
+  // custom formatter terminated execution. Don't return the partial result in
+  // that case, so that callers don't continue to call into V8.
+  if (!response.IsSuccess()) return nullptr;
   return result;
 }
 
@@ -371,8 +397,6 @@ void V8InspectorSessionImpl::reportAllContexts(V8RuntimeAgentImpl* agent) {
 
 void V8InspectorSessionImpl::dispatchProtocolMessage(
     StringView message, StringView associated_data) {
-  v8::Isolate::AllowJavascriptExecutionScope allow_script(
-      m_inspector->isolate());
   KeepSessionAliveScope keepAlive(*this);
 
   using v8_crdtp::span;
@@ -515,7 +539,7 @@ void V8InspectorSessionImpl::resume(bool terminateOnResume) {
   m_debuggerAgent->resume(terminateOnResume);
 }
 
-void V8InspectorSessionImpl::stepOver() { m_debuggerAgent->stepOver({}); }
+void V8InspectorSessionImpl::stepOver() { m_debuggerAgent->stepOver({}, {}); }
 
 std::vector<std::unique_ptr<protocol::Debugger::API::SearchMatch>>
 V8InspectorSessionImpl::searchInTextByLines(StringView text, StringView query,

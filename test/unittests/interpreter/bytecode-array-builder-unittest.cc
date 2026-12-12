@@ -45,7 +45,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
   DeclarationScope scope(zone(), &ast_factory);
 
   Handle<ScopeInfo> scope_info = factory->NewScopeInfo(0);
-  int flags = ScopeInfo::HasContextCellsBit::encode(true);
+  auto flags = ScopeInfo::Flags{}.with_has_context_cells(true);
   scope_info->set_flags(flags, kRelaxedStore);
   scope_info->set_context_local_count(0);
   scope_info->set_parameter_count(0);
@@ -64,6 +64,11 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
   RegisterList pair = BytecodeUtils::NewRegisterList(0, 2);
   RegisterList triple = BytecodeUtils::NewRegisterList(0, 3);
   RegisterList reg_list = BytecodeUtils::NewRegisterList(0, 10);
+
+  // SwitchOnGeneratorState must be the first bytecode in the bytecode array.
+  static_assert(Bytecodes::kSwitchOnGeneratorStateIsFirstBytecode);
+  BytecodeJumpTable* gen_jump_table = builder.AllocateJumpTable(1, 0);
+  builder.SwitchOnGeneratorState(reg, gen_jump_table);
 
   // Emit argument creation operations.
   builder.CreateArguments(CreateArgumentsType::kMappedArguments)
@@ -195,7 +200,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
       .PopContext(reg);
 
   Handle<ScopeInfo> scope_info2 = factory->NewScopeInfo(0);
-  int flags2 = ScopeInfo::HasContextCellsBit::encode(false);
+  auto flags2 = ScopeInfo::Flags{}.with_has_context_cells(false);
   scope_info2->set_flags(flags2, kRelaxedStore);
   scope_info2->set_context_local_count(0);
   scope_info2->set_parameter_count(0);
@@ -217,7 +222,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
       .PopContext(reg);
 
   Handle<ScopeInfo> scope_info3 = factory->NewScopeInfo(0);
-  int flags3 = ScopeInfo::IsHoistedInContextBit::encode(true);
+  auto flags3 = ScopeInfo::Flags{}.with_is_hoisted_in_context(true);
   scope_info3->set_flags(flags3, kRelaxedStore);
   scope_info3->set_context_local_count(0);
   scope_info3->set_parameter_count(0);
@@ -227,7 +232,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
                               scope_info3);
   EXPECT_TRUE(fun_scope3.is_hoisted_in_context());
 
-  int flags4 = ScopeInfo::IsHoistedInContextBit::encode(false);
+  auto flags4 = ScopeInfo::Flags{}.with_is_hoisted_in_context(false);
   scope_info3->set_flags(flags4, kRelaxedStore);
   DeclarationScope fun_scope4(zone(), ScopeType::FUNCTION_SCOPE, &ast_factory,
                               scope_info3);
@@ -247,6 +252,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
       .SetKeyedProperty(reg, reg, strict_keyed_store_slot.ToInt(),
                         LanguageMode::kStrict)
       .DefineNamedOwnProperty(reg, name, define_named_own_slot.ToInt())
+      .DefineNamedOwnPropertyInLiteral(reg, name, define_named_own_slot.ToInt())
       .DefineKeyedOwnProperty(reg, reg, DefineKeyedOwnPropertyFlag::kNoFlags,
                               define_named_own_slot.ToInt())
       .StoreInArrayLiteral(reg, reg, store_array_element_slot.ToInt())
@@ -283,7 +289,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
       .LoadLookupGlobalSlot(name, TypeofMode::kInside, 1, 0);
 
   // Emit closure operations.
-  builder.CreateClosure(0, 1, static_cast<int>(AllocationType::kYoung));
+  builder.CreateClosure(0, 1, CreateClosureFlags::Encode(false));
 
   // Emit create context operation.
   builder.CreateBlockContext(&scope);
@@ -365,11 +371,11 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
                                  kFeedbackIsEmbedded);
 
   // Emit unary and count operator invocations.
-  builder.UnaryOperation(Token::kInc, kFeedbackIsEmbedded)
-      .UnaryOperation(Token::kDec, kFeedbackIsEmbedded)
-      .UnaryOperation(Token::kAdd, 1)
-      .UnaryOperation(Token::kSub, kFeedbackIsEmbedded)
-      .UnaryOperation(Token::kBitNot, kFeedbackIsEmbedded);
+  builder.UnaryOperation(Token::kInc)
+      .UnaryOperation(Token::kDec)
+      .UnaryOperation(Token::kAdd)
+      .UnaryOperation(Token::kSub)
+      .UnaryOperation(Token::kBitNot);
 
   // Emit unary operator invocations.
   builder.LogicalNot(ToBooleanMode::kConvertToBoolean)
@@ -400,7 +406,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
       .CompareNull();
 
   // Emit conversion operator invocations.
-  builder.ToNumber(1).ToNumeric(1).ToObject(reg).ToName().ToString().ToBoolean(
+  builder.ToNumber().ToNumeric().ToObject(reg).ToName().ToString().ToBoolean(
       ToBooleanMode::kConvertToBoolean);
 
   // Emit GetSuperConstructor.
@@ -519,7 +525,7 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
                        LookupHoistingMode::kNormal);
 
   // CreateClosureWide
-  builder.CreateClosure(1000, 321, static_cast<int>(AllocationType::kYoung));
+  builder.CreateClosure(1000, 321, CreateClosureFlags::Encode(false));
 
   // Emit wide variant of literal creation operations.
   builder
@@ -547,10 +553,9 @@ TEST_F(BytecodeArrayBuilderTest, AllBytecodesGenerated) {
     builder.JumpIfTrue(ToBooleanMode::kAlreadyBoolean, &after_suspend)
         .SuspendGenerator(reg, reg_list, 0)
         .Bind(&after_suspend)
+        .Bind(gen_jump_table, 0)
         .ResumeGenerator(reg, reg_list);
   }
-  BytecodeJumpTable* gen_jump_table = builder.AllocateJumpTable(1, 0);
-  builder.SwitchOnGeneratorState(reg, gen_jump_table).Bind(gen_jump_table, 0);
 
   // Intrinsics handled by the interpreter.
   builder.CallRuntime(Runtime::kInlineAsyncFunctionReject, reg_list);

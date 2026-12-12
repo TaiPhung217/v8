@@ -11,10 +11,10 @@
 
 #include <compare>
 #include <iosfwd>
+#include <span>
 #include <string>
 
 #include "src/base/logging.h"
-#include "src/base/small-vector.h"
 #include "src/common/globals.h"
 // The feature flags are declared in their own header.
 #include "src/flags/feature-flags.h"
@@ -96,7 +96,6 @@ class WasmEnabledFeatures : public base::EnumSet<WasmEnabledFeature> {
 #undef LIST_FEATURE
   }
   static inline constexpr WasmEnabledFeatures None() { return {}; }
-  static inline constexpr WasmEnabledFeatures ForAsmjs() { return {}; }
   // Retuns optional features that are enabled by flags, plus features that are
   // not enabled by a flag and are always on.
   static V8_EXPORT_PRIVATE WasmEnabledFeatures FromFlags();
@@ -126,7 +125,62 @@ class WasmDetectedFeatures
   }
   FOREACH_WASM_FEATURE(DECL_FEATURE_GETTER)
 #undef DECL_FEATURE_GETTER
+
+  // The fixed set of features that are permitted to be used together with
+  // legacy exception handling (`legacy_eh`): `legacy_eh` itself,
+  // `custom_descriptors` (temporary exception only expected to last until OT
+  // users have switched to standard EH; will be removed before
+  // `custom_descriptors` ships), and the already-shipped legacy-compatible
+  // features. `exnref` and all other experimental, pre-staged, staged, and
+  // future shipped features are disallowed alongside `legacy_eh` (do not add
+  // newly shipped features here when removing their flag).
+  static constexpr WasmDetectedFeatures LegacyEHCompatibleFeatures() {
+    return WasmDetectedFeatures({
+        WasmDetectedFeature::legacy_eh,
+        WasmDetectedFeature::custom_descriptors,
+        WasmDetectedFeature::shared_memory,
+        WasmDetectedFeature::reftypes,
+        WasmDetectedFeature::simd,
+        WasmDetectedFeature::threads,
+        WasmDetectedFeature::return_call,
+        WasmDetectedFeature::extended_const,
+        WasmDetectedFeature::relaxed_simd,
+        WasmDetectedFeature::gc,
+        WasmDetectedFeature::imported_strings,
+        WasmDetectedFeature::typed_funcref,
+        WasmDetectedFeature::multi_memory,
+        WasmDetectedFeature::multi_value,
+        WasmDetectedFeature::memory64,
+        WasmDetectedFeature::bulk_memory,
+        WasmDetectedFeature::mutable_globals,
+        WasmDetectedFeature::non_trapping_float_to_int,
+        WasmDetectedFeature::sign_extension_ops,
+        WasmDetectedFeature::jspi,
+        WasmDetectedFeature::branch_hinting,
+        WasmDetectedFeature::gc_allocation,
+    });
+  }
+
+  // Returns the subset of features in {this} that are incompatible with
+  // `legacy_eh`. Empty if `legacy_eh` is not detected or all detected features
+  // are compatible with `legacy_eh`.
+  constexpr WasmDetectedFeatures LegacyEHIncompatibleFeatures() const {
+    if (!has_legacy_eh()) return {};
+    return *this - LegacyEHCompatibleFeatures();
+  }
 };
+
+// Verify that `exnref` and all flag-gated Wasm features (except `legacy_eh`
+// and the temporary `custom_descriptors` exception) are disallowed with
+// `legacy_eh`.
+static_assert(!WasmDetectedFeatures::LegacyEHCompatibleFeatures().has_exnref());
+#define ASSERT_NOT_LEGACY_EH_COMPATIBLE(feat, ...)                            \
+  static_assert(                                                              \
+      WasmDetectedFeature::feat == WasmDetectedFeature::legacy_eh ||          \
+      WasmDetectedFeature::feat == WasmDetectedFeature::custom_descriptors || \
+      !WasmDetectedFeatures::LegacyEHCompatibleFeatures().has_##feat());
+FOREACH_WASM_FEATURE_FLAG(ASSERT_NOT_LEGACY_EH_COMPATIBLE)
+#undef ASSERT_NOT_LEGACY_EH_COMPATIBLE
 
 inline constexpr const char* name(WasmEnabledFeature feature) {
   switch (feature) {
@@ -164,8 +218,6 @@ enum class CompileTimeImport {
   kTextEncoder,
   kTextDecoder,
   kJsPrototypes,
-  // Not really an import, but needs the same handling as compile-time imports.
-  kDisableDenormalFloats,
 };
 
 inline std::ostream& operator<<(std::ostream& os, CompileTimeImport imp) {
@@ -195,7 +247,7 @@ class CompileTimeImports {
   }
 
   bool empty() const { return bits_.empty(); }
-  bool has_string_constants(base::Vector<const uint8_t> name) const {
+  bool has_string_constants(std::span<const uint8_t> name) const {
     return bits_.contains(CompileTimeImport::kStringConstants) &&
            constants_module_.size() == name.size() &&
            std::equal(name.begin(), name.end(), constants_module_.begin());
@@ -205,7 +257,6 @@ class CompileTimeImports {
   auto operator<=>(const CompileTimeImports& other) const = default;
 
   void Add(CompileTimeImport imp) { bits_.Add(imp); }
-  void Remove(CompileTimeImport imp) { bits_.Remove(imp); }
 
   std::string& constants_module() { return constants_module_; }
   const std::string& constants_module() const { return constants_module_; }

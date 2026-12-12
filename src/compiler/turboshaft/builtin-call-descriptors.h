@@ -201,7 +201,7 @@ struct builtin : CallDescriptorBuilder {
     static constexpr bool kNeedsContext = false;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
     static constexpr OpEffects kEffects =
-        base_effects.CanWriteHeapMemory().CanReadMemory();
+        base_effects.CanDeopt().CanWriteHeapMemory().CanReadMemory();
   };
 
   struct ToNumber : public Descriptor<ToNumber> {
@@ -300,15 +300,20 @@ struct builtin : CallDescriptorBuilder {
     static constexpr auto kFunction = B;
     struct Arguments : ArgumentsBase {
       ARG(V<Object>, table)
-      ARG(V<Smi>, key)
+      ARG(V<Object>, key)
     };
     using returns_t = std::tuple<V<Smi>>;
 
     static constexpr bool kCanTriggerLazyDeopt = false;
     static constexpr bool kNeedsContext = true;
-    static constexpr Operator::Properties kProperties = Operator::kEliminatable;
-    static constexpr OpEffects kEffects =
-        base_effects.AssumesConsistentHeap().CanReadMemory().CanAllocate();
+    static constexpr Operator::Properties kProperties =
+        Operator::kNoThrow | Operator::kNoDeopt;
+    // Looking up a string key can internalize it in place into a ThinString,
+    // which is unobservable if the lookup result is unused.
+    static constexpr OpEffects kEffects = base_effects.AssumesConsistentHeap()
+                                              .CanReadMemory()
+                                              .CanWriteHeapMemoryIfUsed()
+                                              .CanAllocate();
   };
   using FindOrderedHashMapEntry =
       FindOrderedHashEntry<Builtin::kFindOrderedHashMapEntry>;
@@ -1109,7 +1114,7 @@ struct BuiltinCallDescriptor {
       : public Descriptor<WasmAllocateDescriptorStruct> {
     static constexpr auto kFunction = Builtin::kWasmAllocateDescriptorStruct;
     using arguments_t = std::tuple<V<Map>, V<Word32>, V<Object>>;
-    using results_t = std::tuple<V<WasmStruct>>;
+    using results_t = std::tuple<V<WasmDescriptor>>;
 
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = false;
@@ -1140,7 +1145,7 @@ struct BuiltinCallDescriptor {
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = false;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects = base_effects.CanChangeControlFlow();
+    static constexpr OpEffects kEffects = base_effects.CanThrowOrTrap();
   };
 
   struct WasmThrowRef : public Descriptor<WasmThrowRef> {
@@ -1442,18 +1447,6 @@ struct BuiltinCallDescriptor {
         base_effects.CanWriteMemory().CanThrowOrTrap();
   };
 
-  struct WasmTableSet : public Descriptor<WasmTableSet> {
-    static constexpr auto kFunction = Builtin::kWasmTableSet;
-    using arguments_t = std::tuple<V<WordPtr>, V<WordPtr>, V<Object>>;
-    using results_t = std::tuple<V<Object>>;
-
-    static constexpr bool kNeedsFrameState = false;
-    static constexpr bool kNeedsContext = false;
-    static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects =
-        base_effects.CanWriteMemory().CanThrowOrTrap();
-  };
-
   struct WasmTableInit : public Descriptor<WasmTableInit> {
     static constexpr auto kFunction = Builtin::kWasmTableInit;
     using arguments_t =
@@ -1513,8 +1506,12 @@ struct BuiltinCallDescriptor {
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = false;
     static constexpr Operator::Properties kProperties = Operator::kNoProperties;
-    static constexpr OpEffects kEffects =
-        base_effects.CanReadHeapMemory().CanAllocate().CanThrowOrTrap();
+    // Needs CanWriteHeapMemory because array.new_elem can lazily initialize
+    // the instance's element_segments and populate func_refs.
+    static constexpr OpEffects kEffects = base_effects.CanWriteHeapMemory()
+                                              .CanReadHeapMemory()
+                                              .CanAllocate()
+                                              .CanThrowOrTrap();
   };
 
   struct WasmArrayInitSegment : public Descriptor<WasmArrayInitSegment> {
@@ -1554,21 +1551,6 @@ struct BuiltinCallDescriptor {
     static constexpr OpEffects kEffects = base_effects.CanReadMemory()
                                               .CanAllocateWithoutIdentity()
                                               .CanThrowOrTrap();
-  };
-
-  struct WasmStringFromDataSegment
-      : public Descriptor<WasmStringFromDataSegment> {
-    static constexpr auto kFunction = Builtin::kWasmStringFromDataSegment;
-    using arguments_t =
-        std::tuple<V<Word32>, V<Word32>, V<Word32>, V<Smi>, V<Smi>, V<Smi>>;
-    using results_t = std::tuple<V<WasmStringRefNullable>>;
-
-    static constexpr bool kNeedsFrameState = false;
-    static constexpr bool kNeedsContext = false;
-    static constexpr Operator::Properties kProperties = Operator::kNoDeopt;
-    // No "CanReadMemory" because data segments are immutable.
-    static constexpr OpEffects kEffects =
-        base_effects.CanAllocateWithoutIdentity().CanThrowOrTrap();
   };
 
   struct WasmStringConst : public Descriptor<WasmStringConst> {
@@ -1808,8 +1790,13 @@ struct BuiltinCallDescriptor {
 
     static constexpr bool kNeedsFrameState = false;
     static constexpr bool kNeedsContext = false;
-    static constexpr Operator::Properties kProperties = Operator::kEliminatable;
-    static constexpr OpEffects kEffects = base_effects.CanReadMemory();
+    static constexpr Operator::Properties kProperties =
+        Operator::kNoDeopt | Operator::kNoThrow;
+    // Computes and caches the hash in Name::raw_hash_field_. The heap write
+    // must be modeled for load elimination and GVN, but is not observable if
+    // the call is unused, so the operation remains eliminatable.
+    static constexpr OpEffects kEffects =
+        base_effects.CanReadMemory().CanWriteHeapMemoryIfUsed();
   };
 
   struct ThrowDataViewDetachedError
@@ -1938,9 +1925,9 @@ struct BuiltinCallDescriptor {
 
   struct WasmFXSuspend : public Descriptor<WasmFXSuspend> {
     static constexpr auto kFunction = Builtin::kWasmFXSuspend;
+    // Tag index, continuation, and arg buffer.
     using arguments_t =
-        std::tuple<V<WasmExceptionTag>, V<WasmContinuationObject>, V<WordPtr>,
-                   V<Word32>>;
+        std::tuple<V<WordPtr>, V<WasmContinuationObject>, V<WordPtr>>;
     // Arg buffer.
     using results_t = std::tuple<V<WordPtr>>;
 
@@ -1952,9 +1939,10 @@ struct BuiltinCallDescriptor {
 
   struct WasmFXSwitch : public Descriptor<WasmFXSwitch> {
     static constexpr auto kFunction = Builtin::kWasmFXSwitch;
-    using arguments_t =
-        std::tuple<V<WasmExceptionTag>, V<WasmContinuationObject>, V<WordPtr>,
-                   V<WordPtr>, V<Word32>>;
+    // Tag index, continuation, target stack, arg buffer, and canonical sig
+    // index.
+    using arguments_t = std::tuple<V<WordPtr>, V<WasmContinuationObject>,
+                                   V<WordPtr>, V<WordPtr>, V<Word32>>;
     // Arg buffer.
     using results_t = std::tuple<V<WordPtr>>;
 

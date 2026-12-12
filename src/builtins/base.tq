@@ -13,7 +13,6 @@
 #include 'src/objects/elements-kind.h'
 #include 'src/objects/free-space.h'
 #include 'src/objects/hash-seed-wrapper.h'
-#include 'src/objects/js-atomics-synchronization.h'
 #include 'src/objects/js-disposable-stack.h'
 #include 'src/objects/js-function.h'
 #include 'src/objects/js-generator.h'
@@ -21,8 +20,6 @@
 #include 'src/objects/js-promise.h'
 #include 'src/objects/js-regexp-string-iterator.h'
 #include 'src/objects/js-shadow-realm.h'
-#include 'src/objects/js-shared-array.h'
-#include 'src/objects/js-struct.h'
 #include 'src/objects/js-weak-refs.h'
 #include 'src/objects/objects.h'
 #include 'src/objects/source-text-module.h'
@@ -140,9 +137,6 @@ type bool generates 'BoolT' constexpr 'bool';
 type bint generates 'BInt' constexpr 'BInt';
 type string constexpr 'const char*';
 type DispatchHandle generates 'JSDispatchHandleT';
-
-type Simd128 generates 'Simd128T';
-type I8X16 extends Simd128 generates 'I8x16T';
 
 // Represents a std::function which produces the generated TNode type of T.
 // Useful for passing values to and from CSA code that uses LazyNode<T>, which
@@ -301,7 +295,10 @@ type TrustedPointer
 type TrustedPointer<To : type extends ExposedTrustedObject> extends
     TrustedPointer;
 type ProtectedPointer extends Tagged;
-type ProtectedPointer<To : type extends TrustedObject> extends ProtectedPointer;
+// A protected pointer may also hold a Smi or a weak reference, as
+// ProtectedTaggedMember<UnionOf<...>> does in C++.
+type ProtectedPointer<To : type extends TrustedObject|Smi|
+                      Weak<TrustedObject>> extends ProtectedPointer;
 extern class InstructionStream extends TrustedObject;
 type BuiltinPtr extends Smi generates 'BuiltinPtr';
 
@@ -311,8 +308,6 @@ type Numeric = Number|BigInt;
 extern class TransitionArray extends WeakFixedArray;
 
 type InstanceType extends uint16 constexpr 'InstanceType';
-
-type NoSharedNameSentinel extends Smi;
 
 // Specialized types. The following three type definitions don't correspond to
 // actual C++ classes, but have Is... methods that check additional constraints.
@@ -345,11 +340,8 @@ extern enum CallFeedbackContent extends int32 { kTarget, kReceiver }
 extern enum UnicodeEncoding { UTF16, UTF32 }
 
 // Promise constants
-extern enum PromiseState extends int31 constexpr 'Promise::PromiseState' {
-  kPending,
-  kFulfilled,
-  kRejected
-}
+extern enum PromisePromiseState extends int31
+    constexpr 'Promise::PromiseState' { kPending, kFulfilled, kRejected }
 
 const kTaggedSize: constexpr int31 generates 'kTaggedSize';
 const kDoubleSize: constexpr int31 generates 'kDoubleSize';
@@ -416,7 +408,7 @@ extern enum AllocationFlag extends int32
     constexpr 'CodeStubAssembler::AllocationFlag' {
   kNone,
   kDoubleAlignment,
-  kPretenured
+  kOld
 }
 
 extern enum SlackTrackingMode
@@ -488,7 +480,7 @@ extern enum MessageTemplate {
   kPromiseNonCallable,
   kPromiseNewTargetUndefined,
   kResolverNotAFunction,
-  kTooManyElementsInPromiseCombinator,
+  kTooManyElements,
   kToRadixFormatRange,
   kCalledOnNonObject,
   kRegExpGlobalInvokedOnNonGlobal,
@@ -536,6 +528,8 @@ extern enum MessageTemplate {
   kPropertyDescObject,
   kMustBePositive,
   kArgumentIsNotUndefinedOrInteger,
+  kMustBeInteger,
+  kIteratorChunkOrWindowSizeRange,
   kIteratorReduceNoInitial,
   kSizeIsNaN,
   kArgumentIsNonObject,
@@ -547,6 +541,7 @@ extern enum MessageTemplate {
   kStrictReadOnlyProperty,
   kInvalidUsingInForInLoop,
   kIllegalInvocation,
+  kInvalidIteratorWindowsMode,
   kInvalidIteratorZipMode,
   kIteratorZipStrictMismatch,
   ...
@@ -603,11 +598,8 @@ extern enum PrimitiveType { kString, kBoolean, kSymbol, kNumber }
 
 const kNameDictionaryInitialCapacity:
     constexpr int32 generates 'NameDictionary::kInitialCapacity';
-const kSwissNameDictionaryInitialCapacity:
-    constexpr int32 generates 'SwissNameDictionary::kInitialCapacity';
-
-const kWasmArrayHeaderSize:
-    constexpr int32 generates 'WasmArray::kHeaderSize';
+const kNameDictionaryMaxRegularCapacity:
+    constexpr int32 generates 'NameDictionary::kMaxRegularCapacity';
 
 const kHeapObjectHeaderSize: constexpr int32 generates 'sizeof(HeapObject)';
 
@@ -752,9 +744,6 @@ extern macro PrintErr(Object): void;
 extern macro Comment(constexpr string): void;
 extern macro DebugBreak(): void;
 extern macro PrintStringSimple(String): void;
-
-extern macro SetSupportsDynamicParameterCount(
-    JSFunction, DispatchHandle): void;
 
 // ES6 7.1.4 ToInteger ( argument )
 transitioning macro ToIntegerImpl(
@@ -905,13 +894,9 @@ extern macro CodeStubAssembler::AllocateNameDictionary(
     intptr, constexpr AllocationFlag): NameDictionary;
 extern macro CodeStubAssembler::AllocateOrderedNameDictionary(constexpr int32):
     OrderedNameDictionary;
-extern macro CodeStubAssembler::AllocateSwissNameDictionary(constexpr int32):
-    SwissNameDictionary;
 
 extern macro CodeStubAssembler::AddToDictionary(
     NameDictionary, Name, Object): void labels Bailout;
-extern macro CodeStubAssembler::AddToDictionary(
-    SwissNameDictionary, Name, Object): void labels Bailout;
 
 extern macro AllocateOrderedHashSet(): OrderedHashSet;
 extern macro AllocateOrderedHashMap(): OrderedHashMap;
@@ -1341,7 +1326,7 @@ operator '+' macro StringAdd(
 }
 
 operator '==' macro PromiseStateEquals(
-    s1: PromiseState, s2: PromiseState): bool {
+    s1: PromisePromiseState, s2: PromisePromiseState): bool {
   return Word32Equal(s1, s2);
 }
 
@@ -2270,15 +2255,11 @@ extern operator '[]' macro LoadWeakFixedArrayElement(
 extern operator '[]' macro LoadUint8Ptr(RawPtr<uint8>, intptr): uint8;
 extern operator '[]' macro LoadUint64Ptr(RawPtr<uint64>, intptr): uint64;
 
-extern enum HashFieldType extends uint32 constexpr 'Name::HashFieldType' {
-  kHash,
-  kIntegerIndex,
-  kForwardingIndex,
-  kEmpty
-}
+extern enum NameHashFieldType extends uint32
+    constexpr 'Name::HashFieldType' { kHash, kIntegerIndex, kEmpty }
 
 operator '==' macro HashFieldTypeEquals(
-    s1: HashFieldType, s2: HashFieldType): bool {
+    s1: NameHashFieldType, s2: NameHashFieldType): bool {
   return Word32Equal(s1, s2);
 }
 
@@ -2287,11 +2268,6 @@ const kNoHashSentinel:
 extern macro LoadNameHashAssumeComputed(Name): uint32;
 
 extern transitioning builtin ToName(implicit context: Context)(JSAny): AnyName;
-
-extern macro LoadSimd128(intptr): Simd128;
-extern macro I8x16BitMask(I8X16): int32;
-extern macro I8x16Eq(I8X16, I8X16): I8X16;
-extern macro I8x16Splat(int32): I8X16;
 
 extern enum TypedArrayAccessMode extends int31 { kRead, kWrite }
 

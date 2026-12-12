@@ -255,6 +255,11 @@ class V8_EXPORT_PRIVATE RegExpMacroAssemblerARM64
   // Register holding pointer to the current code object.
   static constexpr Register code_pointer() { return x20; }
 
+  // Register holding the address of the regexp stack's thread-local block,
+  // from which the stack limit, memory top and saved stack pointer are
+  // loaded at Stack::k*Offset.
+  static constexpr Register regexp_stack() { return x19; }
+
   // Register holding the value used for clearing capture registers.
   static constexpr Register string_start_minus_one() { return w24; }
   // The top 32 bit of this register is used to store this value
@@ -283,7 +288,13 @@ class V8_EXPORT_PRIVATE RegExpMacroAssemblerARM64
   void TestBitAndBranchOrBacktrack(Register reg, int bit, bool jump_if_set,
                                    Label* to);
 
+  // Sets dst to the index of the lowest set bit in src (64 for zero).
+  void CountTrailingZeros(Register dst, Register src);
+
   inline void CallIf(Label* to, Condition condition);
+
+  // Sets dst to this code's InstructionStream object.
+  void LoadCodeObject(Register dst);
 
   // Save and restore the link register on the stack in a way that
   // is GC-safe.
@@ -337,7 +348,7 @@ class V8_EXPORT_PRIVATE RegExpMacroAssemblerARM64
   inline Register GetCachedRegister(int register_index);
 
   void LoadRegExpStackPointerFromMemory(Register dst);
-  void StoreRegExpStackPointerToMemory(Register src, Register scratch);
+  void StoreRegExpStackPointerToMemory(Register src);
   void PushRegExpBasePointer(Register stack_pointer, Register scratch);
   void PopRegExpBasePointer(Register stack_pointer_out, Register scratch);
 
@@ -345,6 +356,8 @@ class V8_EXPORT_PRIVATE RegExpMacroAssemblerARM64
       int cp_offset, int advance_by, Handle<ByteArray> nibble_table_handle,
       int bounds_check_offset, Label* scalar_fallback,
       base::FunctionRef<void(Register, Register)> on_match);
+
+  void PatchBacktrackFixups(Label* label);
 
   Isolate* isolate() const { return masm_->isolate(); }
 
@@ -367,6 +380,12 @@ class V8_EXPORT_PRIVATE RegExpMacroAssemblerARM64
   Label check_preempt_label_;
   Label stack_overflow_label_;
   Label fallback_label_;
+
+  // PushBacktrack reserves a movz/movk pair for an unbound label's offset.
+  static constexpr int kBacktrackFixupInstructions = 2;
+  // Buffer offsets of the reserved pairs, by label. BindJumpTarget patches
+  // them at once because some labels live on the stack and die after binding.
+  ZoneMultimap<Label*, int> backtrack_fixups_;
 };
 
 }  // namespace regexp

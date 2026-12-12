@@ -28,21 +28,18 @@ namespace internal {
   HR(gc_finalize_sweep, V8.GCFinalizeMC.Sweep, 0, 10000, 101)                  \
   HR(gc_scavenger_scavenge_main, V8.GCScavenger.ScavengeMain, 0, 10000, 101)   \
   HR(gc_scavenger_scavenge_roots, V8.GCScavenger.ScavengeRoots, 0, 10000, 101) \
-  /* Asm/Wasm. */                                                              \
-  HR(wasm_functions_per_asm_module, V8.WasmFunctionsPerModule.asm, 1, 1000000, \
+  /* Wasm. */                                                                  \
+  HR(wasm_functions_per_module, V8.WasmFunctionsPerModule.wasm, 1, 1000000,    \
      51)                                                                       \
-  HR(wasm_functions_per_wasm_module, V8.WasmFunctionsPerModule.wasm, 1,        \
-     1000000, 51)                                                              \
   HR(array_buffer_big_allocations, V8.ArrayBufferLargeAllocations, 0, 4096,    \
      13)                                                                       \
   HR(array_buffer_new_size_failures, V8.ArrayBufferNewSizeFailures, 0, 4096,   \
      13)                                                                       \
-  HR(wasm_wasm_huge_function_size_bytes, V8.WasmHugeFunctionSizeBytes.wasm,    \
+  HR(wasm_huge_function_size_bytes, V8.WasmHugeFunctionSizeBytes.wasm,         \
      100 * KB, GB, 51)                                                         \
-  HR(wasm_wasm_module_size_bytes, V8.WasmModuleSizeBytes.wasm, 1, GB, 51)      \
+  HR(wasm_module_size_bytes, V8.WasmModuleSizeBytes.wasm, 1, GB, 51)           \
   HR(wasm_compile_huge_function_peak_memory_bytes,                             \
      V8.WasmCompileHugeFunctionPeakMemoryBytes, 1, GB, 51)                     \
-  HR(asm_module_size_bytes, V8.AsmModuleSizeBytes, 1, GB, 51)                  \
   HR(compile_script_cache_behaviour, V8.CompileScript.CacheBehaviour, 0, 22,   \
      23)                                                                       \
   HR(wasm_memory_allocation_result, V8.WasmMemoryAllocationResult, 0, 3, 4)    \
@@ -127,8 +124,6 @@ namespace internal {
   HT(gc_incremental_marking, V8.GCIncrementalMarking, 10000, MILLISECOND)     \
   HT(gc_incremental_marking_start, V8.GCIncrementalMarkingStart, 10000,       \
      MILLISECOND)                                                             \
-  HT(gc_minor_incremental_marking_start, V8.GCMinorIncrementalMarkingStart,   \
-     10000, MILLISECOND)                                                      \
   HT(gc_low_memory_notification, V8.GCLowMemoryNotification, 10000,           \
      MILLISECOND)                                                             \
   /* Compilation times. */                                                    \
@@ -139,6 +134,18 @@ namespace internal {
   /* Serialization as part of compilation (code caching). */                  \
   HT(compile_serialize, V8.CompileSerializeMicroSeconds, 100000, MICROSECOND) \
   HT(compile_deserialize, V8.CompileDeserializeMicroSeconds, 1000000,         \
+     MICROSECOND)                                                             \
+  HT(compile_deserialize_module, V8.CompileDeserializeMicroSeconds.Module,    \
+     1000000, MICROSECOND)                                                    \
+  HT(compile_deserialize_classic, V8.CompileDeserializeMicroSeconds.Classic,  \
+     1000000, MICROSECOND)                                                    \
+  HT(compile_deserialize_main_thread,                                         \
+     V8.CompileDeserializeMicroSeconds.MainThread, 1000000, MICROSECOND)      \
+  HT(compile_deserialize_main_thread_module,                                  \
+     V8.CompileDeserializeMicroSeconds.MainThread.Module, 1000000,            \
+     MICROSECOND)                                                             \
+  HT(compile_deserialize_main_thread_classic,                                 \
+     V8.CompileDeserializeMicroSeconds.MainThread.Classic, 1000000,           \
      MICROSECOND)                                                             \
   /* Snapshot. */                                                             \
   HT(snapshot_decompress, V8.SnapshotDecompressMicroSeconds, 1000000,         \
@@ -151,7 +158,17 @@ namespace internal {
      1000000, MICROSECOND)                                                    \
   /* ... and also see compile_deserialize above. */                           \
   /* Total compilation time incl. caching/parsing. */                         \
-  HT(compile_script, V8.CompileScriptMicroSeconds, 1000000, MICROSECOND)
+  HT(compile_script, V8.CompileScriptMicroSeconds, 1000000, MICROSECOND)      \
+  HT(compile_script_module, V8.CompileScriptMicroSeconds.Module, 1000000,     \
+     MICROSECOND)                                                             \
+  HT(compile_script_classic, V8.CompileScriptMicroSeconds.Classic, 1000000,   \
+     MICROSECOND)                                                             \
+  HT(compile_script_main_thread, V8.CompileScriptMicroSeconds.MainThread,     \
+     1000000, MICROSECOND)                                                    \
+  HT(compile_script_main_thread_module,                                       \
+     V8.CompileScriptMicroSeconds.MainThread.Module, 1000000, MICROSECOND)    \
+  HT(compile_script_main_thread_classic,                                      \
+     V8.CompileScriptMicroSeconds.MainThread.Classic, 1000000, MICROSECOND)
 
 #define NESTED_TIMED_HISTOGRAM_LIST_SLOW(HT)                                \
   /* Total V8 time (including JS and runtime calls, exluding callbacks). */ \
@@ -259,8 +276,6 @@ namespace internal {
   HT(turbofan_osr_total_time,                                                  \
      V8.TurboFanOptimizeForOnStackReplacementTotalTime, 10000000, MICROSECOND) \
   /* Wasm timers. */                                                           \
-  HT(wasm_compile_asm_module_time, V8.WasmCompileModuleMicroSeconds.asm,       \
-     10000000, MICROSECOND)                                                    \
   HT(wasm_compile_wasm_module_time, V8.WasmCompileModuleMicroSeconds.wasm,     \
      10000000, MICROSECOND)                                                    \
   HT(wasm_async_compile_wasm_module_time,                                      \
@@ -269,22 +284,14 @@ namespace internal {
      V8.WasmCompileModuleStreamingMicroSeconds, 100000000, MICROSECOND)        \
   HT(wasm_streaming_finish_wasm_module_time,                                   \
      V8.WasmFinishModuleStreamingMicroSeconds, 100000000, MICROSECOND)         \
-  HT(wasm_deserialization_time, V8.WasmDeserializationTimeMilliSeconds, 10000, \
-     MILLISECOND)                                                              \
-  HT(wasm_compile_asm_function_time, V8.WasmCompileFunctionMicroSeconds.asm,   \
-     1000000, MICROSECOND)                                                     \
   HT(wasm_compile_wasm_function_time, V8.WasmCompileFunctionMicroSeconds.wasm, \
      1000000, MICROSECOND)                                                     \
   HT(wasm_compile_huge_function_time, V8.WasmCompileHugeFunctionMilliSeconds,  \
      100000, MILLISECOND)                                                      \
   HT(wasm_instantiate_wasm_module_time,                                        \
      V8.WasmInstantiateModuleMicroSeconds.wasm, 10000000, MICROSECOND)         \
-  HT(wasm_instantiate_asm_module_time,                                         \
-     V8.WasmInstantiateModuleMicroSeconds.asm, 10000000, MICROSECOND)          \
   HT(wasm_lazy_compile_time, V8.WasmLazyCompileTimeMicroSeconds, 100000000,    \
      MICROSECOND)                                                              \
-  HT(wasm_compile_after_deserialize,                                           \
-     V8.WasmCompileAfterDeserializeMilliSeconds, 1000000, MILLISECOND)         \
   /* Total compilation time incl. caching/parsing for various cache states. */ \
   HT(compile_script_with_produce_cache,                                        \
      V8.CompileScriptMicroSeconds.ProduceCache, 1000000, MICROSECOND)          \
@@ -307,11 +314,23 @@ namespace internal {
      V8.CompileScriptMicroSeconds.StreamingFinalization, 1000000, MICROSECOND) \
   HT(compile_script_on_background,                                             \
      V8.CompileScriptMicroSeconds.BackgroundThread, 1000000, MICROSECOND)      \
+  HT(compile_script_on_background_module,                                      \
+     V8.CompileScriptMicroSeconds.BackgroundThread.Module, 1000000,            \
+     MICROSECOND)                                                              \
+  HT(compile_script_on_background_classic,                                     \
+     V8.CompileScriptMicroSeconds.BackgroundThread.Classic, 1000000,           \
+     MICROSECOND)                                                              \
   HT(compile_function_on_background,                                           \
      V8.CompileFunctionMicroSeconds.BackgroundThread, 1000000, MICROSECOND)    \
   HT(deserialize_script_on_background,                                         \
      V8.CompileScriptMicroSeconds.ConsumeCache.BackgroundThread, 1000000,      \
-     MICROSECOND)
+     MICROSECOND)                                                              \
+  HT(deserialize_script_on_background_module,                                  \
+     V8.CompileScriptMicroSeconds.ConsumeCache.BackgroundThread.Module,        \
+     1000000, MICROSECOND)                                                     \
+  HT(deserialize_script_on_background_classic,                                 \
+     V8.CompileScriptMicroSeconds.ConsumeCache.BackgroundThread.Classic,       \
+     1000000, MICROSECOND)
 
 #define AGGREGATABLE_HISTOGRAM_TIMER_LIST(AHT) \
   AHT(compile_lazy, V8.CompileLazyMicroSeconds)

@@ -91,12 +91,13 @@ Handle<JSArray> Factory::NewJSArrayWithElements(
     DirectHandle<FixedArrayBase> elements, ElementsKind elements_kind,
     AllocationType allocation) {
   return NewJSArrayWithElements(elements, elements_kind,
-                                elements->ulength().value(), allocation);
+                                elements->length().value(), allocation);
 }
 
 Handle<JSObject> Factory::NewFastOrSlowJSObjectFromMap(
     DirectHandle<Map> map, int number_of_slow_properties,
-    AllocationType allocation, DirectHandle<AllocationSite> allocation_site,
+    AllocationType allocation,
+    MaybeDirectHandle<AllocationSite> allocation_site,
     NewJSObjectType new_js_object_type) {
   auto js_object =
       map->is_dictionary_map()
@@ -108,8 +109,7 @@ Handle<JSObject> Factory::NewFastOrSlowJSObjectFromMap(
 }
 
 Handle<JSObject> Factory::NewFastOrSlowJSObjectFromMap(DirectHandle<Map> map) {
-  return NewFastOrSlowJSObjectFromMap(map,
-                                      PropertyDictionary::kInitialCapacity);
+  return NewFastOrSlowJSObjectFromMap(map, NameDictionary::kInitialCapacity);
 }
 
 template <ExternalPointerTag tag>

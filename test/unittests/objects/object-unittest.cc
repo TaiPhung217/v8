@@ -9,7 +9,9 @@
 #include "src/api/api-inl.h"
 #include "src/codegen/compiler.h"
 #include "src/objects/contexts.h"
+#include "src/objects/field-index-inl.h"
 #include "src/objects/hash-table-inl.h"
+#include "src/objects/js-data-object-builder-inl.h"
 #include "src/objects/objects-inl.h"
 #include "src/objects/objects.h"
 #include "src/objects/string-set.h"
@@ -212,7 +214,7 @@ TEST_F(TestWithNativeContext, EmptyFunctionScopeInfo) {
   DirectHandle<ScopeInfo> empty_function_scope_info(
       isolate()->empty_function()->shared()->scope_info(), i_isolate());
 
-  EXPECT_EQ(scope_info->Flags(), empty_function_scope_info->Flags());
+  EXPECT_EQ(scope_info->flags(), empty_function_scope_info->flags());
   EXPECT_EQ(scope_info->ParameterCount(),
             empty_function_scope_info->ParameterCount());
   EXPECT_EQ(scope_info->ContextLocalCount(),
@@ -224,8 +226,9 @@ TEST_F(TestWithNativeContext, CanOnlyAccessFixedFormalParameters) {
     DirectHandle<JSFunction> function = RunJS<JSFunction>(f);
     DirectHandle<ScopeInfo> scope_info(function->shared()->scope_info(),
                                        i_isolate());
-    auto flags = scope_info->Flags();
-    EXPECT_EQ(allocates, ScopeInfo::AllocatesArgumentsBit::decode(flags));
+    auto flags = scope_info->flags();
+    EXPECT_EQ(allocates,
+              ScopeInfo::Flags::AllocatesArgumentsBit::decode(flags));
     EXPECT_EQ(only_fixed, scope_info->CanOnlyAccessFixedFormalParameters());
   };
   run("(function(){})", false, false);
@@ -286,7 +289,7 @@ static void CheckObject(Isolate* isolate, DirectHandle<Object> obj,
   DirectHandle<String> print_string = String::Flatten(
       isolate,
       indirect_handle(Object::NoSideEffectsToString(isolate, obj), isolate));
-  CHECK(print_string->IsOneByteEqualTo(base::CStrVector(string)));
+  CHECK(print_string->IsOneByteEqualTo(string));
 }
 
 static void CheckSmi(Isolate* isolate, int value, const char* string) {
@@ -562,6 +565,26 @@ TEST_F(ObjectTest, ObjectMethodsThatTruncateMinusZero) {
   CHECK(IsZero(*result));
 }
 
+TEST_F(ObjectTest, ToUint32) {
+  Factory* factory = i_isolate()->factory();
+
+  DirectHandle<Object> pos_smi(Smi::FromInt(42), i_isolate());
+  DirectHandle<Number> pos_res =
+      Object::ToUint32(i_isolate(), pos_smi).ToHandleChecked();
+  EXPECT_TRUE(IsSmi(*pos_res));
+  EXPECT_EQ(42.0, Object::NumberValue(*pos_res));
+
+  DirectHandle<Object> neg_smi(Smi::FromInt(-37), i_isolate());
+  DirectHandle<Number> neg_res =
+      Object::ToUint32(i_isolate(), neg_smi).ToHandleChecked();
+  EXPECT_EQ(4294967259.0, Object::NumberValue(*neg_res));
+
+  DirectHandle<Object> neg_str = factory->NewStringFromAsciiChecked("-37");
+  DirectHandle<Number> str_res =
+      Object::ToUint32(i_isolate(), neg_str).ToHandleChecked();
+  EXPECT_EQ(4294967259.0, Object::NumberValue(*str_res));
+}
+
 #define TEST_FUNCTION_KIND(Name)                                            \
   TEST_F(ObjectTest, Name) {                                                \
     for (uint32_t i = 0;                                                    \
@@ -735,11 +758,11 @@ bool FunctionKindIsConstructable(FunctionKind kind) {
 }
 TEST_FUNCTION_KIND(IsConstructable)
 
-bool FunctionKindIsStrictFunctionWithoutPrototype(FunctionKind kind) {
+bool FunctionKindIsFunctionWithoutPrototype(FunctionKind kind) {
   return IsArrowFunction(kind) || IsConciseMethod(kind) ||
          IsAccessorFunction(kind);
 }
-TEST_FUNCTION_KIND(IsStrictFunctionWithoutPrototype)
+TEST_FUNCTION_KIND(IsFunctionWithoutPrototype)
 
 #undef TEST_FUNCTION_KIND
 
@@ -749,7 +772,8 @@ TEST_F(ObjectTest, ConstructorInstanceTypes) {
   DirectHandle<NativeContext> context = i_isolate()->native_context();
 
   DisallowGarbageCollection no_gc;
-  for (int i = 0; i < Context::NATIVE_CONTEXT_SLOTS; i++) {
+  for (int i = Context::LAST_EMBEDDER_DATA_INDEX + 1;
+       i < Context::NATIVE_CONTEXT_SLOTS; i++) {
     Tagged<Object> value = context->GetNoCell(i);
     if (!IsJSFunction(value)) continue;
     InstanceType instance_type =
@@ -1008,6 +1032,109 @@ TEST_F(ObjectTest, JSObjectCopy) {
   value1 = Object::GetProperty(i_isolate(), obj, first).ToHandleChecked();
   value2 = Object::GetProperty(i_isolate(), clone, second).ToHandleChecked();
   EXPECT_EQ(*value1, *value2);
+}
+
+TEST_F(ObjectTest, CorrectnessFuzzerSuppressionsFatalNoSecurityImpact) {
+  v8::HandleScope scope(isolate());
+  SaveFlags save_flags;
+  v8_flags.correctness_fuzzer_suppressions.Set(true);
+  EXPECT_DEATH_IF_SUPPORTED(
+      RunJS("1n << (1n << 30n)"),
+      "Fatal error with no security impact:\n# Aborting on invalid BigInt "
+      "length");
+}
+
+TEST_F(ObjectTest, JSDataObjectBuilderTryBuildFastObject) {
+  v8::HandleScope scope(isolate());
+  i::Isolate* ii = i_isolate();
+  Factory* factory = ii->factory();
+
+  // 1. Out-of-object property map (`GetInObjectProperties() < property_count`)
+  // must bail out cleanly.
+  DirectHandle<JSObject> out_of_obj = Cast<JSObject>(v8::Utils::OpenHandle(
+      *RunJS("const out_of_obj = {a: 1}; out_of_obj.b = 2; out_of_obj")));
+  DirectHandle<Map> out_of_obj_map(out_of_obj->map(), ii);
+  CHECK(!out_of_obj_map->is_dictionary_map());
+  CHECK_EQ(2, out_of_obj_map->NumberOfOwnDescriptors());
+  CHECK_LT(out_of_obj_map->GetInObjectProperties(), 2);
+  CHECK(JSDataObjectBuilder::TryBuildFastObject(
+            ii, out_of_obj_map, 2,
+            JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+            [&](int) { return Smi::FromInt(1); })
+            .is_null());
+
+  // 2. Dictionary-elements map (`!IsFastElementsKind`) must bail out cleanly.
+  DirectHandle<JSObject> dict_elem = Cast<JSObject>(v8::Utils::OpenHandle(
+      *RunJS("const dict_elem = {a: 1}; dict_elem[999999] = 2; dict_elem")));
+  DirectHandle<Map> dict_elem_map(dict_elem->map(), ii);
+  CHECK(!dict_elem_map->is_dictionary_map());
+  CHECK(!IsFastElementsKind(dict_elem_map->elements_kind()));
+  CHECK_EQ(1, dict_elem_map->NumberOfOwnDescriptors());
+  CHECK(JSDataObjectBuilder::TryBuildFastObject(
+            ii, dict_elem_map, 1,
+            JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+            [&](int) { return Smi::FromInt(1); })
+            .is_null());
+
+  // 3. Valid fast in-object map succeeds (including Smi-in-Double folded
+  // mutable HeapNumber allocation) and bails out on representation mismatch.
+  DirectHandle<JSObject> tmpl = Cast<JSObject>(
+      v8::Utils::OpenHandle(*RunJS("({smi_prop: 1, double_prop: 1.5})")));
+  DirectHandle<Map> fast_map(tmpl->map(), ii);
+  CHECK_EQ(2, fast_map->NumberOfOwnDescriptors());
+  CHECK_GE(fast_map->GetInObjectProperties(), 2);
+
+  Handle<Object> fast_vals[2] = {handle(Smi::FromInt(7), ii),
+                                 handle(Smi::FromInt(42), ii)};
+  Handle<JSObject> built =
+      JSDataObjectBuilder::TryBuildFastObject(
+          ii, fast_map, 2,
+          JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+          [&](int index) { return *fast_vals[index]; })
+          .ToHandleChecked();
+  CHECK_EQ(*fast_map, built->map());
+  CHECK_EQ(7, Smi::ToInt(*Object::GetProperty(ii, built, v8_str(ii, "smi_prop"))
+                              .ToHandleChecked()));
+  CHECK_EQ(42.0, Object::NumberValue(
+                     *Object::GetProperty(ii, built, v8_str(ii, "double_prop"))
+                          .ToHandleChecked()));
+
+  Handle<Object> bad_vals[2] = {factory->NewHeapNumber(2.5),
+                                handle(Smi::FromInt(42), ii)};
+  CHECK(JSDataObjectBuilder::TryBuildFastObject(
+            ii, fast_map, 2,
+            JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+            [&](int index) { return *bad_vals[index]; })
+            .is_null());
+
+  // 4. kNormalHeapNumbers allocates a fresh mutable HeapNumber box instead of
+  // aliasing the input HeapNumber, whereas kHeapNumbersGuaranteedUniquelyOwned
+  // stores the uniquely owned input HeapNumber directly.
+  FieldIndex double_field_index =
+      FieldIndex::ForDescriptor(*fast_map, InternalIndex(1));
+  Handle<HeapNumber> input_hn = factory->NewHeapNumber(3.5);
+  Handle<Object> normal_vals[2] = {handle(Smi::FromInt(9), ii), input_hn};
+  Handle<JSObject> normal_built =
+      JSDataObjectBuilder::TryBuildFastObject(
+          ii, fast_map, 2, JSDataObjectBuilder::kNormalHeapNumbers,
+          [&](int index) { return *normal_vals[index]; })
+          .ToHandleChecked();
+  CHECK_EQ(*fast_map, normal_built->map());
+  Tagged<Object> stored_normal =
+      normal_built->RawFastPropertyAt(double_field_index);
+  CHECK(IsHeapNumber(stored_normal));
+  CHECK_NE(stored_normal, *input_hn);
+  CHECK_EQ(3.5, Cast<HeapNumber>(stored_normal)->value());
+
+  Handle<HeapNumber> owned_hn = factory->NewHeapNumber(6.25);
+  Handle<Object> owned_vals[2] = {handle(Smi::FromInt(11), ii), owned_hn};
+  Handle<JSObject> owned_built =
+      JSDataObjectBuilder::TryBuildFastObject(
+          ii, fast_map, 2,
+          JSDataObjectBuilder::kHeapNumbersGuaranteedUniquelyOwned,
+          [&](int index) { return *owned_vals[index]; })
+          .ToHandleChecked();
+  CHECK_EQ(*owned_hn, owned_built->RawFastPropertyAt(double_field_index));
 }
 
 }  // namespace internal

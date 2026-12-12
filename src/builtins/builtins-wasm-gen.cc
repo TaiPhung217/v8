@@ -24,23 +24,12 @@ WasmBuiltinsAssembler::LoadInstanceDataFromFrame() {
   // We can only load the instance from Wasm frames, which is not the case for
   // builtins called from a Wasm-in-JS inlined function.
   TNode<IntPtrT> marker = BitcastTaggedToWord(marker_or_context);
-  CSA_DCHECK(this,
-             Word32Or(WordEqual(marker, IntPtrConstant(StackFrame::TypeToMarker(
-                                            StackFrame::WASM))),
-                      WordEqual(marker, IntPtrConstant(StackFrame::TypeToMarker(
-                                            StackFrame::WASM_SEGMENT_START)))));
+  CSA_DCHECK(this, WordEqual(marker, IntPtrConstant(StackFrame::TypeToMarker(
+                                         StackFrame::WASM))));
 #endif
   return TrustedCast<WasmTrustedInstanceData>(
       LoadFromParentFrame(WasmFrameConstants::kWasmInstanceDataOffset),
       "from trusted stack slot");
-}
-
-TNode<WasmTrustedInstanceData>
-WasmBuiltinsAssembler::LoadTrustedDataFromInstance(
-    TNode<WasmInstanceObject> instance_object) {
-  return LoadTrustedPointerFromObject<
-      kWasmTrustedInstanceDataIndirectPointerTag>(
-      instance_object, offsetof(WasmInstanceObject, trusted_data_));
 }
 
 TNode<NativeContext> WasmBuiltinsAssembler::LoadContextFromWasmOrJsFrame() {
@@ -59,15 +48,9 @@ TNode<NativeContext> WasmBuiltinsAssembler::LoadContextFromWasmOrJsFrame() {
 
   // Otherwise this must be a proper `WASM` frame, holding a
   // `WasmTrustedInstanceData` in the slot.
-  // There is a special case for wasm frames that are the first frame of a
-  // growable stack segment: they are represented with the special frame type
-  // `WASM_SEGMENT_START`.
   TNode<IntPtrT> marker = BitcastTaggedToWord(marker_or_context);
-  CSA_CHECK(this,
-            Word32Or(WordEqual(marker, IntPtrConstant(StackFrame::TypeToMarker(
-                                           StackFrame::WASM))),
-                     WordEqual(marker, IntPtrConstant(StackFrame::TypeToMarker(
-                                           StackFrame::WASM_SEGMENT_START)))));
+  CSA_CHECK(this, WordEqual(marker, IntPtrConstant(StackFrame::TypeToMarker(
+                                        StackFrame::WASM))));
   TNode<HeapObject> instance_data =
       CAST(LoadFromParentFrame(WasmFrameConstants::kWasmInstanceDataOffset));
   context_result =
@@ -103,12 +86,6 @@ TNode<FixedArray> WasmBuiltinsAssembler::LoadFuncRefsFromInstanceData(
     TNode<WasmTrustedInstanceData> trusted_data) {
   return LoadObjectField<FixedArray>(trusted_data,
                                      WasmTrustedInstanceData::kFuncRefsOffset);
-}
-
-TNode<FixedArray> WasmBuiltinsAssembler::LoadManagedObjectMapsFromInstanceData(
-    TNode<WasmTrustedInstanceData> trusted_data) {
-  return LoadObjectField<FixedArray>(
-      trusted_data, WasmTrustedInstanceData::kManagedObjectMapsOffset);
 }
 
 TNode<Float64T> WasmBuiltinsAssembler::StringToFloat64(TNode<String> input) {
@@ -266,6 +243,38 @@ TNode<BoolT> WasmBuiltinsAssembler::InSharedSpace(TNode<HeapObject> object) {
   return IsPageFlagSet(address, MemoryChunk::kInSharedHeap);
 }
 
+TNode<Object> WasmBuiltinsAssembler::LoadWasmRefFromSlot(
+    TNode<Object> object, TNode<IntPtrT> offset) {
+  TNode<IntPtrT> untagged_offset =
+      IntPtrSub(offset, IntPtrConstant(kHeapObjectTag));
+#if V8_ENABLE_SANDBOX
+  return CAST(
+      LoadFromObject(MachineType::AnyTagged(), object, untagged_offset));
+#else
+  return BitcastWordToTagged(UncheckedCast<IntPtrT>(
+      LoadFromObject(MachineType::IntPtr(), object, untagged_offset)));
+#endif
+}
+
+// Emit a branchless conditional move when supported so neither same-instance
+// nor cross-instance CallIndirectIC hits take a branch here. Bitcasting the
+// tagged values through WordT is GC-safe because WordSelect has no safepoints
+// (and cross_instance_symbol is an immortal read-only root).
+TNode<Object> WasmBuiltinsAssembler::SelectCallIndirectTarget(
+    TNode<BoolT> is_same_instance, TNode<Smi> same_instance_target,
+    TNode<Symbol> cross_instance_symbol) {
+  if (IsWordSelectSupported()) {
+    TNode<WordT> selected =
+        WordSelect(is_same_instance,
+                   BitcastTaggedToWordForTagAndSmiBits(same_instance_target),
+                   BitcastTaggedToWord(cross_instance_symbol));
+    return BitcastWordToTagged(selected);
+  } else {
+    return SelectConstant<Object>(is_same_instance, same_instance_target,
+                                  cross_instance_symbol);
+  }
+}
+
 // Wasm uses private symbols (e.g. wasm_exception_tag_symbol) to stamp certain
 // objects. This builtin checks for presence of such symbols; it is a
 // specialization of "GetOwnProperty" behavior: if the object is not a plain
@@ -310,7 +319,7 @@ TF_BUILTIN(WasmGetOwnProperty, WasmBuiltinsAssembler) {
 
     BIND(&if_found_dict);
     {
-      TNode<PropertyDictionary> dictionary = CAST(var_meta_storage.value());
+      TNode<NameDictionary> dictionary = CAST(var_meta_storage.value());
       LoadPropertyFromDictionary(dictionary, var_entry.value(), &var_details,
                                  &var_value);
       Goto(&got_value);
@@ -322,7 +331,6 @@ TF_BUILTIN(WasmGetOwnProperty, WasmBuiltinsAssembler) {
           DecodeWord32<PropertyDetails::KindField>(var_details.value());
       constexpr int kData = static_cast<int>(PropertyKind::kData);
       GotoIfNot(Word32Equal(kind, Int32Constant(kData)), &return_undefined);
-      GotoIfLazyClosure(CAST(var_value.value()), &return_undefined);
       Return(var_value.value());
     }
   }

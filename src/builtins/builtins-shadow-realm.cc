@@ -4,6 +4,7 @@
 
 #include "src/builtins/builtins-utils-inl.h"
 #include "src/codegen/compiler.h"
+#include "src/execution/messages.h"
 #include "src/logging/counters.h"
 #include "src/objects/js-shadow-realm-inl.h"
 
@@ -87,17 +88,11 @@ BUILTIN(ShadowRealmPrototypeEvaluate) {
   HandleScope scope(isolate);
 
   Handle<Object> source_text = args.atOrUndefined(isolate, 1);
-  // 1. Let O be this value.
-  DirectHandle<Object> receiver = args.receiver();
-
   Factory* factory = isolate->factory();
 
+  // 1. Let O be this value.
   // 2. Perform ? ValidateShadowRealmObject(O).
-  if (!IsJSShadowRealm(*receiver)) {
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate, NewTypeError(MessageTemplate::kIncompatibleMethodReceiver));
-  }
-  auto shadow_realm = Cast<JSShadowRealm>(receiver);
+  CHECK_RECEIVER(JSShadowRealm, shadow_realm, "ShadowRealm.prototype.evaluate");
 
   // 3. If Type(sourceText) is not String, throw a TypeError exception.
   if (!IsString(*source_text)) {
@@ -118,12 +113,29 @@ BUILTIN(ShadowRealmPrototypeEvaluate) {
   // https://tc39.es/proposal-shadowrealm/#sec-performshadowrealmeval
   // 1. Perform ? HostEnsureCanCompileStrings(callerRealm, evalRealm).
   // Run embedder pre-checks before executing the source code.
-  MaybeDirectHandle<String> validated_source;
-  bool unhandled_object;
-  std::tie(validated_source, unhandled_object) =
-      Compiler::ValidateDynamicCompilationSource(isolate, eval_context,
-                                                 source_text);
-  if (unhandled_object) {
+  std::optional<Compiler::ValidatedCompilationSource> validated =
+      Compiler::ValidateDynamicCompilationSourceForEval(
+          isolate, eval_context, source_text,
+          v8::CodeCompilationType::kIndirectEval);
+  if (!validated) {
+    DCHECK(isolate->has_exception());
+    if (isolate->is_execution_terminating()) {
+      return ReadOnlyRoots(isolate).exception();
+    }
+    DirectHandle<Object> exception(isolate->exception(), isolate);
+    if (IsJSReceiver(*exception)) {
+      std::optional<Tagged<NativeContext>> creation_context =
+          Cast<JSReceiver>(*exception)->GetCreationContext();
+      if (!creation_context.has_value() ||
+          creation_context.value() != *caller_context) {
+        isolate->clear_internal_exception();
+        return ErrorUtils::ThrowShadowRealmTypeErrorCopy(
+            isolate, exception, MessageTemplate::kCallShadowRealmEvaluateThrew);
+      }
+    }
+    return ReadOnlyRoots(isolate).exception();
+  }
+  if (validated->unhandled_object) {
     THROW_NEW_ERROR_RETURN_FAILURE(
         isolate,
         NewTypeError(MessageTemplate::kInvalidShadowRealmEvaluateSourceText));
@@ -165,7 +177,7 @@ BUILTIN(ShadowRealmPrototypeEvaluate) {
     DirectHandle<JSFunction> function;
     MaybeDirectHandle<JSFunction> maybe_function =
         Compiler::GetFunctionFromValidatedString(
-            isolate, eval_context, validated_source, NO_PARSE_RESTRICTION,
+            isolate, eval_context, validated->source, NO_PARSE_RESTRICTION,
             kNoSourcePosition);
     if (maybe_function.is_null()) {
       is_parse_failed = true;
@@ -204,12 +216,8 @@ BUILTIN(ShadowRealmPrototypeEvaluate) {
     // 22. If result.[[Type]] is not NORMAL, then
     // 22a. Let copiedError be CreateTypeErrorCopy(callerRealm,
     // result.[[Value]]). 22b. Return ThrowCompletion(copiedError).
-    DirectHandle<String> string =
-        Object::NoSideEffectsToString(isolate, exception);
-    THROW_NEW_ERROR_RETURN_FAILURE(
-        isolate,
-        ShadowRealmNewTypeErrorCopy(
-            exception, MessageTemplate::kCallShadowRealmEvaluateThrew, string));
+    return ErrorUtils::ThrowShadowRealmTypeErrorCopy(
+        isolate, exception, MessageTemplate::kCallShadowRealmEvaluateThrew);
   }
   // 23. Return ? GetWrappedValue(callerRealm, result.[[Value]]).
   DirectHandle<Object> wrapped_result;

@@ -56,6 +56,7 @@ int LiftoffAssembler::TopSpillOffset() const {
 
 void LiftoffAssembler::PushRegister(ValueKind kind, LiftoffRegister reg) {
   DCHECK_EQ(reg_class_for(kind), reg.reg_class());
+  if (is_reference(kind)) has_ref_values_ = true;
   cache_state_.inc_used(reg);
   cache_state_.stack_state.emplace_back(kind, reg, NextSpillOffset(kind));
 }
@@ -66,16 +67,18 @@ void LiftoffAssembler::PushException() {
   LiftoffRegister reg{kReturnRegister0};
   // This is used after a call, so {kReturnRegister0} is not used yet.
   DCHECK(cache_state_.is_free(reg));
+  has_ref_values_ = true;
   cache_state_.inc_used(reg);
   cache_state_.stack_state.emplace_back(kRef, reg, NextSpillOffset(kRef));
 }
 
 void LiftoffAssembler::PushConstant(ValueKind kind, int32_t i32_const) {
-  V8_ASSUME(kind == kI32 || kind == kI64);
+  V8_ASSUME(kind == kI32 || kind == kI64 || kind == kF32 || kind == kF64);
   cache_state_.stack_state.emplace_back(kind, i32_const, NextSpillOffset(kind));
 }
 
 void LiftoffAssembler::PushStack(ValueKind kind) {
+  if (is_reference(kind)) has_ref_values_ = true;
   cache_state_.stack_state.emplace_back(kind, NextSpillOffset(kind));
 }
 
@@ -141,16 +144,6 @@ void LiftoffAssembler::emit_ptrsize_sub(Register dst, Register lhs,
                  LiftoffRegister(rhs));
   } else {
     emit_i32_sub(dst, lhs, rhs);
-  }
-}
-
-void LiftoffAssembler::emit_ptrsize_and(Register dst, Register lhs,
-                                        Register rhs) {
-  if constexpr (kSystemPointerSize == 8) {
-    emit_i64_and(LiftoffRegister(dst), LiftoffRegister(lhs),
-                 LiftoffRegister(rhs));
-  } else {
-    emit_i32_and(dst, lhs, rhs);
   }
 }
 

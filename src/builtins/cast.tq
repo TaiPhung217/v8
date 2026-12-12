@@ -95,6 +95,11 @@ macro IsJSPrototype(o: HeapObject): bool {
 }
 
 @export
+macro IsUninitializedHeapNumber(o: HeapObject): bool {
+  return Is<UninitializedHeapNumber>(o);
+}
+
+@export
 macro IsNativeContext(o: HeapObject): bool {
   return Is<NativeContext>(o);
 }
@@ -149,8 +154,6 @@ extern macro TaggedToHeapObject(Object): HeapObject
 extern macro TaggedToSmi(Object): Smi
     labels CastError;
 extern macro TaggedToPositiveSmi(Object): PositiveSmi
-    labels CastError;
-extern macro TaggedToDirectString(Object): DirectString
     labels CastError;
 extern macro HeapObjectToCallable(HeapObject): Callable
     labels CastError;
@@ -488,10 +491,9 @@ Cast<PrivateSymbol>(o: HeapObject): PrivateSymbol labels CastError {
   const s = Cast<Symbol>(o) otherwise CastError;
   return Cast<PrivateSymbol>(s) otherwise CastError;
 }
-
-Cast<DirectString>(o: String): DirectString
-    labels CastError {
-  return TaggedToDirectString(o) otherwise CastError;
+Cast<AnyName>(o: HeapObject): AnyName labels CastError {
+  const n = Cast<Name>(o) otherwise CastError;
+  return %RawDownCast<AnyName>(n);
 }
 
 Cast<Constructor>(o: HeapObject): Constructor
@@ -702,9 +704,7 @@ Cast<JSArrayForFastToString>(
       goto CastError;
     }
     dcheck(TaggedEqual(
-        %RawDownCast<DescriptorArray>(map.instance_descriptors)
-            .descriptors[0]
-            .key,
+        %RawDownCast<DescriptorArray>(map.instance_descriptors).entries[0].key,
         kLengthString));
   }
 

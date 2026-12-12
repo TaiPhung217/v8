@@ -338,7 +338,7 @@ class LoopStackCheckElisionReducer : public Next {
 
 #if V8_ENABLE_WEBASSEMBLY
   V<None> REDUCE_INPUT_GRAPH(WasmStackCheck)(
-      V<Any> ig_idx, const WasmStackCheckOp& stack_check) {
+      V<None> ig_idx, const WasmStackCheckOp& stack_check) {
     if (skip_next_stack_check_ &&
         stack_check.kind == WasmStackCheckOp::Kind::kLoop) {
       skip_next_stack_check_ = false;
@@ -358,7 +358,7 @@ class LoopStackCheckElisionReducer : public Next {
       __ input_graph().stack_checks_to_remove();
   bool remove_stack_checks_ = !stack_checks_to_remove_.empty();
 
-  JSHeapBroker* broker_ = __ data() -> broker();
+  JSHeapBroker* broker_ = __ data()->broker();
 };
 
 template <class Next>
@@ -448,7 +448,7 @@ class LoopUnrollingReducer : public Next {
   }
 
 #if V8_ENABLE_WEBASSEMBLY
-  V<None> REDUCE_INPUT_GRAPH(WasmStackCheck)(V<Any> ig_idx,
+  V<None> REDUCE_INPUT_GRAPH(WasmStackCheck)(V<None> ig_idx,
                                              const WasmStackCheckOp& check) {
     if (ShouldSkipOptimizationStep() || !skip_next_stack_check_) {
       return Next::ReduceInputGraphWasmStackCheck(ig_idx, check);
@@ -477,7 +477,7 @@ class LoopUnrollingReducer : public Next {
   void FixLoopPhis(const Block* input_graph_loop, Block* output_graph_loop,
                    const Block* backedge_block);
   bool IsRunningBuiltinPipeline() {
-    return __ data() -> pipeline_kind() == TurboshaftPipelineKind::kCSA;
+    return __ data()->pipeline_kind() == TurboshaftPipelineKind::kCSA;
   }
   bool StopUnrollingIfUnreachable(
       std::optional<Block*> output_graph_header = std::nullopt) {
@@ -510,7 +510,7 @@ class LoopUnrollingReducer : public Next {
       __ input_graph().stack_checks_to_remove();
 
   const Block* current_loop_header_ = nullptr;
-  JSHeapBroker* broker_ = __ data() -> broker();
+  JSHeapBroker* broker_ = __ data()->broker();
 };
 
 template <class Next>

@@ -194,6 +194,9 @@ namespace interpreter {
   V(DefineNamedOwnProperty, ImplicitRegisterUse::kReadAndClobberAccumulator,   \
     OperandType::kReg, OperandType::kConstantPoolIndex,                        \
     OperandType::kFeedbackSlot)                                                \
+  V(DefineNamedOwnPropertyInLiteral,                                           \
+    ImplicitRegisterUse::kReadAndClobberAccumulator, OperandType::kReg,        \
+    OperandType::kConstantPoolIndex, OperandType::kFeedbackSlot)               \
   V(SetKeyedProperty, ImplicitRegisterUse::kReadAndClobberAccumulator,         \
     OperandType::kReg, OperandType::kReg, OperandType::kFeedbackSlot)          \
   V(DefineKeyedOwnProperty, ImplicitRegisterUse::kReadAndClobberAccumulator,   \
@@ -352,9 +355,9 @@ namespace interpreter {
   /* Cast operators */                                                         \
   V(ToName, ImplicitRegisterUse::kReadWriteAccumulator)                        \
   V(ToNumber, ImplicitRegisterUse::kReadWriteAccumulator,                      \
-    OperandType::kFeedbackSlot)                                                \
+    OperandType::kEmbeddedFeedback)                                            \
   V(ToNumeric, ImplicitRegisterUse::kReadWriteAccumulator,                     \
-    OperandType::kFeedbackSlot)                                                \
+    OperandType::kEmbeddedFeedback)                                            \
   V(ToObject, ImplicitRegisterUse::kReadAccumulator, OperandType::kRegOut)     \
   V(ToString, ImplicitRegisterUse::kReadWriteAccumulator)                      \
   V(ToBoolean, ImplicitRegisterUse::kReadWriteAccumulator)                     \
@@ -654,6 +657,13 @@ class V8_EXPORT_PRIVATE Bytecodes final : public AllStatic {
       static_cast<int>(Bytecode::kLastShortStar) -
       static_cast<int>(Bytecode::kFirstShortStar) + 1;
 
+  // Invariant: every resumable function with at least one suspend point begins
+  // its original BytecodeArray (at offset 0) with SwitchOnGeneratorState, whose
+  // jump table maps each suspend id (JSGeneratorObject::continuation()) to the
+  // ResumeGenerator bytecode immediately following the corresponding
+  // SuspendGenerator bytecode.
+  static constexpr bool kSwitchOnGeneratorStateIsFirstBytecode = true;
+
   // Returns string representation of |bytecode|.
   static const char* ToString(Bytecode bytecode);
 
@@ -856,12 +866,10 @@ class V8_EXPORT_PRIVATE Bytecodes final : public AllStatic {
   }
 
   // Return true if |bytecode| is a jump without effects,
-  // e.g. any jump excluding those that include type coercion like
-  // JumpIfToBooleanTrue/False, and JumpLoop due to having an implicit
+  // e.g. any jump excluding JumpLoop due to having an implicit
   // StackCheck.
   static constexpr bool IsJumpWithoutEffects(Bytecode bytecode) {
-    return IsJump(bytecode) && bytecode != Bytecode::kJumpLoop &&
-           !IsJumpIfToBoolean(bytecode);
+    return IsJump(bytecode) && bytecode != Bytecode::kJumpLoop;
   }
 
   // Returns true if the bytecode is a switch.
@@ -910,11 +918,22 @@ class V8_EXPORT_PRIVATE Bytecodes final : public AllStatic {
            bytecode == Bytecode::kInvokeIntrinsic;
   }
 
+  // Prefix scaling bytecodes are packed at the start of the Bytecode enum
+  // (0..3) so both C++ and generated code can test them with a single unsigned
+  // comparison.
+  static constexpr Bytecode kFirstPrefixScalingBytecode = Bytecode::kWide;
+  static constexpr Bytecode kLastPrefixScalingBytecode =
+      Bytecode::kDebugBreakExtraWide;
+
   // Returns true if the bytecode is a scaling prefix bytecode.
   static constexpr bool IsPrefixScalingBytecode(Bytecode bytecode) {
-    return bytecode == Bytecode::kExtraWide || bytecode == Bytecode::kWide ||
-           bytecode == Bytecode::kDebugBreakExtraWide ||
-           bytecode == Bytecode::kDebugBreakWide;
+    static_assert(static_cast<int>(Bytecode::kWide) == 0);
+    static_assert(static_cast<int>(Bytecode::kExtraWide) == 1);
+    static_assert(static_cast<int>(Bytecode::kDebugBreakWide) == 2);
+    static_assert(static_cast<int>(Bytecode::kDebugBreakExtraWide) == 3);
+    static_assert(kFirstPrefixScalingBytecode == Bytecode::kWide);
+    static_assert(kLastPrefixScalingBytecode == Bytecode::kDebugBreakExtraWide);
+    return bytecode <= kLastPrefixScalingBytecode;
   }
 
   static constexpr bool IsCompareWithEmbeddedFeedback(Bytecode bytecode) {
@@ -964,6 +983,8 @@ class V8_EXPORT_PRIVATE Bytecodes final : public AllStatic {
       case Bytecode::kDec:
       case Bytecode::kNegate:
       case Bytecode::kBitwiseNot:
+      case Bytecode::kToNumber:
+      case Bytecode::kToNumeric:
         return true;
       default:
         return false;

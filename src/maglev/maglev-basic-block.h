@@ -82,19 +82,17 @@ class BasicBlock {
 
   // Moves all nodes after |node| to the resulting ZoneVector, while keeping all
   // nodes before |node| (inclusive) in the basic block.
-  ZoneVector<Node*> Split(Node* node, Zone* zone) {
-    size_t split = 0;
-    for (; split < nodes_.size(); split++) {
-      if (nodes_[split] == node) break;
-    }
-    DCHECK_NE(split, nodes_.size());
-    ZoneVector<Node*> result(nodes_.size() - split, zone);
-    for (size_t i = 0; i < result.size(); i++) {
-      result[i] = nodes_[i + split];
-    }
-    nodes_.resize(split);
-    return result;
-  }
+  V8_EXPORT_PRIVATE ZoneVector<Node*> Split(Node* node, Zone* zone);
+
+  // Truncates the basic block to end just before |node|, dropping |node| and
+  // all subsequent nodes.
+  V8_EXPORT_PRIVATE void TruncateAt(Node* node);
+
+  // Removes |node| if it is among the last |max_lookback| nodes of the block,
+  // clearing its owner. Returns whether |node| was found and removed.
+  bool TryRemoveFromEnd(Node* node, size_t max_lookback = 16);
+
+  void OverwriteControlWithAbort(AbortReason reason);
 
   bool has_phi() const { return has_state() && state_->has_phi(); }
 
@@ -146,7 +144,15 @@ class BasicBlock {
 
   bool is_dead() const { return is_dead_; }
 
-  void mark_dead() { is_dead_ = true; }
+  void mark_dead() {
+    is_dead_ = true;
+    if (has_state()) {
+      if (state_->is_loop()) {
+        state_->AsLoopHeader()->ClearBackedgeKnownNodeAspects();
+      }
+      state_->ClearKnownNodeAspects();
+    }
+  }
 
   Phi::List* phis() const {
     DCHECK(has_phi());
@@ -296,7 +302,6 @@ class BasicBlock {
   bool is_exception_handler_block() const {
     return has_state() && state_->is_exception_handler();
   }
-  bool is_inline() const { return has_state() && state_->is_inline(); }
 
   // If the basic block is an empty (unnecessary) block containing only an
   // unconditional jump to the successor block, return the successor block.

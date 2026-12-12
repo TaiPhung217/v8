@@ -2,11 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <memory>
 #include <thread>  // NOLINT(build/c++11)
 
+#include "include/libplatform/libplatform.h"
 #include "include/v8-context.h"
+#include "include/v8-exception.h"
 #include "include/v8-function-callback.h"
+#include "include/v8-function.h"
 #include "include/v8-local-handle.h"
 #include "include/v8-object.h"
 #include "include/v8-persistent-handle.h"
@@ -14,6 +18,7 @@
 #include "include/v8-wasm.h"
 #include "src/api/api-inl.h"
 #include "src/handles/global-handles.h"
+#include "src/init/v8.h"
 #include "src/objects/object-conversions-inl.h"
 #include "src/wasm/wasm-features.h"
 #include "src/wasm/wasm-js.h"
@@ -88,7 +93,7 @@ void WasmStreamingCallbackTestCallbackIsCalled(
   i::Handle<i::Object> global_handle =
       reinterpret_cast<i::Isolate*>(info.GetIsolate())
           ->global_handles()
-          ->Create(*Utils::OpenDirectHandle(*info.DataV2()));
+          ->Create(*Utils::OpenDirectHandle(*info.Data()));
   i::GlobalHandles::MakeWeak(global_handle.location(), global_handle.location(),
                              WasmStreamingTestFinalizer,
                              WeakCallbackType::kParameter);
@@ -98,7 +103,7 @@ void WasmStreamingCallbackTestFinishWithSuccess(
     const FunctionCallbackInfo<Value>& info) {
   CHECK(i::ValidateCallbackInfo(info));
   std::shared_ptr<WasmStreaming> streaming =
-      WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      WasmStreaming::Unpack(info.GetIsolate(), info.Data());
   streaming->OnBytesReceived(kMinimalWasmModuleBytes,
                              arraysize(kMinimalWasmModuleBytes));
   streaming->Finish(WasmStreaming::ModuleCachingCallback{});
@@ -108,7 +113,7 @@ void WasmStreamingCallbackTestFinishWithFailure(
     const FunctionCallbackInfo<Value>& info) {
   CHECK(i::ValidateCallbackInfo(info));
   std::shared_ptr<WasmStreaming> streaming =
-      WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      WasmStreaming::Unpack(info.GetIsolate(), info.Data());
   streaming->Finish(WasmStreaming::ModuleCachingCallback{});
 }
 
@@ -116,7 +121,7 @@ void WasmStreamingCallbackTestAbortWithReject(
     const FunctionCallbackInfo<Value>& info) {
   CHECK(i::ValidateCallbackInfo(info));
   std::shared_ptr<WasmStreaming> streaming =
-      WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      WasmStreaming::Unpack(info.GetIsolate(), info.Data());
   streaming->Abort(Object::New(info.GetIsolate()));
 }
 
@@ -124,7 +129,7 @@ void WasmStreamingCallbackTestAbortNoReject(
     const FunctionCallbackInfo<Value>& info) {
   CHECK(i::ValidateCallbackInfo(info));
   std::shared_ptr<WasmStreaming> streaming =
-      WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      WasmStreaming::Unpack(info.GetIsolate(), info.Data());
   streaming->Abort({});
 }
 
@@ -132,7 +137,7 @@ void WasmStreamingCallbackTestOnBytesReceived(
     const FunctionCallbackInfo<Value>& info) {
   CHECK(i::ValidateCallbackInfo(info));
   std::shared_ptr<WasmStreaming> streaming =
-      WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      WasmStreaming::Unpack(info.GetIsolate(), info.Data());
 
   // The first bytes of the WebAssembly magic word.
   const uint8_t bytes[]{0x00, 0x61, 0x73};
@@ -143,7 +148,7 @@ void WasmStreamingMoreFunctionsCanBeSerializedCallback(
     const FunctionCallbackInfo<Value>& info) {
   CHECK(i::ValidateCallbackInfo(info));
   std::shared_ptr<WasmStreaming> streaming =
-      WasmStreaming::Unpack(info.GetIsolate(), info.DataV2());
+      WasmStreaming::Unpack(info.GetIsolate(), info.Data());
   streaming->SetMoreFunctionsCanBeSerializedCallback([](CompiledWasmModule) {});
 }
 
@@ -183,6 +188,132 @@ TEST_F(ApiWasmTest, WasmStreamingAbortWithReject) {
 
 TEST_F(ApiWasmTest, WasmStreamingAbortWithoutReject) {
   TestWasmStreaming(WasmStreamingCallbackTestAbortNoReject, Promise::kPending);
+}
+
+namespace {
+std::shared_ptr<WasmStreaming>* g_captured_streaming = nullptr;
+
+void CaptureWasmStreamingCallback(const FunctionCallbackInfo<Value>& info) {
+  CHECK_NOT_NULL(g_captured_streaming);
+  CHECK_NULL(*g_captured_streaming);
+  *g_captured_streaming = WasmStreaming::Unpack(info.GetIsolate(), info.Data());
+}
+}  // namespace
+
+// Regression test for crbug.com/590127500: v8::WasmStreaming::Finish must
+// always defer completion (and any user JS callbacks such as import getters or
+// WebAssembly.Module.prototype.then getters) to a foreground task, even when
+// called with JavaScript execution allowed on the Isolate (e.g. inside Blink's
+// ScriptForbiddenScope).
+TEST_F(ApiWasmTest, WasmStreamingFinishDefersJsCallbacks) {
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  i::FlagScope<bool> no_cache(&i::v8_flags.wasm_native_module_cache, false);
+  isolate()->SetWasmStreamingCallback(CaptureWasmStreamingCallback);
+
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+
+  auto start_streaming = [&](const char* js)
+      -> std::pair<Local<v8::Promise>, std::shared_ptr<WasmStreaming>> {
+    std::shared_ptr<WasmStreaming> captured;
+    g_captured_streaming = &captured;
+    Local<v8::Promise> promise = Local<v8::Promise>::Cast(RunJS(js));
+    isolate()->PerformMicrotaskCheckpoint();
+    g_captured_streaming = nullptr;
+    CHECK_NOT_NULL(captured);
+    return {promise, std::move(captured)};
+  };
+
+  // 1. WebAssembly.instantiateStreaming (OnFinishedStream): import getter must
+  // not run synchronously inside WasmStreaming::Finish.
+  {
+    const uint8_t codeless_module_with_import_bytes[] = {
+        WASM_MODULE_HEADER, SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+        SECTION(Import, ENTRY_COUNT(1), ADD_COUNT('a'), ADD_COUNT('x'),
+                kExternalFunction, 0)};
+    RunJS("globalThis.ranImportGetter = false;");
+    auto [promise, streaming] = start_streaming(
+        "WebAssembly.instantiateStreaming(null, "
+        "{a: {get x() { globalThis.ranImportGetter = true; return () => {}; "
+        "}}})");
+    streaming->OnBytesReceived(codeless_module_with_import_bytes,
+                               sizeof(codeless_module_with_import_bytes));
+    streaming->Finish({});
+    EXPECT_FALSE(RunJS("globalThis.ranImportGetter")->BooleanValue(isolate()));
+    EXPECT_EQ(v8::Promise::kPending, promise->State());
+
+    EmptyMessageQueues();
+    EXPECT_TRUE(RunJS("globalThis.ranImportGetter")->BooleanValue(isolate()));
+    EXPECT_EQ(v8::Promise::kFulfilled, promise->State());
+  }
+
+  // 2. WebAssembly.instantiateStreaming (Deserialize): import getter must not
+  // run synchronously inside WasmStreaming::Finish on a cached module hit.
+  if (!i::v8_flags.wasm_jitless) {
+    i::FlagScope<bool> no_liftoff(&i::v8_flags.liftoff, false);
+    i::FlagScope<bool> no_lazy_compilation(&i::v8_flags.wasm_lazy_compilation,
+                                           false);
+    const uint8_t module_with_code_and_import_bytes[] = {
+        WASM_MODULE_HEADER, SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+        SECTION(Import, ENTRY_COUNT(1), ADD_COUNT('a'), ADD_COUNT('x'),
+                kExternalFunction, 0),
+        SECTION(Function, ENTRY_COUNT(1), SIG_INDEX(0)),
+        SECTION(Code, ENTRY_COUNT(1), ADD_COUNT(0, WASM_END))};
+    Local<WasmModuleObject> precompiled_module =
+        WasmModuleObject::Compile(isolate(), module_with_code_and_import_bytes)
+            .ToLocalChecked();
+    OwnedBuffer serialized_module =
+        precompiled_module->GetCompiledModule().Serialize();
+    ASSERT_FALSE(serialized_module.empty());
+
+    RunJS("globalThis.ranCachedImportGetter = false;");
+    auto [promise, streaming] = start_streaming(
+        "WebAssembly.instantiateStreaming(null, "
+        "{a: {get x() { globalThis.ranCachedImportGetter = true; "
+        "return () => {}; }}})");
+    streaming->SetHasCompiledModuleBytes();
+    streaming->OnBytesReceived(module_with_code_and_import_bytes,
+                               sizeof(module_with_code_and_import_bytes));
+    bool accepted_cache = false;
+    streaming->Finish(
+        [&](WasmStreaming::ModuleCachingInterface& caching_interface) {
+          accepted_cache = caching_interface.SetCachedCompiledModuleBytes(
+              serialized_module.as_span());
+        });
+    EXPECT_TRUE(accepted_cache);
+    EXPECT_FALSE(
+        RunJS("globalThis.ranCachedImportGetter")->BooleanValue(isolate()));
+    EXPECT_EQ(v8::Promise::kPending, promise->State());
+
+    EmptyMessageQueues();
+    EXPECT_TRUE(
+        RunJS("globalThis.ranCachedImportGetter")->BooleanValue(isolate()));
+    EXPECT_EQ(v8::Promise::kFulfilled, promise->State());
+  }
+
+  // 3. WebAssembly.compileStreaming: WebAssembly.Module.prototype.then getter
+  // must not run synchronously inside WasmStreaming::Finish.
+  {
+    RunJS(
+        "globalThis.ranThenGetter = false;"
+        "Object.defineProperty(WebAssembly.Module.prototype, 'then', {"
+        "  configurable: true,"
+        "  get() { globalThis.ranThenGetter = true; return undefined; }"
+        "});");
+    auto [promise, streaming] =
+        start_streaming("WebAssembly.compileStreaming(null)");
+    streaming->OnBytesReceived(kMinimalWasmModuleBytes,
+                               sizeof(kMinimalWasmModuleBytes));
+    streaming->Finish({});
+    EXPECT_FALSE(RunJS("globalThis.ranThenGetter")->BooleanValue(isolate()));
+    EXPECT_EQ(v8::Promise::kPending, promise->State());
+
+    EmptyMessageQueues();
+    EXPECT_TRUE(RunJS("globalThis.ranThenGetter")->BooleanValue(isolate()));
+    EXPECT_EQ(v8::Promise::kFulfilled, promise->State());
+    RunJS("delete WebAssembly.Module.prototype.then;");
+  }
 }
 
 TEST_F(ApiWasmTest, WasmCompileToWasmModuleObject) {
@@ -293,20 +424,81 @@ TEST_F(ApiWasmTest, WasmCompileWithSourceUrl) {
   Local<Context> context = Context::New(isolate());
   Context::Scope context_scope(context);
 
-  constexpr std::string_view kUrl = "file:///test/module.wasm";
-  Local<WasmModuleObject> with_url =
+  constexpr std::string_view kUrl1 = "file:///test/module1.wasm";
+  Local<WasmModuleObject> with_url1 =
       WasmModuleObject::Compile(isolate(), kMinimalWasmModuleBytes,
-                                {.source_url = kUrl})
+                                {.source_url = kUrl1})
           .ToLocalChecked();
-  CHECK_EQ(kUrl, with_url->GetCompiledModule().source_url());
+  CHECK_EQ(kUrl1, with_url1->GetCompiledModule().source_url());
 
-  // A distinct module, since scripts (and their URLs) are cached per module
-  // per isolate. Without a source URL a wasm:// URL is synthesized.
-  const uint8_t distinct_module[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00,
-                                     0x00, 0x00, 0x00, 0x02, 0x01, 'x'};
+  // Compiling the same module bytes with a different source URL creates a
+  // separate script with its own URL rather than reusing the previous URL.
+  constexpr std::string_view kUrl2 = "file:///test/module2.wasm";
+  Local<WasmModuleObject> with_url2 =
+      WasmModuleObject::Compile(isolate(), kMinimalWasmModuleBytes,
+                                {.source_url = kUrl2})
+          .ToLocalChecked();
+  CHECK_EQ(kUrl2, with_url2->GetCompiledModule().source_url());
+
+  // Without a source URL, a wasm:// URL is synthesized even when a script with
+  // an explicit URL already exists for the same module bytes.
   Local<WasmModuleObject> plain =
-      WasmModuleObject::Compile(isolate(), distinct_module).ToLocalChecked();
+      WasmModuleObject::Compile(isolate(), kMinimalWasmModuleBytes)
+          .ToLocalChecked();
   CHECK_EQ(0u, plain->GetCompiledModule().source_url().find("wasm://wasm/"));
+}
+
+// Regression test for https://crbug.com/564190098.
+TEST_F(ApiWasmTest, WasmCompileSourceUrlNotLeakedAcrossTrapStacks) {
+  Isolate::Scope iscope(isolate());
+  HandleScope scope(isolate());
+
+  // Minimal Wasm module exporting `boom()` which traps with `unreachable`.
+  const uint8_t kTrappingModuleBytes[] = {
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60,
+      0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x62, 0x6f,
+      0x6f, 0x6d, 0x00, 0x00, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b};
+
+  constexpr std::string_view kVictimUrl =
+      "https://victim.example/module.wasm?secret=VICTIM_SECRET";
+  constexpr std::string_view kAttackerUrl =
+      "https://attacker.example/module.wasm";
+
+  Local<Context> victim_context = Context::New(isolate());
+  Local<WasmModuleObject> victim_module;
+  {
+    Context::Scope victim_scope(victim_context);
+    victim_module = WasmModuleObject::Compile(isolate(), kTrappingModuleBytes,
+                                              {.source_url = kVictimUrl})
+                        .ToLocalChecked();
+    CHECK_EQ(kVictimUrl, victim_module->GetCompiledModule().source_url());
+  }
+
+  Local<Context> attacker_context = Context::New(isolate());
+  {
+    Context::Scope attacker_scope(attacker_context);
+    Local<WasmModuleObject> attacker_module =
+        WasmModuleObject::Compile(isolate(), kTrappingModuleBytes,
+                                  {.source_url = kAttackerUrl})
+            .ToLocalChecked();
+    CHECK_EQ(kAttackerUrl, attacker_module->GetCompiledModule().source_url());
+
+    CHECK(attacker_context->Global()
+              ->Set(attacker_context,
+                    String::NewFromUtf8Literal(isolate(), "mod"),
+                    attacker_module)
+              .FromJust());
+    Local<Value> stack_val = RunJS(
+        "try {\n"
+        "  new WebAssembly.Instance(mod).exports.boom();\n"
+        "} catch (e) {\n"
+        "  e.stack;\n"
+        "}");
+    String::Utf8Value stack_utf8(isolate(), stack_val);
+    std::string_view stack(*stack_utf8, stack_utf8.length());
+    CHECK_NE(std::string_view::npos, stack.find(kAttackerUrl));
+    CHECK_EQ(std::string_view::npos, stack.find("VICTIM_SECRET"));
+  }
 }
 
 TEST_F(ApiWasmTest, WasmStreamingSetCallback) {
@@ -495,14 +687,11 @@ TEST_F(ApiWasmTest, WasmModuleCompilation_SourceUrl) {
     CHECK_EQ(kSetUrl, module->GetCompiledModule().source_url());
   }
 
-  // Without a URL, a wasm:// URL is synthesized. A distinct module, since
-  // scripts (and their URLs) are cached per module per isolate.
+  // Without a URL, a wasm:// URL is synthesized even for the same module bytes.
   {
-    const uint8_t distinct_module[] = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00,
-                                       0x00, 0x00, 0x00, 0x02, 0x01, 'y'};
     WasmModuleCompilation compilation;
     Local<WasmModuleObject> module =
-        FinishModuleCompilation(compilation, distinct_module);
+        FinishModuleCompilation(compilation, kMinimalWasmModuleBytes);
     CHECK_EQ(0u, module->GetCompiledModule().source_url().find("wasm://wasm/"));
   }
   CHECK(!try_catch.HasCaught());
@@ -614,6 +803,736 @@ TEST_F(ApiWasmTest, WasmModuleCompilation_MultiThreaded) {
 
   // Join all background threads before finishing.
   for (auto& t : threads) t.join();
+}
+
+TEST_F(ApiWasmTest, WasmMemoryObjectGetBuffer) {
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+
+  Local<WasmMemoryObject> unshared_memory =
+      RunJS("new WebAssembly.Memory({initial: 1})").As<WasmMemoryObject>();
+  Local<ArrayBufferBase> unshared_buffer = unshared_memory->GetBuffer();
+  EXPECT_TRUE(unshared_buffer->IsArrayBufferBase());
+  EXPECT_TRUE(unshared_buffer->IsArrayBuffer());
+  EXPECT_FALSE(unshared_buffer->IsSharedArrayBuffer());
+  EXPECT_FALSE(unshared_buffer->IsShared());
+
+  Local<WasmMemoryObject> shared_memory =
+      RunJS("new WebAssembly.Memory({initial: 1, maximum: 1, shared: true})")
+          .As<WasmMemoryObject>();
+  Local<ArrayBufferBase> shared_buffer = shared_memory->GetBuffer();
+  EXPECT_TRUE(shared_buffer->IsArrayBufferBase());
+  EXPECT_FALSE(shared_buffer->IsArrayBuffer());
+  EXPECT_TRUE(shared_buffer->IsSharedArrayBuffer());
+  EXPECT_TRUE(shared_buffer->IsShared());
+}
+
+TEST_F(ApiWasmTest, OwnedBufferSpanAndMoveSemantics) {
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  OwnedBuffer empty_buffer;
+  EXPECT_TRUE(empty_buffer.empty());
+  EXPECT_TRUE(empty_buffer.as_span().empty());
+  EXPECT_EQ(nullptr, empty_buffer.as_span().data());
+
+  i::FlagScope<bool> no_liftoff(&i::v8_flags.liftoff, false);
+  i::FlagScope<bool> no_lazy_compilation(&i::v8_flags.wasm_lazy_compilation,
+                                         false);
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+  constexpr uint8_t kModuleWithFunctionBytes[] = {
+      WASM_MODULE_HEADER, SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+      SECTION(Function, ENTRY_COUNT(1), 0),
+      SECTION(Code, ENTRY_COUNT(1), ADD_COUNT(0, WASM_END))};
+  Local<WasmModuleObject> module =
+      WasmModuleObject::Compile(isolate(), kModuleWithFunctionBytes)
+          .ToLocalChecked();
+  OwnedBuffer owned = module->GetCompiledModule().Serialize();
+  ASSERT_FALSE(owned.empty());
+  const uint8_t* raw_ptr = owned.as_span().data();
+  const size_t size = owned.as_span().size();
+  EXPECT_NE(nullptr, raw_ptr);
+  EXPECT_GT(size, 0u);
+  const std::vector<uint8_t> expected_bytes(owned.as_span().begin(),
+                                            owned.as_span().end());
+
+  // Move construction transfers ownership and leaves the source empty.
+  OwnedBuffer move_constructed(std::move(owned));
+  EXPECT_TRUE(owned.empty());
+  EXPECT_TRUE(owned.as_span().empty());
+  EXPECT_EQ(nullptr, owned.as_span().data());
+  EXPECT_EQ(raw_ptr, move_constructed.as_span().data());
+  EXPECT_EQ(size, move_constructed.as_span().size());
+  EXPECT_TRUE(std::ranges::equal(expected_bytes, move_constructed.as_span()));
+
+  // Move assignment also leaves the source empty.
+  OwnedBuffer move_assigned;
+  move_assigned = std::move(move_constructed);
+  EXPECT_TRUE(move_constructed.empty());
+  EXPECT_TRUE(move_constructed.as_span().empty());
+  EXPECT_EQ(nullptr, move_constructed.as_span().data());
+  EXPECT_EQ(raw_ptr, move_assigned.as_span().data());
+  EXPECT_EQ(size, move_assigned.as_span().size());
+  EXPECT_TRUE(std::ranges::equal(expected_bytes, move_assigned.as_span()));
+}
+
+TEST_F(ApiWasmTest, WasmObjectSetPrototype) {
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+
+  constexpr uint8_t kModuleBytes[] = {
+      WASM_MODULE_HEADER,
+      SECTION(Type, ENTRY_COUNT(2), kWasmStructTypeCode, 0,
+              SIG_ENTRY_x(kExternRefCode)),
+      SECTION(Function, ENTRY_COUNT(1), SIG_INDEX(1)),
+      SECTION(Export, ENTRY_COUNT(1), ADD_COUNT('m'), kExternalFunction,
+              FUNC_INDEX(0)),
+      SECTION(Code, ENTRY_COUNT(1),
+              ADD_COUNT(0, WASM_GC_OP(kExprStructNewDefault), 0,
+                        WASM_GC_OP(kExprExternConvertAny), WASM_END))};
+  Local<WasmModuleObject> module =
+      WasmModuleObject::Compile(isolate(), kModuleBytes).ToLocalChecked();
+  context->Global()->Set(context, NewString("mod"), module).Check();
+  Local<Object> wasm_obj =
+      RunJS("new WebAssembly.Instance(mod).exports.m()").As<Object>();
+  Local<Object> sealed_js_obj =
+      RunJS("Object.seal({__proto__: null})").As<Object>();
+  Local<Object> other_proto = Object::New(isolate());
+
+  {
+    i::FlagScope<bool> flag_descriptors(&i::v8_flags.wasm_custom_descriptors,
+                                        false);
+    EXPECT_TRUE(wasm_obj->SetPrototype(context, Null(isolate())).IsNothing());
+    EXPECT_TRUE(wasm_obj->SetPrototype(context, other_proto).IsNothing());
+  }
+
+  {
+    i::FlagScope<bool> flag_descriptors(&i::v8_flags.wasm_custom_descriptors,
+                                        true);
+    for (Local<Object> obj : {wasm_obj, sealed_js_obj}) {
+      EXPECT_EQ(Just(true), obj->SetPrototype(context, Null(isolate())));
+      EXPECT_EQ(Just(true),
+                obj->SetPrototype(context, Integer::New(isolate(), 42)));
+      EXPECT_TRUE(obj->SetPrototype(context, other_proto).IsNothing());
+    }
+  }
+}
+
+TEST_F(ApiWasmTest, WasmObjectCaptureStackTrace) {
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+
+  constexpr uint8_t kModuleBytes[] = {
+      WASM_MODULE_HEADER,
+      SECTION(Type, ENTRY_COUNT(2), kWasmStructTypeCode, 0,
+              SIG_ENTRY_x(kExternRefCode)),
+      SECTION(Function, ENTRY_COUNT(1), SIG_INDEX(1)),
+      SECTION(Export, ENTRY_COUNT(1), ADD_COUNT('m'), kExternalFunction,
+              FUNC_INDEX(0)),
+      SECTION(Code, ENTRY_COUNT(1),
+              ADD_COUNT(0, WASM_GC_OP(kExprStructNewDefault), 0,
+                        WASM_GC_OP(kExprExternConvertAny), WASM_END))};
+  Local<WasmModuleObject> module =
+      WasmModuleObject::Compile(isolate(), kModuleBytes).ToLocalChecked();
+  context->Global()->Set(context, NewString("mod"), module).Check();
+  Local<Object> wasm_obj =
+      RunJS("new WebAssembly.Instance(mod).exports.m()").As<Object>();
+  Local<Object> sealed_js_obj =
+      RunJS("Object.seal({__proto__: null})").As<Object>();
+
+  {
+    i::FlagScope<bool> flag_descriptors(&i::v8_flags.wasm_custom_descriptors,
+                                        false);
+    TryCatch try_catch(isolate());
+    EXPECT_EQ(Just(false), Exception::CaptureStackTrace(context, wasm_obj));
+    EXPECT_FALSE(try_catch.HasCaught());
+  }
+
+  {
+    i::FlagScope<bool> flag_descriptors(&i::v8_flags.wasm_custom_descriptors,
+                                        true);
+    for (Local<Object> obj : {wasm_obj, sealed_js_obj}) {
+      TryCatch try_catch(isolate());
+      EXPECT_TRUE(Exception::CaptureStackTrace(context, obj).IsNothing());
+      EXPECT_TRUE(try_catch.HasCaught());
+      EXPECT_STREQ(
+          "TypeError: Cannot define property stack, object is not extensible",
+          *String::Utf8Value(isolate(), try_catch.Exception()));
+    }
+  }
+}
+
+TEST_F(ApiWasmTest, WasmCustomDescriptorDeepFreeze) {
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  HandleScope scope(isolate());
+
+  constexpr uint8_t kModuleBytes[] = {
+      WASM_MODULE_HEADER,
+      SECTION(Type, ENTRY_COUNT(2),
+              WASM_REC_GROUP(ENTRY_COUNT(2), kWasmDescriptorCode, 1,
+                             kWasmStructTypeCode, 0, kWasmDescribesCode, 0,
+                             kWasmStructTypeCode, 0),
+              SIG_ENTRY_x(kExternRefCode)),
+      SECTION(Function, ENTRY_COUNT(1), SIG_INDEX(2)),
+      SECTION(Export, ENTRY_COUNT(1), ADD_COUNT('m'), kExternalFunction,
+              FUNC_INDEX(0)),
+      SECTION(Code, ENTRY_COUNT(1),
+              ADD_COUNT(0, WASM_GC_OP(kExprStructNewDefault), 1,
+                        WASM_GC_OP(kExprExternConvertAny), WASM_END))};
+
+  i::FlagScope<bool> flag_descriptors(&i::v8_flags.wasm_custom_descriptors,
+                                      true);
+  i::FlagScope<bool> flag_merged(&i::v8_flags.wasm_merged_descriptors, true);
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+  Local<WasmModuleObject> module =
+      WasmModuleObject::Compile(isolate(), kModuleBytes).ToLocalChecked();
+  context->Global()->Set(context, NewString("mod"), module).Check();
+  Local<Value> desc = RunJS("new WebAssembly.Instance(mod).exports.m()");
+  context->Global()->Delete(context, NewString("mod")).Check();
+  context->Global()->Set(context, NewString("desc"), desc).Check();
+
+  TryCatch try_catch(isolate());
+  EXPECT_TRUE(context->DeepFreeze(nullptr).IsJust());
+  EXPECT_FALSE(try_catch.HasCaught());
+}
+
+TEST_F(ApiWasmTest, WasmStreamingAbortsWhenExecutionTerminating) {
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  static std::shared_ptr<WasmStreaming> g_streaming;
+  static bool g_start_called = false;
+  auto capture_streaming = [](const FunctionCallbackInfo<Value>& info) {
+    g_streaming = WasmStreaming::Unpack(info.GetIsolate(), info.Data());
+  };
+  isolate()->SetWasmStreamingCallback(capture_streaming);
+
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+
+  // Module with an imported start function and no code section (so Finish()
+  // transitions deterministically to FinishCompilation without background
+  // compilation threads).
+  constexpr uint8_t kNoCodeStartModuleBytes[] = {
+      WASM_MODULE_HEADER, SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+      SECTION(Import, ENTRY_COUNT(1), ADD_COUNT('m'), ADD_COUNT('f'),
+              kExternalFunction, 0),
+      SECTION(Start, 0)};
+
+  // Module with an imported start function and a code section (to exercise the
+  // async background compilation / prefix-cache foreground task path).
+  constexpr uint8_t kCodeStartModuleBytes[] = {
+      WASM_MODULE_HEADER,
+      SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+      SECTION(Import, ENTRY_COUNT(1), ADD_COUNT('m'), ADD_COUNT('f'),
+              kExternalFunction, 0),
+      SECTION(Function, ENTRY_COUNT(1), 0),
+      SECTION(Start, 0),
+      SECTION(Code, ENTRY_COUNT(1), ADD_COUNT(0, WASM_END))};
+
+  // Pre-compile and root the module so GC cannot evict its weak entry from
+  // NativeModuleCache before subtest 3.
+  Global<WasmModuleObject> cached_module(
+      isolate(), WasmModuleObject::Compile(isolate(), kCodeStartModuleBytes)
+                     .ToLocalChecked());
+  ASSERT_FALSE(cached_module.IsEmpty());
+
+  Local<Object> imports = Object::New(isolate());
+  Local<Object> mod = Object::New(isolate());
+  Local<Function> on_start =
+      Function::New(context, [](const FunctionCallbackInfo<Value>&) {
+        g_start_called = true;
+      }).ToLocalChecked();
+  mod->Set(context, NewString("f"), on_start).Check();
+  imports->Set(context, NewString("m"), mod).Check();
+  context->Global()->Set(context, NewString("imports"), imports).Check();
+
+  // 1. Deferred FinishCompilation foreground task pumped while execution is
+  // terminating must abort cleanly without hitting
+  // DCHECK(!isolate_->has_exception()) in InstanceBuilder::Build_Phase1 or
+  // executing the Wasm start function.
+  {
+    g_start_called = false;
+    g_streaming.reset();
+    Local<v8::Promise> promise = Local<v8::Promise>::Cast(
+        RunJS("WebAssembly.instantiateStreaming(null, imports)"));
+    std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+    ASSERT_TRUE(streaming);
+
+    streaming->OnBytesReceived(kNoCodeStartModuleBytes,
+                               arraysize(kNoCodeStartModuleBytes));
+    {
+      // Disallow JS so AsyncCompileJob::DoImmediatelyOrDefer posts a deferred
+      // FinishCompilation foreground task.
+      Isolate::DisallowJavascriptExecutionScope no_js(
+          isolate(),
+          Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+      streaming->Finish({});
+    }
+    EXPECT_TRUE(isolate()->HasPendingBackgroundTasks());
+
+    {
+      TryCatch try_catch(isolate());
+      i_isolate()->TerminateExecution();
+      ASSERT_TRUE(i_isolate()->is_execution_terminating());
+      EmptyMessageQueues();
+      EXPECT_FALSE(g_start_called);
+      EXPECT_EQ(v8::Promise::kPending, promise->State());
+      EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+      EXPECT_TRUE(i_isolate()->is_execution_terminating());
+      EXPECT_TRUE(try_catch.HasTerminated());
+      isolate()->CancelTerminateExecution();
+    }
+    EXPECT_FALSE(i_isolate()->has_exception());
+  }
+
+  // 2. AsyncStreamingProcessor::OnFinishedStream called while execution is
+  // already terminating must abort cleanly without finishing compilation or
+  // running start.
+  {
+    g_start_called = false;
+    g_streaming.reset();
+    Local<v8::Promise> promise = Local<v8::Promise>::Cast(
+        RunJS("WebAssembly.instantiateStreaming(null, imports)"));
+    std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+    ASSERT_TRUE(streaming);
+
+    streaming->OnBytesReceived(kNoCodeStartModuleBytes,
+                               arraysize(kNoCodeStartModuleBytes));
+    {
+      TryCatch try_catch(isolate());
+      i_isolate()->TerminateExecution();
+      ASSERT_TRUE(i_isolate()->is_execution_terminating());
+      streaming->Finish({});
+      EXPECT_FALSE(g_start_called);
+      EXPECT_EQ(v8::Promise::kPending, promise->State());
+      EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+      EXPECT_TRUE(i_isolate()->is_execution_terminating());
+      EXPECT_TRUE(try_catch.HasTerminated());
+      isolate()->CancelTerminateExecution();
+    }
+    EXPECT_FALSE(i_isolate()->has_exception());
+  }
+
+  // 3a. Worker-thread-posted FinishCompilation (prefix-cache hit spawning
+  // PrepareNativeModule on a background thread) pumped while execution is
+  // terminating must abort cleanly in AsyncCompileJob::CompileStep::Run.
+  {
+    g_start_called = false;
+    g_streaming.reset();
+    Local<v8::Promise> promise = Local<v8::Promise>::Cast(
+        RunJS("WebAssembly.instantiateStreaming(null, imports)"));
+    std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+    ASSERT_TRUE(streaming);
+
+    streaming->OnBytesReceived(kCodeStartModuleBytes,
+                               arraysize(kCodeStartModuleBytes));
+    {
+      // Disallow JS so even under --no-wasm-native-module-cache, a fast
+      // background compile cannot run FinishCompilation synchronously before
+      // TerminateExecution().
+      Isolate::DisallowJavascriptExecutionScope no_js(
+          isolate(),
+          Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+      streaming->Finish({});
+    }
+    EXPECT_TRUE(isolate()->HasPendingBackgroundTasks());
+
+    {
+      TryCatch try_catch(isolate());
+      i_isolate()->TerminateExecution();
+      ASSERT_TRUE(i_isolate()->is_execution_terminating());
+      while (isolate()->HasPendingBackgroundTasks()) {
+        v8::platform::PumpMessageLoop(
+            internal::V8::GetCurrentPlatform(), isolate(),
+            platform::MessageLoopBehavior::kWaitForWork);
+      }
+      EXPECT_FALSE(g_start_called);
+      EXPECT_EQ(v8::Promise::kPending, promise->State());
+      EXPECT_TRUE(i_isolate()->is_execution_terminating());
+      EXPECT_TRUE(try_catch.HasTerminated());
+      isolate()->CancelTerminateExecution();
+    }
+    EXPECT_FALSE(i_isolate()->has_exception());
+  }
+
+  // 3b. AsyncStreamingProcessor::OnFinishedStream called while execution is
+  // already terminating on an uncached code-section module must abort via
+  // OnAbort(), canceling active background validation/compilation and releasing
+  // the NativeModuleCache entry without leaving pending tasks behind.
+  {
+    constexpr uint8_t kUncachedCodeStartModuleBytes[] = {
+        WASM_MODULE_HEADER,
+        SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+        SECTION(Import, ENTRY_COUNT(1), ADD_COUNT('m'), ADD_COUNT('f'),
+                kExternalFunction, 0),
+        SECTION(Function, ENTRY_COUNT(1), 0),
+        SECTION(Start, 0),
+        SECTION(Code, ENTRY_COUNT(1),
+                ADD_COUNT(0, WASM_NOP, WASM_NOP, WASM_END))};
+    g_start_called = false;
+    g_streaming.reset();
+    Local<v8::Promise> promise = Local<v8::Promise>::Cast(
+        RunJS("WebAssembly.instantiateStreaming(null, imports)"));
+    std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+    ASSERT_TRUE(streaming);
+
+    streaming->OnBytesReceived(kUncachedCodeStartModuleBytes,
+                               arraysize(kUncachedCodeStartModuleBytes));
+    {
+      TryCatch try_catch(isolate());
+      i_isolate()->TerminateExecution();
+      ASSERT_TRUE(i_isolate()->is_execution_terminating());
+      streaming->Finish({});
+      EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+      EXPECT_FALSE(g_start_called);
+      EXPECT_EQ(v8::Promise::kPending, promise->State());
+      EXPECT_TRUE(i_isolate()->is_execution_terminating());
+      EXPECT_TRUE(try_catch.HasTerminated());
+      isolate()->CancelTerminateExecution();
+    }
+    EXPECT_FALSE(i_isolate()->has_exception());
+    // Compiling the same wire bytes afterwards must succeed (proving
+    // owns_cache_entry_ was released cleanly by OnAbort()).
+    EXPECT_FALSE(
+        WasmModuleObject::Compile(isolate(), kUncachedCodeStartModuleBytes)
+            .IsEmpty());
+  }
+
+  // 4. Deferred Fail foreground task pumped while execution is terminating must
+  // abort cleanly without rejecting the promise or clearing termination; also
+  // verify OnFinishedStream abort when decoding already failed
+  // (after_error == true).
+  {
+    constexpr uint8_t kInvalidModuleBytes[] = {0x00, 0x61, 0x73, 0x6d,
+                                               0x99, 0x00, 0x00, 0x00};
+    {
+      g_streaming.reset();
+      Local<v8::Promise> promise =
+          Local<v8::Promise>::Cast(RunJS("WebAssembly.compileStreaming(null)"));
+      std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+      ASSERT_TRUE(streaming);
+
+      {
+        Isolate::DisallowJavascriptExecutionScope no_js(
+            isolate(),
+            Isolate::DisallowJavascriptExecutionScope::THROW_ON_FAILURE);
+        streaming->OnBytesReceived(kInvalidModuleBytes,
+                                   arraysize(kInvalidModuleBytes));
+        streaming->Finish({});
+      }
+      EXPECT_TRUE(isolate()->HasPendingBackgroundTasks());
+
+      {
+        TryCatch try_catch(isolate());
+        i_isolate()->TerminateExecution();
+        ASSERT_TRUE(i_isolate()->is_execution_terminating());
+        EmptyMessageQueues();
+        EXPECT_EQ(v8::Promise::kPending, promise->State());
+        EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+        EXPECT_TRUE(i_isolate()->is_execution_terminating());
+        EXPECT_TRUE(try_catch.HasTerminated());
+        isolate()->CancelTerminateExecution();
+      }
+      EXPECT_FALSE(i_isolate()->has_exception());
+    }
+
+    {
+      g_streaming.reset();
+      Local<v8::Promise> promise =
+          Local<v8::Promise>::Cast(RunJS("WebAssembly.compileStreaming(null)"));
+      std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+      ASSERT_TRUE(streaming);
+
+      streaming->OnBytesReceived(kInvalidModuleBytes,
+                                 arraysize(kInvalidModuleBytes));
+      {
+        TryCatch try_catch(isolate());
+        i_isolate()->TerminateExecution();
+        ASSERT_TRUE(i_isolate()->is_execution_terminating());
+        streaming->Finish({});
+        EXPECT_EQ(v8::Promise::kPending, promise->State());
+        EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+        EXPECT_TRUE(i_isolate()->is_execution_terminating());
+        EXPECT_TRUE(try_catch.HasTerminated());
+        isolate()->CancelTerminateExecution();
+      }
+      EXPECT_FALSE(i_isolate()->has_exception());
+    }
+  }
+
+  // 5. WasmStreaming::Abort with a non-empty exception while execution is
+  // terminating must leave the promise pending without hitting
+  // DCHECK(!is_execution_terminating()) in Promise::Resolver::Reject.
+  {
+    g_streaming.reset();
+    Local<v8::Promise> promise =
+        Local<v8::Promise>::Cast(RunJS("WebAssembly.compileStreaming(null)"));
+    std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+    ASSERT_TRUE(streaming);
+    Local<Value> abort_reason = Object::New(isolate());
+
+    {
+      TryCatch try_catch(isolate());
+      i_isolate()->TerminateExecution();
+      ASSERT_TRUE(i_isolate()->is_execution_terminating());
+      streaming->Abort(abort_reason);
+      EXPECT_EQ(v8::Promise::kPending, promise->State());
+      EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+      EXPECT_TRUE(i_isolate()->is_execution_terminating());
+      EXPECT_TRUE(try_catch.HasTerminated());
+      isolate()->CancelTerminateExecution();
+    }
+    EXPECT_FALSE(i_isolate()->has_exception());
+  }
+
+  // 6. Cached streaming compilation with termination on a cache miss (no
+  // SetCachedCompiledModuleBytes call): falling through to OnBytesReceived() +
+  // OnFinishedStream() must abort cleanly in
+  // AsyncStreamingProcessor::OnFinishedStream without spawning
+  // PrepareNativeModule or running start.
+  {
+    g_start_called = false;
+    g_streaming.reset();
+    Local<v8::Promise> promise = Local<v8::Promise>::Cast(
+        RunJS("WebAssembly.instantiateStreaming(null, imports)"));
+    std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+    ASSERT_TRUE(streaming);
+
+    streaming->SetHasCompiledModuleBytes();
+    streaming->OnBytesReceived(kCodeStartModuleBytes,
+                               arraysize(kCodeStartModuleBytes));
+    {
+      TryCatch try_catch(isolate());
+      streaming->Finish([&](WasmStreaming::ModuleCachingInterface&) {
+        i_isolate()->TerminateExecution();
+        ASSERT_TRUE(i_isolate()->is_execution_terminating());
+      });
+      EXPECT_FALSE(g_start_called);
+      EXPECT_EQ(v8::Promise::kPending, promise->State());
+      EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+      EXPECT_TRUE(i_isolate()->is_execution_terminating());
+      EXPECT_TRUE(try_catch.HasTerminated());
+      isolate()->CancelTerminateExecution();
+    }
+    EXPECT_FALSE(i_isolate()->has_exception());
+  }
+
+  g_streaming.reset();
+}
+
+#ifdef V8_ENABLE_TURBOFAN
+// Separate TEST_F so FLAG_VALUE_SCOPE modifies v8_flags before any Wasm
+// compilation starts in this process (avoiding TSan data races with detached
+// background compile jobs from earlier subtests).
+TEST_F(ApiWasmTest, WasmStreamingDeserializeAbortsWhenExecutionTerminating) {
+  if (i::v8_flags.wasm_jitless || i::v8_flags.jitless ||
+      i::v8_flags.liftoff_only) {
+    return;
+  }
+  FLAG_VALUE_SCOPE(liftoff, false);
+  FLAG_VALUE_SCOPE(wasm_lazy_compilation, false);
+
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  static std::shared_ptr<WasmStreaming> g_streaming;
+  static bool g_start_called = false;
+  auto capture_streaming = [](const FunctionCallbackInfo<Value>& info) {
+    g_streaming = WasmStreaming::Unpack(info.GetIsolate(), info.Data());
+  };
+  isolate()->SetWasmStreamingCallback(capture_streaming);
+
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+
+  constexpr uint8_t kCachedStartModuleBytes[] = {
+      WASM_MODULE_HEADER,
+      SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+      SECTION(Import, ENTRY_COUNT(1), ADD_COUNT('m'), ADD_COUNT('f'),
+              kExternalFunction, 0),
+      SECTION(Function, ENTRY_COUNT(1), 0),
+      SECTION(Start, 0),
+      SECTION(Code, ENTRY_COUNT(1), ADD_COUNT(0, WASM_NOP, WASM_END))};
+  OwnedBuffer serialized =
+      WasmModuleObject::Compile(isolate(), kCachedStartModuleBytes)
+          .ToLocalChecked()
+          ->GetCompiledModule()
+          .Serialize();
+  ASSERT_FALSE(serialized.empty());
+
+  Local<Object> imports = Object::New(isolate());
+  Local<Object> mod = Object::New(isolate());
+  Local<Function> on_start =
+      Function::New(context, [](const FunctionCallbackInfo<Value>&) {
+        g_start_called = true;
+      }).ToLocalChecked();
+  mod->Set(context, NewString("f"), on_start).Check();
+  imports->Set(context, NewString("m"), mod).Check();
+  context->Global()->Set(context, NewString("imports"), imports).Check();
+
+  // Test both already-terminating before Finish() and termination triggered
+  // inside caching_callback before SetCachedCompiledModuleBytes().
+  for (bool terminate_before_finish : {true, false}) {
+    g_start_called = false;
+    g_streaming.reset();
+    Local<v8::Promise> promise = Local<v8::Promise>::Cast(
+        RunJS("WebAssembly.instantiateStreaming(null, imports)"));
+    std::shared_ptr<WasmStreaming> streaming = std::move(g_streaming);
+    ASSERT_TRUE(streaming);
+
+    streaming->SetHasCompiledModuleBytes();
+    streaming->OnBytesReceived(kCachedStartModuleBytes,
+                               arraysize(kCachedStartModuleBytes));
+    {
+      TryCatch try_catch(isolate());
+      if (terminate_before_finish) {
+        i_isolate()->TerminateExecution();
+        ASSERT_TRUE(i_isolate()->is_execution_terminating());
+      }
+      static bool g_codegen_callback_called = false;
+      g_codegen_callback_called = false;
+      isolate()->SetAllowWasmCodeGenerationCallback(
+          [](Local<Context>, Local<String>) {
+            g_codegen_callback_called = true;
+            return true;
+          });
+      bool set_cached_ok = false;
+      streaming->Finish(
+          [&](WasmStreaming::ModuleCachingInterface& caching_interface) {
+            if (!terminate_before_finish) {
+              i_isolate()->TerminateExecution();
+              ASSERT_TRUE(i_isolate()->is_execution_terminating());
+            }
+            set_cached_ok = caching_interface.SetCachedCompiledModuleBytes(
+                serialized.as_span());
+          });
+      isolate()->SetAllowWasmCodeGenerationCallback(nullptr);
+      EXPECT_FALSE(g_codegen_callback_called);
+      EXPECT_TRUE(set_cached_ok);
+      EXPECT_FALSE(g_start_called);
+      EXPECT_EQ(v8::Promise::kPending, promise->State());
+      EXPECT_FALSE(isolate()->HasPendingBackgroundTasks());
+      EXPECT_TRUE(i_isolate()->is_execution_terminating());
+      EXPECT_TRUE(try_catch.HasTerminated());
+      isolate()->CancelTerminateExecution();
+    }
+    EXPECT_FALSE(i_isolate()->has_exception());
+  }
+
+  g_streaming.reset();
+}
+#endif  // V8_ENABLE_TURBOFAN
+
+TEST_F(ApiWasmTest, WasmCompileDisallowedInJitless) {
+  if (i::v8_flags.wasm_jitless) return;
+  using namespace internal::wasm;  // NOLINT(build/namespaces)
+  Isolate::Scope iscope(isolate());
+  HandleScope scope(isolate());
+  Local<Context> context = Context::New(isolate());
+  Context::Scope context_scope(context);
+#ifndef V8_JITLESS
+  FLAG_VALUE_SCOPE(jitless, true);
+#endif
+
+  constexpr uint8_t kModuleWithFunctionBytes[] = {
+      WASM_MODULE_HEADER, SECTION(Type, ENTRY_COUNT(1), SIG_ENTRY_v_v),
+      SECTION(Function, ENTRY_COUNT(1), 0),
+      SECTION(Code, ENTRY_COUNT(1), ADD_COUNT(0, WASM_END))};
+
+  // WasmModuleObject::Compile() fails with a CompileError.
+  {
+    TryCatch try_catch(isolate());
+    MaybeLocal<WasmModuleObject> maybe_module =
+        WasmModuleObject::Compile(isolate(), kModuleWithFunctionBytes);
+    CHECK(maybe_module.IsEmpty());
+    CHECK(try_catch.HasCaught());
+    CHECK(try_catch.Exception()->IsNativeError());
+  }
+
+  // WasmModuleCompilation delivers a CompileError to its callback.
+  {
+    TryCatch try_catch(isolate());
+    WasmModuleCompilation compilation;
+    compilation.OnBytesReceived(kModuleWithFunctionBytes,
+                                sizeof(kModuleWithFunctionBytes));
+    WasmModuleCompilation::ModuleCachingCallback no_caching_callback;
+    Global<Value> error;
+    compilation.Finish(
+        isolate(), no_caching_callback,
+        [this, &error](std::variant<Local<WasmModuleObject>, Local<Value>>
+                           module_or_error) {
+          CHECK(std::holds_alternative<Local<Value>>(module_or_error));
+          CHECK(error.IsEmpty());
+          error.Reset(isolate(), std::get<Local<Value>>(module_or_error));
+        });
+    EmptyMessageQueues();
+    CHECK(!error.IsEmpty());
+    CHECK(error.Get(isolate())->IsNativeError());
+    CHECK(!try_catch.HasCaught());
+    CHECK(!isolate()->HasPendingException());
+  }
+
+  // WasmModuleCompilation::Abort() is a safe no-op in jitless mode.
+  {
+    WasmModuleCompilation compilation;
+    compilation.OnBytesReceived(kModuleWithFunctionBytes,
+                                sizeof(kModuleWithFunctionBytes));
+    compilation.Abort();
+  }
+}
+
+TEST_F(ApiWasmTest, WasmModuleCompilation_DisallowedCodegen) {
+  Isolate::Scope iscope(isolate());
+  HandleScope scope(isolate());
+  Local<Context> creation_context = Context::New(isolate());
+  Local<Context> other_context = Context::New(isolate());
+
+  Local<WasmModuleObject> module;
+  {
+    Context::Scope cscope(creation_context);
+    WasmModuleCompilation compilation;
+    module = FinishModuleCompilation(compilation, kMinimalWasmModuleBytes);
+  }
+
+  isolate()->SetAllowWasmCodeGenerationCallback(
+      [](Local<Context>, Local<String>) { return false; });
+
+  // Instantiation succeeds in the creation context where `is_esm` is scoped.
+  {
+    Context::Scope cscope(creation_context);
+    TryCatch try_catch(isolate());
+    CHECK(creation_context->Global()
+              ->Set(creation_context,
+                    String::NewFromUtf8Literal(isolate(), "mod"), module)
+              .FromJust());
+    Local<Value> instance = RunJS("new WebAssembly.Instance(mod)");
+    EXPECT_FALSE(try_catch.HasCaught());
+    EXPECT_FALSE(instance.IsEmpty());
+  }
+
+  // Instantiation fails in a different context when Wasm codegen is disallowed.
+  {
+    Context::Scope cscope(other_context);
+    TryCatch try_catch(isolate());
+    CHECK(other_context->Global()
+              ->Set(other_context, String::NewFromUtf8Literal(isolate(), "mod"),
+                    module)
+              .FromJust());
+    Local<String> script_src =
+        String::NewFromUtf8Literal(isolate(), "new WebAssembly.Instance(mod)");
+    Local<Script> script =
+        Script::Compile(other_context, script_src).ToLocalChecked();
+    MaybeLocal<Value> result = script->Run(other_context);
+    EXPECT_TRUE(result.IsEmpty());
+    EXPECT_TRUE(try_catch.HasCaught());
+  }
+
+  isolate()->SetAllowWasmCodeGenerationCallback(nullptr);
 }
 
 }  // namespace v8

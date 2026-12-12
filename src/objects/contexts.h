@@ -84,10 +84,6 @@ enum ContextLookupFlags {
 
 #define NATIVE_CONTEXT_FIELDS(V)                                               \
   V(GLOBAL_PROXY_INDEX, JSGlobalProxy, global_proxy_object)                    \
-  /* TODO(ishell): Actually we store exactly EmbedderDataArray here but */     \
-  /* it's already UBSan-fiendly and doesn't require a star... So declare */    \
-  /* it as a HeapObject for now. */                                            \
-  V(EMBEDDER_DATA_INDEX, HeapObject, embedder_data)                            \
   V(CONTINUATION_PRESERVED_EMBEDDER_DATA_INDEX, HeapObject,                    \
     continuation_preserved_embedder_data)                                      \
   V(GENERATOR_NEXT_INTERNAL, JSFunction, generator_next_internal)              \
@@ -125,6 +121,13 @@ enum ContextLookupFlags {
   V(RAB_GSAB_FLOAT32_ARRAY_MAP_INDEX, Map, rab_gsab_float32_array_map)         \
   V(RAB_GSAB_FLOAT64_ARRAY_MAP_INDEX, Map, rab_gsab_float64_array_map)         \
   V(RAB_GSAB_FLOAT16_ARRAY_MAP_INDEX, Map, rab_gsab_float16_array_map)         \
+  /* All primitive constructor functions. These must appear early because */   \
+  /* their index is stored in a uint8_t in Map. */                             \
+  V(BIGINT_FUNCTION_INDEX, JSFunction, bigint_function)                        \
+  V(BOOLEAN_FUNCTION_INDEX, JSFunction, boolean_function)                      \
+  V(NUMBER_FUNCTION_INDEX, JSFunction, number_function)                        \
+  V(STRING_FUNCTION_INDEX, JSFunction, string_function)                        \
+  V(SYMBOL_FUNCTION_INDEX, JSFunction, symbol_function)                        \
   /* Below is alpha-sorted */                                                  \
   V(ABSTRACT_MODULE_SOURCE_FUNCTION_INDEX, JSFunction,                         \
     abstract_module_source_function)                                           \
@@ -144,8 +147,6 @@ enum ContextLookupFlags {
   V(ASYNC_FUNCTION_OBJECT_MAP_INDEX, Map, async_function_object_map)           \
   V(ASYNC_GENERATOR_FUNCTION_FUNCTION_INDEX, JSFunction,                       \
     async_generator_function_function)                                         \
-  V(BIGINT_FUNCTION_INDEX, JSFunction, bigint_function)                        \
-  V(BOOLEAN_FUNCTION_INDEX, JSFunction, boolean_function)                      \
   V(BOUND_FUNCTION_WITH_CONSTRUCTOR_MAP_INDEX, Map,                            \
     bound_function_with_constructor_map)                                       \
   V(BOUND_FUNCTION_WITHOUT_CONSTRUCTOR_MAP_INDEX, Map,                         \
@@ -234,6 +235,8 @@ enum ContextLookupFlags {
   V(ITERATOR_CONCAT_HELPER_MAP_INDEX, Map, iterator_concat_helper_map)         \
   V(ITERATOR_ZIP_HELPER_MAP_INDEX, Map, iterator_zip_helper_map)               \
   V(ITERATOR_ZIP_KEYED_HELPER_MAP_INDEX, Map, iterator_zip_keyed_helper_map)   \
+  V(ITERATOR_CHUNKS_HELPER_MAP_INDEX, Map, iterator_chunks_helper_map)         \
+  V(ITERATOR_WINDOWS_HELPER_MAP_INDEX, Map, iterator_windows_helper_map)       \
   V(ITERATOR_FUNCTION_INDEX, JSFunction, iterator_function)                    \
   V(VALID_ITERATOR_WRAPPER_MAP_INDEX, Map, valid_iterator_wrapper_map)         \
   V(ITERATOR_RESULT_MAP_INDEX, Map, iterator_result_map)                       \
@@ -290,7 +293,6 @@ enum ContextLookupFlags {
   V(MATH_RANDOM_CACHE_INDEX, (UnionOf<Undefined, FixedDoubleArray>),           \
     math_random_cache)                                                         \
   V(NORMALIZED_MAP_CACHE_INDEX, Object, normalized_map_cache)                  \
-  V(NUMBER_FUNCTION_INDEX, JSFunction, number_function)                        \
   V(OBJECT_FUNCTION_INDEX, JSFunction, object_function)                        \
   V(OBJECT_FUNCTION_PROTOTYPE_INDEX, JSObject, object_function_prototype)      \
   V(OBJECT_FUNCTION_PROTOTYPE_MAP_INDEX, Map, object_function_prototype_map)   \
@@ -347,19 +349,12 @@ enum ContextLookupFlags {
     initial_array_prototype_validity_cell)                                     \
   /* All *_FUNCTION_MAP_INDEX definitions used by Context::FunctionMapIndex */ \
   /* must remain together. */                                                  \
-  V(SLOPPY_FUNCTION_MAP_INDEX, Map, sloppy_function_map)                       \
-  V(SLOPPY_FUNCTION_WITH_NAME_MAP_INDEX, Map, sloppy_function_with_name_map)   \
-  V(SLOPPY_FUNCTION_WITHOUT_PROTOTYPE_MAP_INDEX, Map,                          \
-    sloppy_function_without_prototype_map)                                     \
-  V(SLOPPY_FUNCTION_WITH_READONLY_PROTOTYPE_MAP_INDEX, Map,                    \
-    sloppy_function_with_readonly_prototype_map)                               \
-  V(STRICT_FUNCTION_MAP_INDEX, Map, strict_function_map)                       \
-  V(STRICT_FUNCTION_WITH_NAME_MAP_INDEX, Map, strict_function_with_name_map)   \
-  V(STRICT_FUNCTION_WITH_READONLY_PROTOTYPE_MAP_INDEX, Map,                    \
-    strict_function_with_readonly_prototype_map)                               \
-  V(STRICT_FUNCTION_WITHOUT_PROTOTYPE_MAP_INDEX, Map,                          \
-    strict_function_without_prototype_map)                                     \
+  V(FUNCTION_MAP_INDEX, Map, function_map)                                     \
+  V(FUNCTION_WITH_NAME_MAP_INDEX, Map, function_with_name_map)                 \
+  V(FUNCTION_WITHOUT_PROTOTYPE_MAP_INDEX, Map, function_without_prototype_map) \
   V(METHOD_WITH_NAME_MAP_INDEX, Map, method_with_name_map)                     \
+  V(FUNCTION_WITH_READONLY_PROTOTYPE_MAP_INDEX, Map,                           \
+    function_with_readonly_prototype_map)                                      \
   V(ASYNC_FUNCTION_MAP_INDEX, Map, async_function_map)                         \
   V(ASYNC_FUNCTION_WITH_NAME_MAP_INDEX, Map, async_function_with_name_map)     \
   V(GENERATOR_FUNCTION_MAP_INDEX, Map, generator_function_map)                 \
@@ -369,9 +364,7 @@ enum ContextLookupFlags {
   V(ASYNC_GENERATOR_FUNCTION_WITH_NAME_MAP_INDEX, Map,                         \
     async_generator_function_with_name_map)                                    \
   V(CLASS_FUNCTION_MAP_INDEX, Map, class_function_map)                         \
-  V(STRING_FUNCTION_INDEX, JSFunction, string_function)                        \
   V(STRING_FUNCTION_PROTOTYPE_MAP_INDEX, Map, string_function_prototype_map)   \
-  V(SYMBOL_FUNCTION_INDEX, JSFunction, symbol_function)                        \
   V(IS_WASM_JS_INSTALLED_INDEX, Smi, is_wasm_js_installed)                     \
   V(IS_WASM_JSPI_INSTALLED_INDEX, Smi, is_wasm_jspi_installed)                 \
   V(WASM_WEBASSEMBLY_OBJECT_INDEX, JSObject, wasm_webassembly_object)          \
@@ -405,9 +398,12 @@ enum ContextLookupFlags {
   V(EVAL_ERROR_FUNCTION_INDEX, JSFunction, eval_error_function)                \
   V(AGGREGATE_ERROR_FUNCTION_INDEX, JSFunction, aggregate_error_function)      \
   V(GLOBAL_EVAL_FUN_INDEX, JSFunction, global_eval_fun)                        \
+  V(GLOBAL_EVAL_RETURN_FIRST_ARG_FUN_INDEX, JSFunction,                        \
+    global_eval_return_first_arg_fun)                                          \
   V(GLOBAL_PARSE_FLOAT_FUN_INDEX, JSFunction, global_parse_float_fun)          \
   V(GLOBAL_PARSE_INT_FUN_INDEX, JSFunction, global_parse_int_fun)              \
   V(GLOBAL_PROXY_FUNCTION_INDEX, JSFunction, global_proxy_function)            \
+  V(GLOBAL_QUEUE_MICROTASK_FUN_INDEX, JSFunction, global_queue_microtask_fun)  \
   V(MAP_DELETE_INDEX, JSFunction, map_delete)                                  \
   V(MAP_GET_INDEX, JSFunction, map_get)                                        \
   V(MAP_HAS_INDEX, JSFunction, map_has)                                        \
@@ -444,8 +440,6 @@ enum ContextLookupFlags {
   V(WEAKSET_ADD_INDEX, JSFunction, weakset_add)                                \
   V(WRAPPED_FUNCTION_MAP_INDEX, Map, wrapped_function_map)                     \
   V(RETAINED_MAPS, Object, retained_maps)                                      \
-  V(SHARED_SPACE_JS_OBJECT_HAS_INSTANCE_INDEX, JSFunction,                     \
-    shared_space_js_object_has_instance)                                       \
   NATIVE_CONTEXT_FIELDS_TEMPORAL(V)
 
 // JSFunctions are pairs (context, function code), sometimes also called
@@ -558,7 +552,11 @@ V8_OBJECT class Context : public HeapObject {
     // This slot only exists if ScopeInfo::HasContextExtensionSlot returns true.
     EXTENSION_INDEX,
 
-// These slots are only in native contexts.
+    // These slots are only in native contexts.
+    FIRST_EMBEDDER_DATA_INDEX,
+    LAST_EMBEDDER_DATA_INDEX =
+        FIRST_EMBEDDER_DATA_INDEX +
+        V8_EMBEDDER_DATA_ARRAY_SIZE * kEmbedderDataSlotSizeInTaggedSlots - 1,
 #define NATIVE_CONTEXT_SLOT(index, type, name) index,
     NATIVE_CONTEXT_FIELDS(NATIVE_CONTEXT_SLOT)
 #undef NATIVE_CONTEXT_SLOT
@@ -585,12 +583,19 @@ V8_OBJECT class Context : public HeapObject {
 
   // A region of native context entries containing maps for functions created
   // by Builtin::kFastNewClosure.
-  static const int FIRST_FUNCTION_MAP_INDEX = SLOPPY_FUNCTION_MAP_INDEX;
+  static const int FIRST_FUNCTION_MAP_INDEX = FUNCTION_MAP_INDEX;
   static const int LAST_FUNCTION_MAP_INDEX = CLASS_FUNCTION_MAP_INDEX;
 
   static const int FIRST_FIXED_TYPED_ARRAY_FUN_INDEX = UINT8_ARRAY_FUN_INDEX;
   static const int FIRST_RAB_GSAB_TYPED_ARRAY_MAP_INDEX =
       RAB_GSAB_UINT8_ARRAY_MAP_INDEX;
+
+  // Primitive constructor function indices are stored in a uint8_t in Map.
+  static_assert(BIGINT_FUNCTION_INDEX <= kMaxUInt8);
+  static_assert(BOOLEAN_FUNCTION_INDEX <= kMaxUInt8);
+  static_assert(NUMBER_FUNCTION_INDEX <= kMaxUInt8);
+  static_assert(STRING_FUNCTION_INDEX <= kMaxUInt8);
+  static_assert(SYMBOL_FUNCTION_INDEX <= kMaxUInt8);
 
   static const int kNoContext = 0;
 
@@ -687,8 +692,7 @@ V8_OBJECT class Context : public HeapObject {
                                VariableMode* variable_mode,
                                bool* is_sloppy_function_name = nullptr);
 
-  V8_EXPORT_PRIVATE static int FunctionMapIndex(LanguageMode language_mode,
-                                                FunctionKind kind,
+  V8_EXPORT_PRIVATE static int FunctionMapIndex(FunctionKind kind,
                                                 bool has_shared_name);
 
   static int ArrayMapIndex(ElementsKind elements_kind) {
@@ -742,7 +746,8 @@ V8_OBJECT class Context : public HeapObject {
                            WriteBarrierMode mode = UPDATE_WRITE_BARRIER);
 
  public:
-  TaggedMember<Smi> length_;
+  V8_TQ_CONST TaggedMember<Smi> length_;
+  V8_TQ_TAIL_LENGTH(length);
   FLEXIBLE_ARRAY_MEMBER(TaggedMember<Object>, elements);
 } V8_OBJECT_END;
 
@@ -844,20 +849,25 @@ V8_OBJECT class NativeContext : public Context {
   DECL_PRINTER(NativeContext)
   DECL_VERIFIER(NativeContext)
 
+  static constexpr int GetEmbedderFieldOffset(int index) {
+    return kEmbedderDataOffset + (kEmbedderDataSlotSize * index);
+  }
+
   // Layout description.
-#define NATIVE_CONTEXT_FIELDS_DEF(V)                                        \
-  /* TODO(ishell): move definition of common context offsets to Context. */ \
-  V(kStartOfNativeContextFieldsOffset,                                      \
-    (FIRST_WEAK_SLOT - MIN_CONTEXT_EXTENDED_SLOTS) * kTaggedSize)           \
-  V(kEndOfStrongFieldsOffset, 0)                                            \
-  V(kStartOfWeakFieldsOffset,                                               \
-    (NATIVE_CONTEXT_SLOTS - FIRST_WEAK_SLOT) * kTaggedSize)                 \
-  V(kEndOfWeakFieldsOffset, 0)                                              \
-  V(kEndOfNativeContextFieldsOffset, 0)                                     \
-  V(kEndOfTaggedFieldsOffset, 0)                                            \
-  /* Raw data. */                                                           \
-  V(kMicrotaskQueueOffset, kMicrotaskQueueSlotSize)                         \
-  /* Total size. */                                                         \
+#define NATIVE_CONTEXT_FIELDS_DEF(V)                                         \
+  /* TODO(ishell): move definition of common context offsets to Context. */  \
+  V(kEmbedderDataOffset, V8_EMBEDDER_DATA_ARRAY_SIZE* kEmbedderDataSlotSize) \
+  V(kStartOfNativeContextFieldsOffset,                                       \
+    (FIRST_WEAK_SLOT - LAST_EMBEDDER_DATA_INDEX - 1) * kTaggedSize)          \
+  V(kEndOfStrongFieldsOffset, 0)                                             \
+  V(kStartOfWeakFieldsOffset,                                                \
+    (NATIVE_CONTEXT_SLOTS - FIRST_WEAK_SLOT) * kTaggedSize)                  \
+  V(kEndOfWeakFieldsOffset, 0)                                               \
+  V(kEndOfNativeContextFieldsOffset, 0)                                      \
+  V(kEndOfTaggedFieldsOffset, 0)                                             \
+  /* Raw data. */                                                            \
+  V(kMicrotaskQueueOffset, kMicrotaskQueueSlotSize)                          \
+  /* Total size. */                                                          \
   V(kSize, 0)
 
   DEFINE_FIELD_OFFSET_CONSTANTS(Context::kExtendedHeaderSize,
@@ -881,7 +891,9 @@ V8_OBJECT class NativeContext : public Context {
   // TaggedMember<Object> elements_[Context::NATIVE_CONTEXT_SLOTS];
   // CppHeapMember<MicrotaskQueue> microtask_queue_;
 
-  static_assert(OffsetOfElementAt(EMBEDDER_DATA_INDEX) ==
+  static_assert(OffsetOfElementAt(FIRST_EMBEDDER_DATA_INDEX) ==
+                Internals::kNativeContextEmbedderDataOffset);
+  static_assert(kEmbedderDataOffset ==
                 Internals::kNativeContextEmbedderDataOffset);
 } V8_OBJECT_END;
 
@@ -901,7 +913,6 @@ V8_OBJECT class ScriptContextTable
   inline SafeHeapObjectSize length() const {
     return SafeHeapObjectSize(length_);
   }
-  inline SafeHeapObjectSize ulength() const { return length(); }
   inline void set_length(uint32_t value) { length_ = value; }
 
   inline SafeHeapObjectSize length(AcquireLoadTag) const;
@@ -940,9 +951,10 @@ V8_OBJECT class ScriptContextTable
       (TAGGED_SIZE_8_BYTES ? kTaggedSize : kApiInt32Size);
 
  public:
-  uint32_t capacity_;
+  V8_TQ_CONST uint32_t capacity_;
   uint32_t length_;
   TaggedMember<NameToIndexHashTable> names_to_context_index_;
+  V8_TQ_TAIL_LENGTH(capacity);
   FLEXIBLE_ARRAY_MEMBER(typename Super::ElementMemberT, objects);
 } V8_OBJECT_END;
 
@@ -996,7 +1008,7 @@ V8_OBJECT class ContextCell : public HeapObject {
 
   TaggedMember<JSAny> tagged_value_;
   TaggedMember<DependentCode> dependent_code_;
-  std::atomic<State> state_;
+  std::atomic<State> state_ V8_TQ_TYPE(int32);
 #if TAGGED_SIZE_8_BYTES
   uint32_t optional_padding_;
 #endif  // TAGGED_SIZE_8_BYTES

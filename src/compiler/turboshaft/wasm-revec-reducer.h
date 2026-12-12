@@ -688,6 +688,11 @@ class WasmRevecAnalyzer {
     return use_map_->uses(node);
   }
 
+  // Returns true if {use} requires a Simd128 input extracted from a packed
+  // Simd256 operand (because {use} is not packed, is force-packed, is a packed
+  // extension op, or is the first store of an ascending packed store).
+  bool UseNeedsExtract(OpIndex use);
+
   bool HasReorderInput(OpIndex node) { return reorder_inputs_.contains(node); }
 
   ZoneUnorderedSet<OpIndex>& GetSharedOpIndexSet() { return shared_set_; }
@@ -745,25 +750,9 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
     DCHECK(!pnode->is_force_packing());
 
     for (OpIndex use : analyzer_.uses(ig_index)) {
-      PackNode* use_pnode = analyzer_.GetPackNode(use);
-      if (use_pnode != nullptr && !use_pnode->is_force_packing()) {
-        DCHECK_GE(use_pnode->nodes().size(), 2);
-        const Operation& use_op = __ input_graph().Get(use);
-
-        // Extract128 is needed for the additional Simd128 store before
-        // Simd256 store in case of OOB trap at the higher 128-bit address.
-        bool is_first_store = use_op.opcode == Opcode::kStore &&
-                              use_pnode->nodes()[0] == use &&
-                              use_pnode->nodes()[0] < use_pnode->nodes()[1];
-
-        // Packed extension unary/binary ops still use SIMD128 inputs
-        // and need an Extract128 node.
-        if (!IsExtensionOp(use_op) && !is_first_store) {
-          continue;
-        }
+      if (analyzer_.UseNeedsExtract(use)) {
+        return __ Simd256Extract128Lane(og_index, lane);
       }
-
-      return __ Simd256Extract128Lane(og_index, lane);
     }
 
     // We return Invalid() to indicate that this node can be dropped, because
@@ -840,7 +829,7 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
         // Needs to update offset and base to align with node0.
         const Simd128LoadTransformOp& op0 =
             __ input_graph()
-                .Get(pnode -> nodes()[0])
+                .Get(pnode->nodes()[0])
                 .template Cast<Simd128LoadTransformOp>();
         const WordBinopOp& add_op0 =
             __ input_graph().Get(op0.base()).template Cast<WordBinopOp>();
@@ -856,10 +845,8 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
             __ output_graph().Get(add_op.right()).template Cast<ConstantOp>();
 
         if (offset0 != offset1) {
-          V<WordPtr> og_offset0 = __ WordPtrConstant(offset0.word64());
-          base = V<WordPtr>::Cast(__ WordBinop(add_op.left(), og_offset0,
-                                               WordBinopOp::Kind::kAdd,
-                                               WordRepresentation::Word64()));
+          static_assert(Is64());
+          base = __ Word64Add(add_op.left<Word64>(), offset0.word64());
         }
       }
 
@@ -900,8 +887,7 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
             (shuffle_pnode->info().splat_index() & lane_mask) * bytes_per_lane;
         const int64_t offset = splat_offset + load.offset;
 
-        V<WordPtr> base = __ WordPtrAdd(__ MapToNewGraph(load.base()),
-                                        __ IntPtrConstant(offset));
+        V<WordPtr> base = __ WordPtrAdd(__ MapToNewGraph(load.base()), offset);
         V<WordPtr> index = load.index().has_value()
                                ? __ MapToNewGraph(load.index().value())
                                : __ IntPtrConstant(0);
@@ -924,7 +910,7 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
     if (!og_index.valid()) {
       const LoadOp& start = analyzer_.GetStartOperation(pnode, ig_index, load)
                                 .template Cast<LoadOp>();
-      DCHECK_EQ(start.base(), load.base());
+      DCHECK(AreEquivalentBases(start.base(), load.base()));
 
       OpIndex base = __ MapToNewGraph(load.base());
       // We need to use {load}'s index here because there could be different
@@ -952,7 +938,7 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
       const StoreOp& start =
           (analyzer_.GetStartOperation(pnode, ig_index, store))
               .template Cast<StoreOp>();
-      DCHECK_EQ(start.base(), store.base());
+      DCHECK(AreEquivalentBases(start.base(), store.base()));
 
       // It's possible that an OOB is trapped at the higher 128-bit address
       // after the lower 128-bit store is executed. To ensure a consistent
@@ -970,7 +956,7 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
       V<Simd256> value = analyzer_.GetReducedInput(pnode);
       DCHECK(value.valid());
       __ Store(base, index, value, store.kind, MemoryRepresentation::Simd256(),
-               store.write_barrier, store.memory_order(), start.offset);
+               store.write_barrier, start.offset);
 
       // Set an arbitrary valid OpIndex here to skip reduce later.
       pnode->SetRevectorizedNode(ig_index);
@@ -1028,7 +1014,7 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
                       .template TryCast<PendingLoopPhiOp>()) {
             __ output_graph().template Replace<PhiOp>(
                 pending_index,
-                base::VectorOf({pending_phi -> first(),
+                base::VectorOf({pending_phi->first(),
                                 analyzer_.GetReducedInput(pnode, 1)}),
                 RegisterRepresentation::Simd256());
             return;
@@ -1293,7 +1279,7 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
          idx = __ input_graph().NextIndex(idx)) {
       if (visited.contains(idx)) {
         DCHECK(!__ input_graph().Get(idx).template Is<PhiOp>());
-        __ template VisitOpAndUpdateMapping<false>(idx, current_input_block);
+        __ InlineOp(idx, current_input_block);
       }
     }
 
@@ -1311,7 +1297,9 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
     // can have a block including operations {a1, a2, b1, b2}, and the
     // SLPTree can be pnode1: (a2, a1), pnode2: (b1, b2) if a2 is input
     // of b1, and a1 is input of b2.
-    for (size_t i = 0; i < pnode->nodes().size(); i++) {
+    const bool swap_order = pnode->nodes()[0] > pnode->nodes()[1];
+    for (size_t idx = 0; idx < pnode->nodes().size(); idx++) {
+      const size_t i = swap_order ? 1 - idx : idx;
       OpIndex cur_index = pnode->nodes()[i];
       if ((*og_index).valid() && cur_index == ig_index) {
         og_inputs[i] = *og_index;
@@ -1482,6 +1470,15 @@ class WasmRevecReducer : public UniformReducerAdapter<WasmRevecReducer, Next> {
       default:
         UNREACHABLE();
     }
+  }
+
+  bool AreEquivalentBases(OpIndex base0, OpIndex base1) {
+    if (base0 == base1) return true;
+    const LoadOp* load0 =
+        __ input_graph().Get(base0).template TryCast<LoadOp>();
+    const LoadOp* load1 =
+        __ input_graph().Get(base1).template TryCast<LoadOp>();
+    return load0 && load1 && load0->kind.is_immutable && *load0 == *load1;
   }
 
   const wasm::WasmModule* module_{__ data()->wasm_module()};

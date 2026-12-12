@@ -32,7 +32,6 @@ void SimplificationAndNormalizationPhase::Run(PipelineData* data,
 }
 
 bool Pipeline::AllocateRegisters(const RegisterConfiguration* config,
-                                 CallDescriptor* call_descriptor,
                                  bool run_verifier) {
   // Don't track usage for this zone in compiler stats.
   std::unique_ptr<Zone> verifier_zone;
@@ -43,7 +42,7 @@ bool Pipeline::AllocateRegisters(const RegisterConfiguration* config,
     verifier_zone.reset(
         new Zone(allocator, kRegisterAllocatorVerifierZoneName));
     verifier = verifier_zone->New<RegisterAllocatorVerifier>(
-        verifier_zone.get(), config, data()->sequence(), data()->frame());
+        verifier_zone.get(), data()->sequence(), data()->frame());
   }
 
 #ifdef DEBUG
@@ -52,7 +51,11 @@ bool Pipeline::AllocateRegisters(const RegisterConfiguration* config,
   data_->sequence()->ValidateDeferredBlockExitPaths();
 #endif
 
-  data_->InitializeRegisterComponent(config, call_descriptor);
+  data_->InitializeRegisterComponent(config);
+  struct V8_NODISCARD ClearRegisterComponentScope {
+    PipelineData* data;
+    ~ClearRegisterComponentScope() { data->ClearRegisterComponent(); }
+  } clear_register_component{data_};
 
   RUN_MAYBE_ABORT(MeetRegisterConstraintsPhase);
   RUN_MAYBE_ABORT(ResolvePhisPhase);
@@ -83,8 +86,21 @@ bool Pipeline::AllocateRegisters(const RegisterConfiguration* config,
     RUN_MAYBE_ABORT(AllocateSimd128RegistersPhase<LinearScanAllocator>);
   }
 
-  RUN_MAYBE_ABORT(DecideSpillingModePhase);
   RUN_MAYBE_ABORT(AssignSpillSlotsPhase);
+
+  // The prologue grows the frame with a single stack pointer decrement, before
+  // the function entry stack check runs. A frame no larger than the smallest OS
+  // page cannot step over a guard page, so bail out rather than emit an
+  // unchecked stack pointer jump of arbitrary size.
+  // When replacing this bailout with a different strategy, consider doing the
+  // same in Maglev as well.
+  if (data_->info()->IsOptimizing() &&
+      data_->frame()->GetTotalFrameSlotCount() >
+          Frame::kMaxOptimizedJSFrameSlots) {
+    data_->info()->AbortOptimization(BailoutReason::kFunctionTooBig);
+    return false;
+  }
+
   RUN_MAYBE_ABORT(CommitAssignmentPhase);
 
   // TODO(chromium:725559): remove this check once
@@ -117,7 +133,6 @@ bool Pipeline::AllocateRegisters(const RegisterConfiguration* config,
                                        data_->register_allocation_data());
   }
 
-  data()->ClearRegisterComponent();
   return true;
 }
 
@@ -127,6 +142,7 @@ bool Pipeline::AllocateRegisters(const RegisterConfiguration* config,
     const ProfileDataFromFile* profile, int initial_graph_hash) {
   // Run code generation. If we optimize jumps, we repeat this a second time.
   data()->InitializeCodegenComponent(osr_helper, jump_optimization_info);
+  ClearComponentsOnFailureScope clear_on_failure(data());
 
   // Perform instruction selection and register allocation.
   if (!PrepareForInstructionSelection(profile)) return false;
@@ -152,6 +168,7 @@ bool Pipeline::AllocateRegisters(const RegisterConfiguration* config,
     // Generate the final machine code.
     if (!AssembleCode(linkage)) return false;
   }
+  clear_on_failure.MarkSucceeded();
   return true;
 }
 
@@ -159,9 +176,9 @@ void BuiltinPipeline::OptimizeBuiltin() {
   Tracing::Scope tracing_scope(data()->info());
 
   CHECK(Run<CsaEarlyMachineOptimizationPhase>());
+  CHECK(Run<CsaBranchEliminationPhase>());
   CHECK(Run<CsaLoadEliminationPhase>());
   CHECK(Run<CsaLateEscapeAnalysisPhase>());
-  CHECK(Run<CsaBranchEliminationPhase>());
 
   if (data()->isolate()->builtins_effects_analyzer() != nullptr) {
     // Effect computations has to run before CsaMemoryOptimizationPhase, so that

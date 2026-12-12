@@ -90,18 +90,12 @@ transitioning builtin CreateObjectWithoutProperties(
     implicit context: Context)(prototype: JSAny): JSAny {
   try {
     let map: Map;
-    let properties: NameDictionary|SwissNameDictionary|EmptyFixedArray;
+    let properties: NameDictionary|EmptyFixedArray;
     typeswitch (prototype) {
       case (Null): {
         map = *NativeContextSlot(
             ContextSlot::SLOW_OBJECT_WITH_NULL_PROTOTYPE_MAP);
-        @if(V8_ENABLE_SWISS_NAME_DICTIONARY) {
-          properties =
-              AllocateSwissNameDictionary(kSwissNameDictionaryInitialCapacity);
-        }
-        @ifnot(V8_ENABLE_SWISS_NAME_DICTIONARY) {
-          properties = AllocateNameDictionary(kNameDictionaryInitialCapacity);
-        }
+        properties = AllocateNameDictionary(kNameDictionaryInitialCapacity);
       }
       case (prototype: JSReceiver): {
         properties = kEmptyFixedArray;
@@ -118,6 +112,18 @@ transitioning builtin CreateObjectWithoutProperties(
               const theMap = MaybeObjectToStrong(derived_maps.objects[0])
                   otherwise Runtime;
               map = UnsafeCast<Map>(theMap);
+              // Only use the cached map in PrototypeInfo if the prototype
+              // belongs to the same native context, matching
+              // Map::GetObjectCreateMap.
+              // Given that we already have both objectFunction and the initial
+              // map, this is a faster version of BelongsToSameNativeContextAs.
+              const constructor =
+                  map.constructor_or_back_pointer_or_native_context;
+              const isSameContext: bool =
+                  TaggedEqual(constructor, objectFunction);
+              dcheck(
+                  isSameContext == BelongsToSameNativeContextAs(map, context));
+              if (!isSameContext) goto Runtime;
             }
           }
         }
@@ -191,10 +197,10 @@ transitioning javascript builtin ObjectPrototypeToLocaleString(
   // 1. Let O be the this value.
   // 2. Return ? Invoke(O, "toString").
   if (receiver == Null || receiver == Undefined) deferred {
-      ThrowTypeError(
-          MessageTemplate::kCalledOnNullOrUndefined,
-          'Object.prototype.toLocaleString');
-    }
+    ThrowTypeError(
+        MessageTemplate::kCalledOnNullOrUndefined,
+        'Object.prototype.toLocaleString');
+  }
   const method = GetProperty(receiver, 'toString');
   return Call(context, method, receiver);
 }

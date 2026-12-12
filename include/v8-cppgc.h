@@ -19,6 +19,7 @@
 
 namespace cppgc {
 class AllocationHandle;
+class AllocationSampler;
 class HeapHandle;
 }  // namespace cppgc
 
@@ -42,6 +43,18 @@ struct V8_EXPORT CppHeapCreateParams {
 
   std::vector<std::unique_ptr<cppgc::CustomSpaceBase>> custom_spaces;
   /**
+   * Specifies whether conservative stack scan is supported. When conservative
+   * stack scan is not supported, `marking_support` must be set to
+   * `cppgc::Heap::MarkingType::kAtomic`. V8 major GCs with a non-empty stack
+   * will not collect the CppHeap (treating C++ references as strong roots) and
+   * instead schedule a non-nestable task to collect the CppHeap without stack
+   * through the provided Platform. If such tasks are not supported by the
+   * Platform, the embedder must take care of invoking the GC explicitly with
+   * `EmbedderStackState::kNoHeapPointers`.
+   */
+  cppgc::Heap::StackSupport stack_support =
+      cppgc::Heap::StackSupport::kSupportsConservativeStackScan;
+  /**
    * Specifies which kind of marking are supported by the heap. The type may be
    * further reduced via runtime flags when attaching the heap to an Isolate.
    */
@@ -56,8 +69,14 @@ struct V8_EXPORT CppHeapCreateParams {
   /**
    * Optional marker representing the stack start of the thread creating the
    * heap.
+   * TODO(540324230): Remove once embedders migrate to StackStartScope.
    */
+  V8_DEPRECATE_SOON("Use StackStartScope instead.")
   std::optional<cppgc::StackStartMarker> stack_start_marker = std::nullopt;
+  /**
+   * Optional allocation sampler.
+   */
+  cppgc::AllocationSampler* allocation_sampler = nullptr;
 };
 
 /**

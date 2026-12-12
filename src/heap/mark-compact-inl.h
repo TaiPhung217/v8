@@ -41,10 +41,11 @@ void MarkCompactCollector::MarkRootObject(
     DCHECK_EQ(root, Root::kStackRoots);
     MemoryChunk* chunk = MemoryChunk::FromHeapObject(obj);
     auto* page = SbxCast<MutablePage>(chunk->Metadata());
-    if (chunk->IsEvacuationCandidate()) {
+    if (page->is_evacuation_candidate()) {
       DCHECK(!chunk->InYoungGeneration());
       ReportAbortedEvacuationCandidateDueToFlags(SbxCast<NormalPage>(page));
-    } else if (chunk->InYoungGeneration() && !chunk->IsLargePage()) {
+    } else if (page->owner_identity() == NEW_SPACE) {
+      DCHECK(!page->is_large());
       DCHECK(chunk->IsToPage());
       if (!page->is_quarantined()) {
         page->set_is_quarantined(true);
@@ -73,17 +74,26 @@ void MarkCompactCollector::RecordSlot(MemoryChunk* host_chunk,
   const MemoryChunk* value_chunk = MemoryChunk::FromHeapObject(value);
   if (!value_chunk->IsEvacuationCandidate() &&
       (!static_cast<bool>(kRecordYoung) ||
-       !HeapLayout::InYoungGeneration(value_chunk, value))) {
+       !HeapLayout::InYoungGeneration(value_chunk))) [[likely]] {
     return;
   }
+  RecordSlotSlow<THeapObjectSlot, kRecordYoung>(host_chunk, value_chunk, slot,
+                                                value);
+}
 
+// static
+template <typename THeapObjectSlot, RecordYoungSlot kRecordYoung>
+void MarkCompactCollector::RecordSlotSlow(MemoryChunk* host_chunk,
+                                          const MemoryChunk* value_chunk,
+                                          THeapObjectSlot slot,
+                                          Tagged<HeapObject> value) {
   const auto* isolate = Isolate::Current();
   MutablePage* host_page = SbxCast<MutablePage>(host_chunk->Metadata(isolate));
   const MutablePage* value_page =
       SbxCast<const MutablePage>(value_chunk->Metadata(isolate));
 
   if (static_cast<bool>(kRecordYoung) &&
-      HeapLayout::InYoungGeneration(value_chunk, value)) {
+      HeapLayout::InYoungGeneration(value_chunk)) {
     RememberedSet<OLD_TO_NEW_BACKGROUND>::Insert<AccessMode::ATOMIC>(
         host_page, host_chunk->Offset(slot.address()));
   } else if (value_page->is_executable()) {

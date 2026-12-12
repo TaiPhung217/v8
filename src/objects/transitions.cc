@@ -279,7 +279,6 @@ bool TransitionsAccessor::IsSpecialTransition(ReadOnlyRoots roots,
   return name == roots.nonextensible_symbol() ||
          name == roots.sealed_symbol() || name == roots.frozen_symbol() ||
          name == roots.elements_transition_symbol() ||
-         name == roots.strict_function_transition_symbol() ||
          name == roots.detached_symbol();
 }
 
@@ -391,7 +390,7 @@ DirectHandle<WeakFixedArray> TransitionArray::GrowPrototypeTransitionArray(
     DirectHandle<WeakFixedArray> array, uint32_t new_capacity,
     Isolate* isolate) {
   // Grow array by factor 2 up to MaxCachedPrototypeTransitions.
-  const uint32_t array_len = array->ulength().value();
+  const uint32_t array_len = array->length().value();
   const uint32_t capacity = array_len >= kProtoTransitionHeaderSize
                                 ? array_len - kProtoTransitionHeaderSize
                                 : 0;
@@ -413,12 +412,13 @@ bool TransitionsAccessor::PutPrototypeTransition(Isolate* isolate,
                                                  DirectHandle<Map> map,
                                                  DirectHandle<Object> prototype,
                                                  DirectHandle<Map> target_map) {
+  CHECK(AllowJSObjectModification::IsAllowed(isolate));
   DCHECK(IsUndefined(map->GetBackPointer()));
   DCHECK_NE(map->prototype(), *prototype);
   DCHECK(IsMap(Cast<HeapObject>(*prototype)->map()));
 
   // Only the main thread should write to transition arrays.
-  DCHECK_EQ(ThreadId::Current(), isolate->thread_id());
+  DCHECK_EQ(base::ThreadId::Current(), isolate->thread_id());
 
   // It's OK to read the transition array without holding the
   // full_transition_array_access lock in read mode, since this is only called
@@ -435,9 +435,9 @@ bool TransitionsAccessor::PutPrototypeTransition(Isolate* isolate,
 
   const uint32_t header = TransitionArray::kProtoTransitionHeaderSize;
 
-  DirectHandle<WeakFixedArray> cache(GetPrototypeTransitions(isolate, *map),
-                                     isolate);
-  const uint32_t cache_len = cache->ulength().value();
+  DirectHandle<WeakFixedArray> cache(
+      TransitionsAccessor(isolate, *map).GetPrototypeTransitions(), isolate);
+  const uint32_t cache_len = cache->length().value();
   const uint32_t capacity = cache_len >= header ? cache_len - header : 0;
   const uint32_t transitions =
       TransitionArray::NumberOfPrototypeTransitions(*cache) + 1;
@@ -477,11 +477,13 @@ bool TransitionsAccessor::PutPrototypeTransition(Isolate* isolate,
   return true;
 }
 
-// static
 std::optional<Tagged<Map>> TransitionsAccessor::GetPrototypeTransition(
-    Isolate* isolate, Tagged<Map> map, Tagged<Object> prototype) {
+    Tagged<Object> prototype) {
   DisallowGarbageCollection no_gc;
-  Tagged<WeakFixedArray> cache = GetPrototypeTransitions(isolate, map);
+  if (encoding() != kFullTransitionArray) return {};
+  base::MutexGuardIf guard(isolate_->full_transition_array_access(),
+                           concurrent_access_);
+  Tagged<WeakFixedArray> cache = GetPrototypeTransitions();
   const uint32_t length = TransitionArray::NumberOfPrototypeTransitions(cache);
   for (uint32_t i = 0; i < length; i++) {
     Tagged<MaybeObject> target =
@@ -498,25 +500,17 @@ std::optional<Tagged<Map>> TransitionsAccessor::GetPrototypeTransition(
   return {};
 }
 
-// static
-Tagged<WeakFixedArray> TransitionsAccessor::GetPrototypeTransitions(
-    Isolate* isolate, Tagged<Map> map) {
-  Tagged<MaybeObject> raw_transitions = map->raw_transitions(kAcquireLoad);
-  if (GetEncoding(isolate, raw_transitions) != kFullTransitionArray) {
-    return ReadOnlyRoots(isolate).empty_weak_fixed_array();
+Tagged<WeakFixedArray> TransitionsAccessor::GetPrototypeTransitions() {
+  if (!HasPrototypeTransitions()) {
+    return ReadOnlyRoots(isolate_).empty_weak_fixed_array();
   }
-  Tagged<TransitionArray> transition_array =
-      GetTransitionArray(isolate, raw_transitions);
-  if (!transition_array->HasPrototypeTransitions()) {
-    return ReadOnlyRoots(isolate).empty_weak_fixed_array();
-  }
-  return transition_array->GetPrototypeTransitions();
+  return transitions()->GetPrototypeTransitions();
 }
 
 // static
 void TransitionArray::SetNumberOfPrototypeTransitions(
     Tagged<WeakFixedArray> proto_transitions, uint32_t value) {
-  DCHECK_NE(proto_transitions->ulength().value(), 0);
+  DCHECK_NE(proto_transitions->length().value(), 0);
   proto_transitions->set(kProtoTransitionNumberOfEntriesOffset,
                          Smi::FromUInt(value));
 }

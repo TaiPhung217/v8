@@ -13,6 +13,7 @@
 #include "src/execution/arguments-inl.h"
 #include "src/execution/frames-inl.h"
 #include "src/execution/isolate-inl.h"
+#include "src/interpreter/bytecode-flags-and-tokens.h"
 #include "src/objects/abstract-code-inl.h"
 #include "src/objects/js-array-buffer-inl.h"
 #include "src/objects/objects-inl.h"
@@ -39,7 +40,7 @@ void LogExecution(Isolate* isolate, DirectHandle<JSFunction> function) {
   CodeKind kind = function->abstract_code(isolate)->kind();
   // Not adding "-interpreter" for tooling backwards compatibility.
   if (kind != CodeKind::INTERPRETED_FUNCTION) {
-    event_name += "-";
+    event_name += '-';
     event_name += CodeKindToString(kind);
   }
   LOG(isolate, FunctionEvent(
@@ -154,11 +155,20 @@ Builtin GetTypedBuiltinForUnary(int hint, Builtin current_builtin) noexcept {
 #undef TYPED_UNOP_DISPATCH_CASE
 }
 
-V8_INLINE void UpdateEmbeddedFeedback(Tagged<BytecodeArray> bytecode_array,
-                                      int feedback_offset,
-                                      int current_feedback) {
+// Merges {new_feedback} into the embedded feedback byte and returns the
+// result. Typed stubs report Combine(stub type, observed type), which can be
+// narrower than the byte if the interpreter widened it since the stub was
+// patched in, so the byte must never simply be overwritten.
+template <typename Feedback>
+V8_INLINE int UpdateEmbeddedFeedback(Tagged<BytecodeArray> bytecode_array,
+                                     int feedback_offset, int new_feedback) {
+  using TypeIndex = typename Feedback::TypeIndex;
   feedback_offset -= BytecodeArray::kHeaderSize - kHeapObjectTag;
-  bytecode_array->set(feedback_offset, static_cast<uint8_t>(current_feedback));
+  TypeIndex merged = Feedback::CombineTypeIndex(
+      static_cast<TypeIndex>(bytecode_array->get(feedback_offset)),
+      static_cast<TypeIndex>(new_feedback));
+  bytecode_array->set(feedback_offset, static_cast<uint8_t>(merged));
+  return static_cast<int>(merged);
 }
 
 using GetTypedBuiltinFn = Builtin (*)(int, Builtin);
@@ -203,14 +213,14 @@ V8_INLINE void TryPatchUnaryOpBaselineCode(Isolate* isolate,
   TryPatchBaselineCodeImpl(isolate, current_feedback, GetTypedBuiltinForUnary);
 }
 
+template <typename Feedback>
 V8_INLINE int UpdateEmbeddedFeedbackAndGetCurrent(RuntimeArguments args) {
-  int current_feedback = args.smi_value_at(0);
-  DCHECK_LE(current_feedback, std::numeric_limits<uint8_t>::max());
-  DCHECK_GE(current_feedback, 0);
-  UpdateEmbeddedFeedback(TrustedCast<BytecodeArray>(args[2]),
-                         static_cast<int>(args.number_value_at(3)),
-                         current_feedback);
-  return current_feedback;
+  int new_feedback = args.smi_value_at(0);
+  DCHECK_LT(new_feedback, static_cast<int>(Feedback::kNumTypeIndices));
+  DCHECK_GE(new_feedback, 0);
+  return UpdateEmbeddedFeedback<Feedback>(
+      TrustedCast<BytecodeArray>(args[2]),
+      static_cast<int>(args.number_value_at(3)), new_feedback);
 }
 #endif  // V8_ENABLE_SPARKPLUG_PLUS
 }  // namespace
@@ -273,6 +283,18 @@ RUNTIME_FUNCTION(Runtime_InstallSFICode) {
     DisallowGarbageCollection no_gc;
     Tagged<SharedFunctionInfo> sfi = function->shared();
     DCHECK(sfi->is_compiled());
+    if (function->has_feedback_vector()) {
+      Tagged<FeedbackVector> feedback_vector = function->feedback_vector();
+      CHECK_EQ(feedback_vector->length().value(),
+               sfi->feedback_metadata()->slot_count());
+      CHECK_EQ(feedback_vector->closure_feedback_cell_array()->length().value(),
+               static_cast<uint32_t>(
+                   sfi->feedback_metadata()->create_closure_slot_count()));
+    } else if (function->has_closure_feedback_cell_array()) {
+      CHECK_EQ(function->closure_feedback_cell_array()->length().value(),
+               static_cast<uint32_t>(
+                   sfi->feedback_metadata()->create_closure_slot_count()));
+    }
     Tagged<Code> sfi_code = sfi->GetCode(isolate);
     if (V8_LIKELY(sfi_code->kind() != CodeKind::BASELINE ||
                   function->has_feedback_vector())) {
@@ -506,7 +528,13 @@ void GetOsrOffsetAndFunctionForOSR(Isolate* isolate, BytecodeOffset* osr_offset,
   *function = handle(frame->function(), isolate);
 
   DCHECK(!osr_offset->IsNone());
-  DCHECK((*function)->shared()->HasBytecodeArray());
+  Tagged<SharedFunctionInfo> shared = (*function)->shared();
+  bool has_bytecode_array = shared->HasBytecodeArray();
+  SBXCHECK(has_bytecode_array);
+  Tagged<BytecodeArray> active_bytecode =
+      shared->GetActiveBytecodeArray(isolate);
+  Tagged<BytecodeArray> frame_bytecode = frame->GetBytecodeArray();
+  SBXCHECK_EQ(active_bytecode, frame_bytecode);
 }
 
 Tagged<Object> CompileOptimizedOSR(Isolate* isolate,
@@ -544,7 +572,7 @@ Tagged<Object> CompileOptimizedOSR(Isolate* isolate,
 
 #ifdef DEBUG
   Tagged<DeoptimizationData> data = result->deoptimization_data();
-  DCHECK_EQ(BytecodeOffset(data->OsrBytecodeOffset().value()), osr_offset);
+  DCHECK_EQ(result->osr_offset(), osr_offset);
   DCHECK_GE(data->OsrPcOffset().value(), 0);
 #endif  // DEBUG
 
@@ -618,7 +646,8 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
 
   // Some deopts don't invalidate InstructionStream (e.g. lazy deopts, or when
   // preparing for OSR from Maglev to Turbofan).
-  if (code_validity == Deoptimizer::CodeValidity::kUnaffected) {
+  if (code_validity == Deoptimizer::CodeValidity::kUnaffected ||
+      code_validity == Deoptimizer::CodeValidity::kUnaffectedOsr) {
     // If there's a turbolevved inner OSR loop and a maglevved outer OSR loop,
     // force the outer loop to be turbolevved.
     //
@@ -643,6 +672,23 @@ RUNTIME_FUNCTION(Runtime_NotifyDeoptimized) {
     if (deopt_reason == DeoptimizeReason::kPrepareForOnStackReplacement &&
         function->ActiveTierIsMaglev(isolate)) {
       isolate->tiering_manager()->MarkForTurboFanOptimization(*function);
+    }
+
+    // OSR code that deopts outside of its loop stays cached, so each later
+    // call enters it and may deopt again. Tier up the function itself.
+    if (code_validity == Deoptimizer::CodeValidity::kUnaffectedOsr &&
+        !function->IsTieringRequestedOrInProgress(isolate)) {
+      if (optimized_code->kind() == CodeKind::TURBOFAN_JS) {
+        if (!function->ActiveTierIsTurbofan(isolate)) {
+          isolate->tiering_manager()->MarkForTurboFanOptimization(*function);
+        }
+      } else {
+        DCHECK_EQ(optimized_code->kind(), CodeKind::MAGLEV);
+        if (function->ActiveTierIsIgnition(isolate) ||
+            function->ActiveTierIsBaseline(isolate)) {
+          isolate->tiering_manager()->MarkForMaglevOptimization(*function);
+        }
+      }
     }
 
     return ReadOnlyRoots(isolate).undefined_value();
@@ -826,20 +872,27 @@ RUNTIME_FUNCTION(Runtime_LogOrTraceOptimizedOSREntry) {
 static Tagged<Object> CompileGlobalEval(
     Isolate* isolate, Handle<i::Object> source_object,
     DirectHandle<SharedFunctionInfo> outer_info, LanguageMode language_mode,
-    int eval_scope_info_index, int eval_position) {
+    int eval_scope_info_index, int eval_position,
+    bool private_name_lookup_skips_outer_class) {
   DirectHandle<NativeContext> native_context = isolate->native_context();
 
   // Check if native context allows code generation from
   // strings. Throw an exception if it doesn't.
-  MaybeDirectHandle<String> source;
-  bool unknown_object;
-  std::tie(source, unknown_object) = Compiler::ValidateDynamicCompilationSource(
-      isolate, native_context, source_object);
-  // If the argument is an unhandled string time, bounce to GlobalEval.
-  if (unknown_object) {
-    return native_context->global_eval_fun();
+  std::optional<Compiler::ValidatedCompilationSource> validated =
+      Compiler::ValidateDynamicCompilationSourceForEval(
+          isolate, native_context, source_object,
+          v8::CodeCompilationType::kDirectEval);
+  if (!validated) {
+    return ReadOnlyRoots(isolate).exception();
   }
-  if (source.is_null()) {
+  // If the argument is an unhandled non-String object, return a builtin that
+  // yields the first argument (or undefined if none) directly instead of
+  // bouncing back to GlobalEval, which would invoke the codegen callback a
+  // second time.
+  if (validated->unhandled_object) {
+    return native_context->global_eval_return_first_arg_fun();
+  }
+  if (validated->source.is_null()) {
     Handle<Object> error_message =
         native_context->ErrorMessageForCodeGenerationFromStrings();
     DirectHandle<Object> error;
@@ -855,17 +908,22 @@ static Tagged<Object> CompileGlobalEval(
   DirectHandle<JSFunction> compiled;
   DirectHandle<Context> context(isolate->context(), isolate);
   if (!Is<NativeContext>(*context)) {
-    Tagged<WeakFixedArray> array = Cast<Script>(outer_info->script())->infos();
+    Tagged<Script> script = Cast<Script>(outer_info->script());
+    Tagged<WeakFixedArray> array = script->infos();
     Tagged<ScopeInfo> stored_info;
-    CHECK(array->get(eval_scope_info_index)
-              .GetHeapObjectIfWeak(isolate, &stored_info));
-    CHECK_EQ(stored_info, context->scope_info());
+    if (array->get(eval_scope_info_index)
+            .GetHeapObjectIfWeak(isolate, &stored_info)) {
+      CHECK_EQ(stored_info, context->scope_info());
+    } else {
+      CHECK_EQ(outer_info->GetOuterScopeInfo(), context->scope_info());
+    }
   }
   ASSIGN_RETURN_ON_EXCEPTION_VALUE(
       isolate, compiled,
       Compiler::GetFunctionFromEval(
-          isolate, source.ToHandleChecked(), outer_info, context, language_mode,
-          restriction, kNoSourcePosition, eval_position),
+          isolate, validated->source.ToHandleChecked(), outer_info, context,
+          language_mode, restriction, kNoSourcePosition, eval_position,
+          ParsingWhileDebugging::kNo, private_name_lookup_skips_outer_class),
       ReadOnlyRoots(isolate).exception());
   return *compiled;
 }
@@ -882,13 +940,17 @@ RUNTIME_FUNCTION(Runtime_ResolvePossiblyDirectEval) {
     return *callee;
   }
 
-  DCHECK(is_valid_language_mode(args.smi_value_at(3)));
-  LanguageMode language_mode = static_cast<LanguageMode>(args.smi_value_at(3));
+  int eval_flags = args.smi_value_at(3);
+  LanguageMode language_mode =
+      interpreter::ResolveEvalFlags::LanguageModeBit::decode(eval_flags);
+  bool private_name_lookup_skips_outer_class = interpreter::ResolveEvalFlags::
+      PrivateNameLookupSkipsOuterClassBit::decode(eval_flags);
   DirectHandle<SharedFunctionInfo> outer_info(args.at<JSFunction>(2)->shared(),
                                               isolate);
   return CompileGlobalEval(isolate, args.at<Object>(1), outer_info,
                            language_mode, args.smi_value_at(4),
-                           args.smi_value_at(5));
+                           args.smi_value_at(5),
+                           private_name_lookup_skips_outer_class);
 }
 
 #ifdef V8_ENABLE_SPARKPLUG_PLUS
@@ -898,8 +960,9 @@ RUNTIME_FUNCTION(Runtime_PatchCompareOpBaselineCode) {
   DCHECK_EQ(4, args.length());
 
   DirectHandle<Boolean> compare_result = args.at<Boolean>(1);
-  TryPatchCompareOpBaselineCode(isolate,
-                                UpdateEmbeddedFeedbackAndGetCurrent(args));
+  TryPatchCompareOpBaselineCode(
+      isolate,
+      UpdateEmbeddedFeedbackAndGetCurrent<CompareOperationFeedback>(args));
   return *compare_result;
 }
 
@@ -909,8 +972,9 @@ RUNTIME_FUNCTION(Runtime_PatchCompareOpBaselineCodeAndThrow) {
   DCHECK_EQ(4, args.length());
 
   DirectHandle<Object> exception = args.at<Object>(1);
-  TryPatchCompareOpBaselineCode(isolate,
-                                UpdateEmbeddedFeedbackAndGetCurrent(args));
+  TryPatchCompareOpBaselineCode(
+      isolate,
+      UpdateEmbeddedFeedbackAndGetCurrent<CompareOperationFeedback>(args));
   return isolate->ReThrow(*exception);
 }
 
@@ -920,8 +984,9 @@ RUNTIME_FUNCTION(Runtime_PatchBinopBaselineCode) {
   DCHECK_EQ(4, args.length());
 
   DirectHandle<Object> result = args.at<Object>(1);
-  TryPatchBinaryOpBaselineCode(isolate,
-                               UpdateEmbeddedFeedbackAndGetCurrent(args));
+  TryPatchBinaryOpBaselineCode(
+      isolate,
+      UpdateEmbeddedFeedbackAndGetCurrent<BinaryOperationFeedback>(args));
   return *result;
 }
 
@@ -931,8 +996,9 @@ RUNTIME_FUNCTION(Runtime_PatchBinopBaselineCodeAndThrow) {
   DCHECK_EQ(4, args.length());
 
   DirectHandle<Object> exception = args.at<Object>(1);
-  TryPatchBinaryOpBaselineCode(isolate,
-                               UpdateEmbeddedFeedbackAndGetCurrent(args));
+  TryPatchBinaryOpBaselineCode(
+      isolate,
+      UpdateEmbeddedFeedbackAndGetCurrent<BinaryOperationFeedback>(args));
   return isolate->ReThrow(*exception);
 }
 
@@ -942,8 +1008,9 @@ RUNTIME_FUNCTION(Runtime_PatchUnaryOpBaselineCode) {
   DCHECK_EQ(4, args.length());
 
   DirectHandle<Object> result = args.at<Object>(1);
-  TryPatchUnaryOpBaselineCode(isolate,
-                              UpdateEmbeddedFeedbackAndGetCurrent(args));
+  TryPatchUnaryOpBaselineCode(
+      isolate,
+      UpdateEmbeddedFeedbackAndGetCurrent<BinaryOperationFeedback>(args));
   return *result;
 }
 
@@ -953,8 +1020,9 @@ RUNTIME_FUNCTION(Runtime_PatchUnaryOpBaselineCodeAndThrow) {
   DCHECK_EQ(4, args.length());
 
   DirectHandle<Object> exception = args.at<Object>(1);
-  TryPatchUnaryOpBaselineCode(isolate,
-                              UpdateEmbeddedFeedbackAndGetCurrent(args));
+  TryPatchUnaryOpBaselineCode(
+      isolate,
+      UpdateEmbeddedFeedbackAndGetCurrent<BinaryOperationFeedback>(args));
   return isolate->ReThrow(*exception);
 }
 #endif  // V8_ENABLE_SPARKPLUG_PLUS

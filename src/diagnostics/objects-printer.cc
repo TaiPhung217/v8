@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <array>
 #include <iomanip>
 #include <memory>
 #include <optional>
@@ -11,6 +12,7 @@
 #include "src/base/logging.h"
 #include "src/common/assert-scope.h"
 #include "src/common/globals.h"
+#include "src/common/scoped-modification.h"
 #include "src/diagnostics/disasm.h"
 #include "src/diagnostics/disassembler.h"
 #include "src/execution/frames-inl.h"
@@ -30,7 +32,6 @@
 #include "src/objects/instance-type.h"
 #include "src/objects/js-function-inl.h"
 #include "src/objects/js-objects.h"
-#include "src/objects/js-shared-array.h"
 #include "src/objects/shared-function-info-inl.h"
 #include "src/objects/struct.h"
 #include "src/regexp/regexp.h"
@@ -107,6 +108,21 @@ const char* JSIteratorZipHelperModeToString(JSIteratorZipHelperMode mode) {
 
 std::ostream& operator<<(std::ostream& os, JSIteratorZipHelperMode mode) {
   return os << JSIteratorZipHelperModeToString(mode);
+}
+
+const char* JSIteratorWindowsHelperModeToString(
+    JSIteratorWindowsHelperMode mode) {
+  switch (mode) {
+    case JSIteratorWindowsHelperMode::kOnlyFull:
+      return "ONLY_FULL";
+    case JSIteratorWindowsHelperMode::kAllowPartial:
+      return "ALLOW_PARTIAL";
+  }
+  UNREACHABLE();
+}
+
+std::ostream& operator<<(std::ostream& os, JSIteratorWindowsHelperMode mode) {
+  return os << JSIteratorWindowsHelperModeToString(mode);
 }
 
 void Print(Tagged<Object> obj) {
@@ -250,11 +266,6 @@ void PrintDictionaryContents(std::ostream& os, Tagged<T> dict) {
 
   if (dict->Capacity() == 0) return;
 
-#ifdef V8_ENABLE_SWISS_NAME_DICTIONARY
-  Isolate* isolate = Isolate::Current();
-  // IterateEntries for SwissNameDictionary needs to create a handle.
-  HandleScope scope(isolate);
-#endif
   for (InternalIndex i : dict->IterateEntries()) {
     Tagged<Object> k;
     if (!dict->ToKey(roots, i, &k)) continue;
@@ -421,9 +432,13 @@ void HeapObject::HeapObjectPrint(std::ostream& os) {
     case JS_MAP_VALUE_ITERATOR_TYPE:
       Cast<JSMapIterator>(this)->JSMapIteratorPrint(os);
       break;
-#define MAKE_PRINT_CASE(Name, TYPE)           \
-  case TYPE:                                  \
-    TrustedCast<Name>(this)->Name##Print(os); \
+#define MAKE_PRINT_CASE(Name, TYPE)                    \
+  case TYPE:                                           \
+    if constexpr (is_subtype_v<Name, TrustedObject>) { \
+      TrustedCast<Name>(this)->Name##Print(os);        \
+    } else {                                           \
+      Cast<Name>(this)->Name##Print(os);               \
+    }                                                  \
     break;
       HEAP_OBJECT_DIAGNOSTIC_DISPATCH_LIST(MAKE_PRINT_CASE)
 #undef MAKE_PRINT_CASE
@@ -485,10 +500,6 @@ void HeapObject::HeapObjectPrint(std::ostream& os) {
     case UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
     case SHARED_SEQ_TWO_BYTE_STRING_TYPE:
     case SHARED_SEQ_ONE_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_EXTERNAL_ONE_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_TWO_BYTE_STRING_TYPE:
-    case SHARED_UNCACHED_EXTERNAL_ONE_BYTE_STRING_TYPE:
     case JS_LAST_DUMMY_API_OBJECT_TYPE:
       // TODO(all): Handle these types too.
       os << "UNKNOWN TYPE " << map()->instance_type();
@@ -498,14 +509,15 @@ void HeapObject::HeapObjectPrint(std::ostream& os) {
 
 template <typename T>
 void PrintByteArrayElements(std::ostream& os, const T* array) {
-  uint32_t length = array->ulength().value();
+  const uint32_t length = array->length().value();
   uint32_t i = 0;
   while (i < length) {
-    os << "   0x" << std::setfill('0') << std::setw(4) << std::hex << i << ":";
+    os << "   0x" << std::setfill('0') << std::setw(4) << std::hex << i
+       << std::dec << ":";
     uint32_t line_end = std::min(i + 16, length);
     for (; i < line_end; ++i) {
       os << " " << std::setfill('0') << std::setw(2) << std::hex
-         << static_cast<int>(array->get(i));
+         << static_cast<int>(array->get(i)) << std::dec;
     }
     os << "\n";
   }
@@ -566,8 +578,6 @@ bool JSObject::PrintProperties(std::ostream& os) {
   } else if (Is<JSGlobalObject>(this)) {
     PrintDictionaryContents(
         os, Cast<JSGlobalObject>(this)->global_dictionary(kAcquireLoad));
-  } else if constexpr (V8_ENABLE_SWISS_NAME_DICTIONARY_BOOL) {
-    PrintDictionaryContents(os, property_dictionary_swiss());
   } else {
     PrintDictionaryContents(os, property_dictionary());
   }
@@ -700,14 +710,15 @@ void PrintTypedArrayElements(std::ostream& os, const ElementType* data_ptr,
 template <typename T>
 void PrintFixedArrayElements(std::ostream& os, Tagged<T> array,
                              uint32_t capacity,
-                             Tagged<Object> (*get)(Tagged<T>, uint32_t)) {
+                             Tagged<Object> (*get)(Tagged<T>, uint32_t),
+                             uint32_t start_index = 0) {
   // Print in array notation for non-sparse arrays.
-  if (capacity == 0) return;
-  Tagged<Object> previous_value = get(array, 0);
+  if (start_index >= capacity) return;
+  Tagged<Object> previous_value = get(array, start_index);
   Tagged<Object> value;
-  uint32_t previous_index = 0;
+  uint32_t previous_index = start_index;
   uint32_t i;
-  for (i = 1; i <= capacity; i++) {
+  for (i = start_index + 1; i <= capacity; i++) {
     if (i < capacity) value = get(array, i);
     if (previous_value == value && i != capacity) {
       continue;
@@ -748,7 +759,7 @@ void PrintSloppyArgumentElements(std::ostream& os, ElementsKind kind,
   os << "\n    0: context: " << Brief(elements->context())
      << "\n    1: arguments_store: " << Brief(arguments_store)
      << "\n    parameter to context slot map:";
-  uint32_t elements_len = elements->ulength().value();
+  const uint32_t elements_len = elements->length().value();
   for (uint32_t i = 0; i < elements_len; i++) {
     Tagged<Object> mapped_entry = elements->mapped_entries(i, kRelaxedLoad);
     os << "\n    " << i << ": param(" << i << "): " << Brief(mapped_entry);
@@ -758,7 +769,7 @@ void PrintSloppyArgumentElements(std::ostream& os, ElementsKind kind,
       os << " in the context";
     }
   }
-  uint32_t arg_elements_len = arguments_store->ulength().value();
+  const uint32_t arg_elements_len = arguments_store->length().value();
   if (arg_elements_len == 0) return;
   os << "\n }"
      << "\n - arguments_store: " << Brief(arguments_store) << " "
@@ -796,10 +807,10 @@ void JSObject::PrintElements(std::ostream& os) {
 
   if (IsFixedArrayExact(elements())) {
     auto array = Cast<FixedArray>(elements());
-    PrintFixedArrayElements(os, array, array->ulength().value());
+    PrintFixedArrayElements(os, array, array->length().value());
   } else if (IsFixedDoubleArray(elements())) {
     DoPrintElements<FixedDoubleArray>(os, elements(),
-                                      elements()->ulength().value());
+                                      elements()->length().value());
   } else if (IsTypedArrayOrRabGsabTypedArrayElementsKind(
                  map()->elements_kind())) {
     // elements() is a ByteArray, and we need to look at the map to figure out
@@ -883,8 +894,9 @@ void JSObjectPrintBody(std::ostream& os, Tagged<JSObject> obj,
   os << "}\n";
 
   if (print_elements) {
-    size_t length = IsJSTypedArray(obj) ? Cast<JSTypedArray>(obj)->GetLength()
-                                        : obj->elements()->ulength().value();
+    const size_t length = IsJSTypedArray(obj)
+                              ? Cast<JSTypedArray>(obj)->GetLength()
+                              : obj->elements()->length().value();
     if (length > 0) obj->PrintElements(os);
   }
   int embedder_fields = obj->GetEmbedderFieldCount();
@@ -941,22 +953,26 @@ void JSGeneratorObject::JSGeneratorObjectPrint(std::ostream& os) {
   os << "\n - function: " << Brief(function());
   os << "\n - context: " << Brief(context());
   os << "\n - receiver: " << Brief(receiver());
-  if (is_executing() || is_closed()) {
-    os << "\n - input: " << Brief(input_or_debug_pos());
-  } else {
-    DCHECK(is_suspended());
-    os << "\n - debug pos: " << Brief(input_or_debug_pos());
-  }
+  os << "\n - input: " << Brief(input());
   const char* mode = "(invalid)";
-  switch (resume_mode()) {
+  switch (static_cast<ResumeMode>(resume_mode())) {
     case kNext:
       mode = ".next()";
+      break;
+    case kNextTrySkipAlloc:
+      mode = ".next() (try skip alloc)";
       break;
     case kReturn:
       mode = ".return()";
       break;
     case kThrow:
       mode = ".throw()";
+      break;
+    case kRethrow:
+      mode = ".throw() (rethrow)";
+      break;
+    case kNextAllocSkipped:
+      mode = ".next() (alloc skipped)";
       break;
   }
   os << "\n - resume mode: " << mode;
@@ -967,29 +983,35 @@ void JSGeneratorObject::JSGeneratorObjectPrint(std::ostream& os) {
   if (is_suspended()) {
     DisallowGarbageCollection no_gc;
     Tagged<SharedFunctionInfo> fun_info = function()->shared();
-    if (fun_info->HasSourceCode()) {
-      Tagged<Script> script = Cast<Script>(fun_info->script());
-      Tagged<String> script_name = IsString(script->name())
-                                       ? Cast<String>(script->name())
-                                       : GetReadOnlyRoots().empty_string();
-
-      os << "\n - source position: ";
-      // Can't collect source positions here if not available as that would
-      // allocate memory.
-      Isolate* isolate = Isolate::Current();
-      if (fun_info->HasBytecodeArray() &&
-          fun_info->GetBytecodeArray(isolate)->HasSourcePositionTable()) {
-        os << source_position();
-        os << " (";
-        script_name->PrintUC16(os);
-        Script::PositionInfo info;
-        script->GetPositionInfo(source_position(), &info);
-        os << ", line " << info.line + 1;
-        os << ", column " << info.column + 1;
-      } else {
-        os << kUnavailableString;
+    Isolate* isolate = Isolate::Current();
+    if (fun_info->HasBytecodeArray()) {
+      Tagged<BytecodeArray> bytecode = fun_info->GetBytecodeArray(isolate);
+      int offset = code_offset(bytecode);
+      os << "\n - code offset: " << offset;
+      if (fun_info->HasSourceCode()) {
+        Tagged<Script> script = Cast<Script>(fun_info->script());
+        Tagged<String> script_name = IsString(script->name())
+                                         ? Cast<String>(script->name())
+                                         : GetReadOnlyRoots().empty_string();
+        // Can't collect source positions here if not available as that would
+        // allocate memory.
+        os << "\n - source position: ";
+        if (bytecode->HasSourcePositionTable()) {
+          int pos = bytecode->SourcePosition(offset);
+          os << pos;
+          os << " (";
+          script_name->PrintUC16(os);
+          Script::PositionInfo info;
+          script->GetPositionInfo(pos, &info);
+          os << ", line " << info.line + 1;
+          os << ", column " << info.column + 1;
+          os << ")";
+        } else {
+          os << kUnavailableString;
+        }
       }
-      os << ")";
+    } else if (fun_info->HasSourceCode()) {
+      os << "\n - source position: " << kUnavailableString;
     }
   }
   os << "\n - register file: " << Brief(parameters_and_registers());
@@ -1129,7 +1151,7 @@ void EnumCache::EnumCachePrint(std::ostream& os) {
 void DescriptorArray::DescriptorArrayPrint(std::ostream& os) {
   PrintHeader(os, "DescriptorArray");
   os << "\n - enum_cache: ";
-  uint32_t keys_len = enum_cache()->keys()->ulength().value();
+  const uint32_t keys_len = enum_cache()->keys()->length().value();
   if (keys_len == 0) {
     os << "empty";
   } else {
@@ -1158,7 +1180,7 @@ namespace {
 template <typename T>
 void PrintFixedArrayWithHeader(std::ostream& os, T* array, const char* type) {
   array->PrintHeader(os, type);
-  uint32_t length = array->ulength().value();
+  const uint32_t length = array->length().value();
   os << "\n - length: " << length;
   PrintFixedArrayElements(os, Tagged(array), length);
   os << "\n";
@@ -1167,7 +1189,7 @@ void PrintFixedArrayWithHeader(std::ostream& os, T* array, const char* type) {
 template <typename T>
 void PrintWeakArrayElements(std::ostream& os, T* array, uint32_t array_len) {
   // Print in array notation for non-sparse arrays.
-  DCHECK_EQ(array->ulength().value(), array_len);
+  DCHECK_EQ(array->length().value(), array_len);
   Tagged<MaybeObject> previous_value =
       array_len > 0 ? array->get(0) : Tagged<MaybeObject>(kNullAddress);
   Tagged<MaybeObject> value;
@@ -1245,18 +1267,6 @@ void RegExpBoilerplateDescription::RegExpBoilerplateDescriptionPrint(
   os << "\n";
 }
 
-void EmbedderDataArray::EmbedderDataArrayPrint(std::ostream& os) {
-  PrintHeader(os, "EmbedderDataArray");
-  os << "\n - length: " << length();
-  EmbedderDataSlot start(this, 0);
-  EmbedderDataSlot end(this, length());
-  for (EmbedderDataSlot slot = start; slot < end; ++slot) {
-    os << "\n    ";
-    PrintEmbedderData(Isolate::Current(), os, slot);
-  }
-  os << "\n";
-}
-
 void FixedArray::FixedArrayPrint(std::ostream& os) {
   PrintFixedArrayWithHeader(os, this, "FixedArray");
 }
@@ -1271,7 +1281,7 @@ void ProtectedFixedArray::ProtectedFixedArrayPrint(std::ostream& os) {
 
 void ArrayList::ArrayListPrint(std::ostream& os) {
   PrintHeader(os, "ArrayList");
-  const uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   const uint32_t cap = capacity().value();
   os << "\n - capacity: " << cap;
   os << "\n - length: " << len;
@@ -1314,7 +1324,7 @@ void RegExpMatchInfo::RegExpMatchInfoPrint(std::ostream& os) {
 
 void SloppyArgumentsElements::SloppyArgumentsElementsPrint(std::ostream& os) {
   PrintHeader(os, "SloppyArgumentsElements");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   os << "\n - context: " << Brief(context());
   os << "\n - arguments: " << Brief(arguments());
@@ -1559,11 +1569,33 @@ void Context::PrintContextWithHeader(std::ostream& os, const char* type) {
   }
   os << "\n - length: " << length();
   os << "\n - elements:";
-  PrintFixedArrayElements<Context>(
-      os, this, static_cast<uint32_t>(length()),
-      [](Tagged<Context> xs, uint32_t i) {
-        return Cast<Object>(xs->get(i, kRelaxedLoad));
-      });
+  auto get_element = [](Tagged<Context> xs, uint32_t i) -> Tagged<Object> {
+    return Cast<Object>(xs->get(i, kRelaxedLoad));
+  };
+  if (Is<NativeContext>(this)) {
+    PrintFixedArrayElements<Context>(os, this, FIRST_EMBEDDER_DATA_INDEX,
+                                     get_element);
+    for (int i = 0; i < V8_EMBEDDER_DATA_ARRAY_SIZE; i++) {
+      os << "\n";
+      std::stringstream ss;
+      int slot_index =
+          FIRST_EMBEDDER_DATA_INDEX + i * kEmbedderDataSlotSizeInTaggedSlots;
+      if (kEmbedderDataSlotSizeInTaggedSlots > 1) {
+        ss << slot_index << '-'
+           << (slot_index + kEmbedderDataSlotSizeInTaggedSlots - 1);
+      } else {
+        ss << slot_index;
+      }
+      os << std::setw(12) << ss.str() << ": ";
+      PrintEmbedderData(Isolate::Current(), os,
+                        EmbedderDataSlot(Cast<NativeContext>(this), i));
+    }
+    PrintFixedArrayElements<Context>(os, this, static_cast<uint32_t>(length()),
+                                     get_element, LAST_EMBEDDER_DATA_INDEX + 1);
+  } else {
+    PrintFixedArrayElements<Context>(os, this, static_cast<uint32_t>(length()),
+                                     get_element);
+  }
   os << "\n";
 }
 
@@ -1771,73 +1803,6 @@ void OrderedNameDictionary::OrderedNameDictionaryPrint(std::ostream& os) {
   PrintDictionaryContentsFull(os, this);
 }
 
-void print_hex_byte(std::ostream& os, int value) {
-  os << "0x" << std::setfill('0') << std::setw(2) << std::right << std::hex
-     << (value & 0xff) << std::setfill(' ');
-}
-
-void SwissNameDictionary::SwissNameDictionaryPrint(std::ostream& os) {
-  this->PrintHeader(os, "SwissNameDictionary");
-  os << "\n - meta table ByteArray: "
-     << reinterpret_cast<void*>(this->meta_table().ptr());
-  os << "\n - capacity: " << this->Capacity();
-  os << "\n - elements: " << this->NumberOfElements();
-  os << "\n - deleted: " << this->NumberOfDeletedElements();
-
-  std::ios_base::fmtflags sav_flags = os.flags();
-  os << "\n - ctrl table (omitting buckets where key is hole value): {";
-  for (int i = 0; i < this->Capacity() + kGroupWidth; i++) {
-    ctrl_t ctrl = CtrlTable()[i];
-
-    if (ctrl == Ctrl::kEmpty) continue;
-
-    os << "\n   " << std::setw(12) << std::dec << i << ": ";
-    switch (ctrl) {
-      case Ctrl::kEmpty:
-        UNREACHABLE();
-      case Ctrl::kDeleted:
-        print_hex_byte(os, ctrl);
-        os << " (= kDeleted)";
-        break;
-      case Ctrl::kSentinel:
-        print_hex_byte(os, ctrl);
-        os << " (= kSentinel)";
-        break;
-      default:
-        print_hex_byte(os, ctrl);
-        os << " (= H2 of a key)";
-        break;
-    }
-  }
-  os << "\n }";
-
-  os << "\n - enumeration table: {";
-  for (int enum_index = 0; enum_index < this->UsedCapacity(); enum_index++) {
-    int entry = EntryForEnumerationIndex(enum_index);
-    os << "\n   " << std::setw(12) << std::dec << enum_index << ": " << entry;
-  }
-  os << "\n }";
-
-  os << "\n - data table (omitting slots where key is the hole): {";
-  for (int bucket = 0; bucket < this->Capacity(); ++bucket) {
-    Tagged<Object> k;
-    if (!this->ToKey(GetReadOnlyRoots(), bucket, &k)) continue;
-
-    Tagged<Object> value = this->ValueAtRaw(bucket);
-    PropertyDetails details = this->DetailsAt(bucket);
-    os << "\n   " << std::setw(12) << std::dec << bucket << ": ";
-    if (IsString(k)) {
-      Cast<String>(k)->PrintUC16(os);
-    } else {
-      os << Brief(k);
-    }
-    os << " -> " << Brief(value);
-    details.PrintAsSlowTo(os, false);
-  }
-  os << "\n }\n";
-  os.flags(sav_flags);
-}
-
 void PropertyArray::PropertyArrayPrint(std::ostream& os) {
   PrintHeader(os, "PropertyArray");
   uint32_t len = length().value();
@@ -1849,7 +1814,7 @@ void PropertyArray::PropertyArrayPrint(std::ostream& os) {
 
 void FixedDoubleArray::FixedDoubleArrayPrint(std::ostream& os) {
   PrintHeader(os, "FixedDoubleArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   DoPrintElements<FixedDoubleArray>(os, this, len);
   os << "\n";
@@ -1857,7 +1822,7 @@ void FixedDoubleArray::FixedDoubleArrayPrint(std::ostream& os) {
 
 void WeakFixedArray::WeakFixedArrayPrint(std::ostream& os) {
   PrintHeader(os, "WeakFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1866,7 +1831,7 @@ void WeakFixedArray::WeakFixedArrayPrint(std::ostream& os) {
 void WeakHomomorphicFixedArray::WeakHomomorphicFixedArrayPrint(
     std::ostream& os) {
   PrintHeader(os, "WeakHomomorphicFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1874,7 +1839,7 @@ void WeakHomomorphicFixedArray::WeakHomomorphicFixedArrayPrint(
 
 void TrustedWeakFixedArray::TrustedWeakFixedArrayPrint(std::ostream& os) {
   PrintHeader(os, "TrustedWeakFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1882,7 +1847,7 @@ void TrustedWeakFixedArray::TrustedWeakFixedArrayPrint(std::ostream& os) {
 
 void ProtectedWeakFixedArray::ProtectedWeakFixedArrayPrint(std::ostream& os) {
   PrintHeader(os, "ProtectedWeakFixedArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
   os << "\n";
@@ -1890,7 +1855,7 @@ void ProtectedWeakFixedArray::ProtectedWeakFixedArrayPrint(std::ostream& os) {
 
 void WeakArrayList::WeakArrayListPrint(std::ostream& os) {
   PrintHeader(os, "WeakArrayList");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - capacity: " << capacity();
   os << "\n - length: " << len;
   PrintWeakArrayElements(os, this, len);
@@ -1988,7 +1953,7 @@ void FeedbackMetadata::FeedbackMetadataPrint(std::ostream& os) {
 
 void ClosureFeedbackCellArray::ClosureFeedbackCellArrayPrint(std::ostream& os) {
   PrintHeader(os, "ClosureFeedbackCellArray");
-  uint32_t len = ulength().value();
+  const uint32_t len = length().value();
   os << "\n - length: " << len;
   os << "\n - elements:";
   PrintFixedArrayElements<ClosureFeedbackCellArray>(os, this, len);
@@ -2108,7 +2073,7 @@ void FeedbackNexus::Print(std::ostream& os) {
         } else {
           array = Cast<WeakFixedArray>(feedback);
         }
-        uint32_t array_len = array->ulength().value();
+        const uint32_t array_len = array->length().value();
         for (uint32_t i = 0; i < array_len; i += 2) {
           os << "\n   " << Brief(array->get(i)) << ": ";
           if (!array->get(i + 1).IsCleared()) {
@@ -2163,7 +2128,7 @@ void FeedbackNexus::Print(std::ostream& os) {
         } else {
           array = Cast<WeakFixedArray>(feedback);
         }
-        uint32_t array_len = array->ulength().value();
+        const uint32_t array_len = array->length().value();
         for (uint32_t i = 0; i < array_len; i += 2) {
           os << "\n   " << Brief(array->get(i)) << ": ";
           if (!array->get(i + 1).IsCleared()) {
@@ -2311,16 +2276,16 @@ void JSDate::JSDatePrint(std::ostream& os) {
     os << "\n - time = NaN\n";
   } else {
     // TODO(svenpanne) Add some basic formatting to our streams.
-    auto buf = base::OwnedVector<char>::NewForOverwrite(100);
-    SNPrintF(buf.as_vector(), "\n - time = %s %04d/%02d/%02d %02d:%02d:%02d\n",
-             weekdays[IsSmi(weekday()) ? Smi::ToInt(weekday()) + 1 : 0],
-             IsSmi(year()) ? Smi::ToInt(year()) : -1,
-             IsSmi(month()) ? Smi::ToInt(month()) : -1,
-             IsSmi(day()) ? Smi::ToInt(day()) : -1,
-             IsSmi(hour()) ? Smi::ToInt(hour()) : -1,
-             IsSmi(min()) ? Smi::ToInt(min()) : -1,
-             IsSmi(sec()) ? Smi::ToInt(sec()) : -1);
-    os << buf.begin();
+    std::array<char, 100> buf;
+    base::SNPrintF(buf, "\n - time = %s %04d/%02d/%02d %02d:%02d:%02d\n",
+                   weekdays[IsSmi(weekday()) ? Smi::ToInt(weekday()) + 1 : 0],
+                   IsSmi(year()) ? Smi::ToInt(year()) : -1,
+                   IsSmi(month()) ? Smi::ToInt(month()) : -1,
+                   IsSmi(day()) ? Smi::ToInt(day()) : -1,
+                   IsSmi(hour()) ? Smi::ToInt(hour()) : -1,
+                   IsSmi(min()) ? Smi::ToInt(min()) : -1,
+                   IsSmi(sec()) ? Smi::ToInt(sec()) : -1);
+    os << buf.data();
   }
   JSObjectPrintBody(os, this);
 }
@@ -2388,41 +2353,6 @@ void JSFinalizationRegistry::JSFinalizationRegistryPrint(std::ostream& os) {
     cleared_cell = Cast<WeakCell>(cleared_cell)->next();
   }
   os << "\n - key_map: " << Brief(key_map());
-  JSObjectPrintBody(os, this);
-}
-
-void JSSharedArray::JSSharedArrayPrint(std::ostream& os) {
-  JSObjectPrintHeader(os, this, "JSSharedArray");
-  if (HeapLayout::InWritableSharedSpace(Tagged<HeapObject>(this))) {
-    os << " (shared)";
-  }
-  JSObjectPrintBody(os, this);
-}
-
-void JSSharedStruct::JSSharedStructPrint(std::ostream& os) {
-  JSObjectPrintHeader(os, this, "JSSharedStruct");
-  if (HeapLayout::InWritableSharedSpace(Tagged<HeapObject>(this))) {
-    os << " (shared)";
-  }
-  JSObjectPrintBody(os, this);
-}
-
-void JSAtomicsMutex::JSAtomicsMutexPrint(std::ostream& os) {
-  JSObjectPrintHeader(os, this, "JSAtomicsMutex");
-  if (HeapLayout::InWritableSharedSpace(Tagged<HeapObject>(this))) {
-    os << " (shared)";
-  }
-  os << "\n - state: " << this->state();
-  os << "\n - owner_thread_id: " << this->owner_thread_id();
-  JSObjectPrintBody(os, this);
-}
-
-void JSAtomicsCondition::JSAtomicsConditionPrint(std::ostream& os) {
-  JSObjectPrintHeader(os, this, "JSAtomicsCondition");
-  if (HeapLayout::InWritableSharedSpace(Tagged<HeapObject>(this))) {
-    os << " (shared)";
-  }
-  os << "\n - state: " << this->state();
   JSObjectPrintBody(os, this);
 }
 
@@ -2517,7 +2447,7 @@ void JSIteratorFlatMapHelper::JSIteratorFlatMapHelperPrint(std::ostream& os) {
 void JSIteratorConcatHelper::JSIteratorConcatHelperPrint(std::ostream& os) {
   JSIteratorHelperSimplePrintHeader(os, "JSIteratorConcatHelper");
   os << "\n - iterables: " << Brief(iterables()) << " {";
-  PrintFixedArrayElements(os, iterables(), iterables()->ulength().value());
+  PrintFixedArrayElements(os, iterables(), iterables()->length().value());
   os << "\n - current: " << current();
   JSObjectPrintBody(os, this);
 }
@@ -2539,6 +2469,22 @@ void JSIteratorZipHelper::JSIteratorZipHelperPrint(std::ostream& os) {
 void JSIteratorZipKeyedHelper::JSIteratorZipKeyedHelperPrint(std::ostream& os) {
   JSIteratorZipHelperPrintHeader(os, "JSIteratorZipKeyedHelper");
   os << "\n - keys: " << Brief(keys());
+  JSObjectPrintBody(os, this);
+}
+
+void JSIteratorChunksHelper::JSIteratorChunksHelperPrint(std::ostream& os) {
+  JSIteratorHelperSimplePrintHeader(os, "JSIteratorChunksHelper");
+  os << "\n - chunk_size: " << chunk_size();
+  JSObjectPrintBody(os, this);
+}
+
+void JSIteratorWindowsHelper::JSIteratorWindowsHelperPrint(std::ostream& os) {
+  JSIteratorHelperSimplePrintHeader(os, "JSIteratorWindowsHelper");
+  os << "\n - window_size: " << window_size();
+  os << "\n - mode: " << mode();
+  os << "\n - buffer: " << Brief(buffer());
+  os << "\n - element_count: " << element_count();
+  os << "\n - start_index: " << start_index();
   JSObjectPrintBody(os, this);
 }
 
@@ -2689,7 +2635,7 @@ void JSFunction::JSFunctionPrint(std::ostream& os) {
   // Print Builtin name for builtin functions
   Builtin builtin = code(isolate)->builtin_id();
   if (Builtins::IsBuiltinId(builtin)) {
-    os << "\n - builtin: " << isolate->builtins()->name(builtin);
+    os << "\n - builtin: " << Builtins::name(builtin);
   }
 
   os << "\n - formal_parameter_count: ";
@@ -2814,7 +2760,13 @@ void SharedFunctionInfo::SharedFunctionInfoPrint(std::ostream& os) {
   os << "\n - untrusted_function_data: " << Brief(GetUntrustedData());
   os << "\n - code (from function_data): ";
   Isolate* isolate;
-  if (GetIsolateFromHeapObject(Tagged<SharedFunctionInfo>(this), &isolate)) {
+  if (GetIsolateFromHeapObject(Tagged<SharedFunctionInfo>(this), &isolate)
+#if V8_ENABLE_WEBASSEMBLY
+      // WasmFunctionData does not store a Code object; see
+      // SharedFunctionInfo::GetCode().
+      && !HasWasmFunctionData(isolate)
+#endif  // V8_ENABLE_WEBASSEMBLY
+  ) {
     os << Brief(GetCode(isolate));
   } else {
     os << kUnavailableString;
@@ -2872,13 +2824,6 @@ void JSGlobalObject::JSGlobalObjectPrint(std::ostream& os) {
 void Cell::CellPrint(std::ostream& os) {
   PrintHeader(os, "Cell");
   os << "\n - maybe_value: " << Brief(maybe_value());
-  os << "\n";
-}
-
-void MegaDomHandler::MegaDomHandlerPrint(std::ostream& os) {
-  PrintHeader(os, "MegaDomHandler");
-  os << "\n - accessor: " << Brief(accessor());
-  os << "\n - context: " << Brief(context());
   os << "\n";
 }
 
@@ -3216,7 +3161,13 @@ void WasmExceptionTag::WasmExceptionTagPrint(std::ostream& os) {
 void WasmTypeInfo::WasmTypeInfoPrint(std::ostream& os) {
   PrintHeader(os, "WasmTypeInfo");
   os << "\n - canonical type: " << type().name();
-  os << "\n - element type: " << element_type().name();
+  DCHECK(type().is_ref());
+  if (type().ref_type_kind() == wasm::RefTypeKind::kArray) {
+    os << "\n - element type: " << element_type().name();
+  } else if (type().ref_type_kind() == wasm::RefTypeKind::kStruct) {
+    os << "\n - tagged field mask: 0x" << std::hex << struct_tagged_field_mask()
+       << std::dec;
+  }
   os << "\n - supertypes: ";
   for (int i = 0; i < supertypes_length(); i++) {
     os << "\n  - " << Brief(supertypes(i));
@@ -3301,6 +3252,9 @@ void WasmStruct::WasmStructPrint(std::ostream& os) {
 }
 void WasmCustomMap::WasmCustomMapPrint(std::ostream& os) {
   PrintHeader(os, "WasmCustomMap");
+  MapPrint(os);
+  os << "\n - JS wrapper: " << Brief(js_wrapper());
+  os << "\n - native context: " << Brief(native_context_for_wrapper());
   WasmStructPrintImpl(os, this, WasmCustomMap::kHeaderSize);
 }
 
@@ -3316,7 +3270,7 @@ void WasmArray::WasmArrayPrint(std::ostream& os) {
   uint32_t len = length();
   os << "\n - element type: " << element_type.name();
   os << "\n - length: " << len;
-  Address data_ptr = ptr() + WasmArray::kHeaderSize - kHeapObjectTag;
+  Address data_ptr = ElementAddress(0);
   switch (element_type.kind()) {
     case wasm::kI32:
       PrintTypedArrayElements(os, reinterpret_cast<int32_t*>(data_ptr), len,
@@ -3464,7 +3418,7 @@ void WasmTrustedInstanceData::WasmTrustedInstanceDataPrint(std::ostream& os) {
   PRINT_WASM_INSTANCE_FIELD(feedback_vectors, Brief);
   PRINT_WASM_INSTANCE_FIELD(well_known_imports, Brief);
   PRINT_WASM_INSTANCE_FIELD(memory0_start, to_void_ptr);
-  PRINT_WASM_INSTANCE_FIELD(memory0_size, +);
+  PRINT_WASM_INSTANCE_FIELD(memory0_size_or_address, to_void_ptr);
 #if V8_ENABLE_DRUMBRAKE
   PRINT_WASM_INSTANCE_FIELD(imported_function_indices, Brief);
 #endif  // V8_ENABLE_DRUMBRAKE
@@ -3474,7 +3428,8 @@ void WasmTrustedInstanceData::WasmTrustedInstanceDataPrint(std::ostream& os) {
   PRINT_WASM_INSTANCE_FIELD(hook_on_function_call_address, to_void_ptr);
   PRINT_WASM_INSTANCE_FIELD(tiering_budget_array, to_void_ptr);
   PRINT_WASM_INSTANCE_FIELD(memory_bases_and_sizes, Brief);
-  PRINT_WASM_INSTANCE_FIELD(break_on_entry, static_cast<int>);
+  PRINT_WASM_INSTANCE_FIELD(shared_memory_backing_stores, Brief);
+  PRINT_WASM_INSTANCE_FIELD(break_on_entry, bool);
   os << "\n";
 
 #undef PRINT_OPTIONAL_WASM_INSTANCE_FIELD
@@ -3548,11 +3503,12 @@ void WasmImportData::WasmImportDataPrint(std::ostream& os) {
   PrintHeader(os, "WasmImportData");
   os << "\n - native_context: " << Brief(native_context());
   os << "\n - callable: " << Brief(callable());
-  os << "\n - importing_instance_data: ";
   if (has_importing_instance_data()) {
-    os << Brief(importing_instance_data());
+    os << "\n - importing_instance_data: " << Brief(importing_instance_data());
+  } else if (has_wrapper_handle()) {
+    os << "\n - wrapper_handle: " << Brief(wrapper_handle());
   } else {
-    os << "<empty>";
+    os << "\n - importing_instance_data: <empty>";
   }
   os << "\n - suspend: " << static_cast<int>(suspend());
   os << "\n - wrapper_budget: " << wrapper_budget()->value();
@@ -3590,6 +3546,7 @@ void WasmCapiFunctionData::WasmCapiFunctionDataPrint(std::ostream& os) {
   PrintHeader(os, "WasmCapiFunctionData");
   WasmFunctionDataPrint(os);
   os << "\n - embedder_data: " << Brief(embedder_data());
+  os << "\n - callback: " << AsHex::Address(callback());
   os << "\n";
 }
 
@@ -3603,6 +3560,7 @@ void WasmModuleObject::WasmModuleObjectPrint(std::ostream& os) {
   os << "\n - module: " << native_module()->module();
   os << "\n - native module: " << native_module().raw();
   os << "\n - script: " << Brief(script());
+  os << "\n - is_esm: " << is_esm();
   os << "\n";
 }
 
@@ -3618,9 +3576,8 @@ void WasmGlobalObject::WasmGlobalObjectPrint(std::ostream& os) {
 }
 
 void WasmValueObject::WasmValueObjectPrint(std::ostream& os) {
-  PrintHeader(os, "WasmValueObject");
-  os << "\n - value: " << Brief(value());
-  os << "\n";
+  JSObjectPrintHeader(os, this, "WasmValueObject");
+  JSObjectPrintBody(os, this);
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
 
@@ -3671,10 +3628,26 @@ void PrototypeSharedClosureInfo::PrototypeSharedClosureInfoPrint(
   os << '\n';
 }
 
+void UninitializedHeapNumber::UninitializedHeapNumberPrint(std::ostream& os) {
+  PrintHeader(os, "UninitializedHeapNumber");
+  os << "\n - value: ";
+  PrintDouble(os, value());
+  os << '\n';
+}
+
 void Tuple2::Tuple2Print(std::ostream& os) {
   this->PrintHeader(os, "Tuple2");
   os << "\n - value1: " << Brief(this->value1());
   os << "\n - value2: " << Brief(this->value2());
+  os << '\n';
+}
+
+void ForInEnumeratorHolder::ForInEnumeratorHolderPrint(std::ostream& os) {
+  this->PrintHeader(os, "ForInEnumeratorHolder");
+  os << "\n - enum_cache_map: " << Brief(this->enum_cache_map());
+  os << "\n - named_keys: " << Brief(this->named_keys());
+  os << "\n - elements_length: " << this->elements_length();
+  os << "\n - cache_length: " << this->cache_length();
   os << '\n';
 }
 
@@ -3786,18 +3759,8 @@ void StoreHandler::StoreHandlerPrint(std::ostream& os) {
 
 void AllocationSite::AllocationSitePrint(std::ostream& os) {
   PrintHeader(os, "AllocationSite");
-  if (this->HasWeakNext()) {
-    os << "\n - weak_next: "
-       << Brief(Cast<AllocationSiteWithWeakNext>(this)->weak_next());
-  }
   os << "\n - dependent code: " << Brief(dependent_code());
   os << "\n - nested site: " << Brief(nested_site());
-  os << "\n - memento found count: "
-     << Brief(Smi::FromInt(memento_found_count()));
-  os << "\n - memento create count: "
-     << Brief(Smi::FromInt(memento_create_count()));
-  os << "\n - pretenure decision: "
-     << Brief(Smi::FromInt(pretenure_decision()));
   os << "\n - transition_info: ";
   if (!PointsToLiteral()) {
     ElementsKind kind = GetElementsKind();
@@ -3808,12 +3771,6 @@ void AllocationSite::AllocationSitePrint(std::ostream& os) {
     os << "Object literal with boilerplate " << Brief(boilerplate());
   }
   os << "\n";
-}
-
-void AllocationMemento::AllocationMementoPrint(std::ostream& os) {
-  PrintHeader(os, "AllocationMemento");
-  os << "\n - allocation site: ";
-  GetAllocationSite()->AllocationSitePrint(os);
 }
 
 void ScriptOrModule::ScriptOrModulePrint(std::ostream& os) {
@@ -3925,7 +3882,6 @@ void Script::ScriptPrint(std::ostream& os) {
   os << "\n - name: " << Brief(name());
   os << "\n - line_offset: " << line_offset();
   os << "\n - column_offset: " << column_offset();
-  os << "\n - context data: " << Brief(context_data());
   os << "\n - type: " << static_cast<int>(type());
   os << "\n - line ends: " << Brief(line_ends());
   if (!has_line_ends()) os << " (not set)";
@@ -4080,8 +4036,7 @@ void JSPluralRules::JSPluralRulesPrint(std::ostream& os) {
   JSObjectPrintHeader(os, this, "JSPluralRules");
   os << "\n - locale: " << Brief(locale());
   os << "\n - type: " << TypeAsString(Isolate::Current());
-  os << "\n - icu plural rules: " << Brief(icu_plural_rules());
-  os << "\n - icu_number_formatter: " << Brief(icu_number_formatter());
+  os << "\n - internal: " << Brief(internal());
   JSObjectPrintBody(os, this);
 }
 
@@ -4149,7 +4104,7 @@ void ScopeInfo::ScopeInfoPrint(std::ostream& os) {
     os << "\n - empty\n";
     return;
   }
-  int flags = Flags();
+  const Flags flags = this->flags();
 
   os << "\n - parameters: " << ParameterCount();
   os << "\n - context locals : " << ContextLocalCount();
@@ -4168,7 +4123,7 @@ void ScopeInfo::ScopeInfoPrint(std::ostream& os) {
   os << "\n - language mode: " << language_mode();
   if (is_declaration_scope()) os << "\n - declaration scope";
   if (HasReceiver()) {
-    os << "\n - receiver: " << ReceiverVariableBits::decode(flags);
+    os << "\n - receiver: " << flags.receiver_variable();
   }
   if (ClassScopeHasPrivateBrand()) os << "\n - class scope has private brand";
   if (HasSavedClassVariable()) os << "\n - has saved class variable";
@@ -4176,7 +4131,7 @@ void ScopeInfo::ScopeInfoPrint(std::ostream& os) {
     os << "\n - can only access fixed formal parameters";
   }
   if (HasFunctionName()) {
-    os << "\n - function name(" << FunctionVariableBits::decode(flags) << "): ";
+    os << "\n - function name(" << flags.function_variable() << "): ";
     ShortPrint(FunctionName(), os);
   }
   if (HasSimpleParameters()) os << "\n - simple parameters";
@@ -4302,6 +4257,24 @@ void HeapObject::Print(Tagged<Object> obj, std::ostream& os) {
 
 void HeapObject::HeapObjectShortPrint(std::ostream& os) {
   os << AsHex::Address(this->ptr()) << " ";
+
+#ifdef V8_ENABLE_SANDBOX
+  // ShortPrint of various object types (e.g. JSPrimitiveWrapper, Tuple2, Cell,
+  // PropertyCell, ContextCell, etc.) recursively calls ShortPrint on nested
+  // tagged fields. With in-sandbox memory corruption, an attacker can construct
+  // arbitrarily deep chains or cycles of such objects to exhaust the native
+  // stack during diagnostic printing. Limit the recursion depth to prevent
+  // stack overflows.
+  thread_local int recursion_depth = 0;
+  constexpr int kMaxShortPrintRecursionDepth = 4;
+  if (recursion_depth >= kMaxShortPrintRecursionDepth) {
+    os << "<...>";
+    return;
+  }
+  ScopedModification<int> recursion_guard(&recursion_depth,
+                                          recursion_depth + 1);
+#endif  // V8_ENABLE_SANDBOX
+
 #if V8_ENABLE_WEBASSEMBLY
   if (IsWasmNull(Tagged<HeapObject>(this))) {
     os << "WasmNull";
@@ -4413,10 +4386,6 @@ void HeapObject::HeapObjectShortPrint(std::ostream& os) {
       break;
     case NAME_DICTIONARY_TYPE:
       os << "<NameDictionary[" << Cast<FixedArray>(this)->length() << "]>";
-      break;
-    case SWISS_NAME_DICTIONARY_TYPE:
-      os << "<SwissNameDictionary["
-         << Cast<SwissNameDictionary>(this)->Capacity() << "]>";
       break;
     case GLOBAL_DICTIONARY_TYPE:
       os << "<GlobalDictionary[" << Cast<FixedArray>(this)->length() << "]>";
@@ -4547,6 +4516,10 @@ void HeapObject::HeapObjectShortPrint(std::ostream& os) {
          << ") preparsed=" << Brief(data->preparse_data()) << ">";
       break;
     }
+
+    case UNINITIALIZED_HEAP_NUMBER_TYPE:
+      os << "<UninitializedHeapNumber>";
+      break;
 
     case SHARED_FUNCTION_INFO_TYPE: {
       Tagged<SharedFunctionInfo> shared = Cast<SharedFunctionInfo>(this);
@@ -4696,6 +4669,11 @@ void HeapObject::HeapObjectShortPrint(std::ostream& os) {
       break;
     }
 #if V8_ENABLE_WEBASSEMBLY
+    case WASM_CUSTOM_MAP_TYPE:
+      os << "<WasmCustomMap [canonical type "
+         << Cast<WasmCustomMap>(this)->wasm_type_info()->type_index().index
+         << "]>";
+      break;
     case WASM_DISPATCH_TABLE_TYPE:
       os << "<WasmDispatchTable["
          << TrustedCast<WasmDispatchTable>(this)->length() << "]>";
@@ -4731,17 +4709,17 @@ void Name::NameShortPrint() {
 }
 
 // TODO(cbruni): remove once the new maptracer is in place.
-int Name::NameShortPrint(base::Vector<char> str) {
+int Name::NameShortPrint(std::span<char> str) {
   if (Is<String>(this)) {
-    return SNPrintF(str, "%s", Cast<String>(this)->ToCString().get());
+    return base::SNPrintF(str, "%s", Cast<String>(this)->ToCString().get());
   } else {
     DCHECK(Is<Symbol>(this));
     Tagged<Symbol> s = Cast<Symbol>(this);
     if (IsUndefined(s->description())) {
-      return SNPrintF(str, "#<%s>", s->PrivateSymbolToName());
+      return base::SNPrintF(str, "#<%s>", s->PrivateSymbolToName());
     } else {
-      return SNPrintF(str, "<%s>",
-                      Cast<String>(s->description())->ToCString().get());
+      return base::SNPrintF(str, "<%s>",
+                            Cast<String>(s->description())->ToCString().get());
     }
   }
 }
@@ -4761,6 +4739,9 @@ void Symbol::SymbolShortPrint(std::ostream& os) {
 void Map::PrintMapDetails(std::ostream& os) {
   DisallowGarbageCollection no_gc;
   this->MapPrint(os);
+#if V8_ENABLE_WEBASSEMBLY
+  if (IsAnyWasmObjectMap(this)) return;
+#endif  // V8_ENABLE_WEBASSEMBLY
   instance_descriptors()->PrintDescriptors(os);
 }
 
@@ -4768,17 +4749,21 @@ void Map::MapPrint(std::ostream& os) {
   bool is_meta_map = IsMetaMap(this);
   bool is_extended_map = Is<ExtendedMap>(this);
 #if V8_ENABLE_WEBASSEMBLY
-  bool is_wasm_map = IsWasmObjectMap(this);
+  bool is_wasm_map = IsAnyWasmObjectMap(this);
+  bool is_custom_map = IsWasmCustomMap(Tagged<HeapObject>(this));
 #else
   constexpr bool is_wasm_map = false;
+  constexpr bool is_custom_map = false;
 #endif  // V8_ENABLE_WEBASSEMBLY
 #ifdef OBJECT_PRINT
   PrintHeader(os, is_meta_map       ? "MetaMap"
                   : is_extended_map ? "ExtendedMap"
+                  : is_custom_map   ? "WasmCustomMap"
                                     : "Map");
 #else
   os << (is_meta_map       ? "MetaMap="
          : is_extended_map ? "ExtendedMap="
+         : is_custom_map   ? "WasmCustomMap="
                            : "Map=")
      << reinterpret_cast<void*>(ptr());
 #endif
@@ -4975,8 +4960,6 @@ void TransitionsAccessor::PrintOneTransition(std::ostream& os, Tagged<Name> key,
   } else if (key == roots.elements_transition_symbol()) {
     os << "(transition to " << ElementsKindToString(target->elements_kind())
        << ")";
-  } else if (key == roots.strict_function_transition_symbol()) {
-    os << " (transition to strict function)";
   } else if (key == roots.detached_symbol()) {
     os << " (transition to detached array buffer view)";
   } else {
@@ -5024,7 +5007,7 @@ void TransitionArray::PrintInternal(std::ostream& os) {
 
   if (HasSideStepTransitions()) {
     auto sidestep_transitions = GetSideStepTransitions();
-    uint32_t num_transitions = sidestep_transitions->ulength().value();
+    const uint32_t num_transitions = sidestep_transitions->length().value();
     os << "\n   Sidestep transitions #" << num_transitions << ": "
        << Brief(sidestep_transitions);
     for (uint32_t i = 0; i < num_transitions; i++) {
@@ -5087,8 +5070,6 @@ void TransitionsAccessor::PrintTransitionTree(
           os << "to frozen";
         } else if (key == roots.elements_transition_symbol()) {
           os << "to " << ElementsKindToString(target->elements_kind());
-        } else if (key == roots.strict_function_transition_symbol()) {
-          os << "to strict function";
         } else if (key == roots.detached_symbol()) {
           os << "to detached array buffer view";
         } else {

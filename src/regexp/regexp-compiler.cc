@@ -322,6 +322,38 @@ class RecursionCheck {
   Compiler* compiler_;
 };
 
+void FrequencyCollator::UseStaticFrequencies() {
+  // Frequency (scaled to sum to 10000) of each character modulo kTableSize in
+  // regexp subject strings.  Harvested from the Octane regexp benchmark (with
+  // its ROT13 encoding undone), which is weighted by how often each regexp was
+  // executed on popular web pages, sampling up to 128 characters from the
+  // middle of the subject on each execution just like CountCharacter's caller.
+  static constexpr uint16_t kFrequencies[RegExpMacroAssembler::kTableSize] = {
+      0,   0,   0,   0,   0,   0,   0,   0,    // ........
+      0,   0,   1,   0,   0,   0,   0,   0,    // ........
+      0,   0,   0,   0,   0,   0,   0,   0,    // ........
+      0,   0,   0,   0,   0,   0,   0,   0,    // ........
+      308, 0,   46,  25,  11,  43,  27,  0,    //  !"#$%&'
+      41,  44,  0,   9,   54,  43,  379, 277,  // ()*+,-./
+      162, 203, 142, 161, 87,  152, 115, 68,   // 01234567
+      88,  105, 92,  60,  5,   95,  13,  1,    // 89:;<=>?
+      0,   25,  16,  67,  75,  11,  28,  39,   // @ABCDEFG
+      45,  31,  29,  20,  32,  103, 31,  28,   // HIJKLMNO
+      48,  19,  25,  66,  58,  77,  58,  52,   // PQRSTUVW
+      5,   9,   47,  9,   0,   8,   0,   82,   // XYZ[\]^_
+      0,   302, 131, 483, 277, 543, 154, 120,  // `abcdefg
+      212, 406, 15,  216, 373, 238, 296, 464,  // hijklmno
+      292, 6,   238, 184, 437, 134, 32,  205,  // pqrstuvw
+      52,  108, 17,  19,  14,  19,  14,  0,    // xyz{|}~.
+  };
+  total_samples_ = 0;
+  for (int i = 0; i < RegExpMacroAssembler::kTableSize; i++) {
+    frequencies_[i] = CharacterFrequency(i);
+    frequencies_[i].Add(kFrequencies[i]);
+    total_samples_ += kFrequencies[i];
+  }
+}
+
 // Attempts to compile the regexp using an Irregexp code generator.  Returns
 // a fixed array or a null handle depending on whether it succeeded.
 Compiler::Compiler(Isolate* isolate, Zone* zone, int capture_count, Flags flags,
@@ -369,6 +401,17 @@ Compiler::CompilationResult Compiler::Assemble(
     // the pattern never backtracks and drop the push (and the stack) entirely.
     macro_assembler_->PushBacktrack(&fail);
   }
+  const bool may_step_back =
+      !one_byte() && ShouldOptionallyStepBackToLeadSurrogate(flags());
+  NonAssertingLabel check_lead_surrogate(this);
+  Label not_in_surrogate_pair;
+  if (may_step_back) {
+    // Normalize the starting position before matching.
+    macro_assembler_->LoadCurrentCharacter(0, &not_in_surrogate_pair);
+    macro_assembler_->CheckCharacterInRange(
+        kTrailSurrogateStart, kTrailSurrogateEnd, &check_lead_surrogate);
+    macro_assembler_->Bind(&not_in_surrogate_pair);
+  }
   Trace new_trace;
   if (start->Emit(this, &new_trace).IsError()) {
     work_list_ = nullptr;
@@ -376,6 +419,14 @@ Compiler::CompilationResult Compiler::Assemble(
   }
   macro_assembler_->BindJumpTarget(&fail);
   macro_assembler_->Fail();
+  if (may_step_back) {
+    macro_assembler_->Bind(&check_lead_surrogate);
+    macro_assembler_->LoadCurrentCharacter(-1, &not_in_surrogate_pair);
+    macro_assembler_->CheckCharacterNotInRange(
+        kLeadSurrogateStart, kLeadSurrogateEnd, &not_in_surrogate_pair);
+    macro_assembler_->AdvanceCurrentPosition(-1);
+    macro_assembler_->GoTo(&not_in_surrogate_pair);
+  }
   while (!work_list.empty()) {
     WorkItem item = work_list.back();
     Node* node = item.node;
@@ -389,10 +440,8 @@ Compiler::CompilationResult Compiler::Assemble(
       }
     }
   }
-  if (IsRegExpTooBig()) {
-    work_list_ = nullptr;
-    return ReportError();
-  }
+  // Emit must report every code generation error.
+  CHECK(!IsRegExpTooBig());
 
   DirectHandle<HeapObject> code = macro_assembler_->GetCode(re_data, flags_);
   work_list_ = nullptr;
@@ -424,70 +473,27 @@ bool Trace::GetStoredPosition(int reg, int* cp_offset) const {
   return false;
 }
 
-// A (dynamically-sized) set of unsigned integers that behaves especially well
-// on small integers (< kFirstLimit). May do zone-allocation.
-class DynamicBitSet : public ZoneObject {
- public:
-  V8_EXPORT_PRIVATE bool Get(unsigned value) const {
-    if (value < kFirstLimit) {
-      return (first_ & (1 << value)) != 0;
-    } else if (remaining_ == nullptr) {
-      return false;
-    } else {
-      return remaining_->Contains(value);
-    }
+void Trace::add_action(ActionNode* new_action) {
+  DCHECK(action_ == nullptr);  // Otherwise we lose an action.
+  action_ = new_action;
+  flags_ = HasAnyActionsField::update(flags_, true);
+  // A later search start can change this capture and let a backreference
+  // succeed even when the loop reaches the same greedy extent.
+  // For /(A+)9\1/ on "AA9A", start 0 captures "AA" and fails; start 1
+  // captures "A" and matches. Both loops stop at the same '9'.
+  if (new_action->stores_backreferenced_capture()) {
+    reset_parked_grant();
   }
-
-  bool IsEmpty() const {
-    return first_ == 0 && (remaining_ == nullptr || remaining_->is_empty());
-  }
-
-  // Destructively set a value in this set.
-  void Set(unsigned value, Zone* zone) {
-    if (value < kFirstLimit) {
-      first_ |= (1 << value);
-    } else {
-      if (remaining_ == nullptr) {
-        remaining_ = zone->New<ZoneList<unsigned>>(1, zone);
-      }
-      if (remaining_->is_empty() || !remaining_->Contains(value)) {
-        remaining_->Add(value, zone);
-      }
-    }
-  }
-
- private:
-  static constexpr unsigned kFirstLimit = 32;
-
-  uint32_t first_ = 0;
-  ZoneList<unsigned>* remaining_ = nullptr;
-};
-
-int Trace::FindAffectedRegisters(DynamicBitSet* affected_registers,
-                                 Zone* zone) {
-  int max_register = Compiler::kNoRegister;
-  for (auto trace : *this) {
-    if (ActionNode* action = trace->action_) {
-      int to = action->register_to();
-      for (int i = action->register_from(); i <= to; i++) {
-        affected_registers->Set(i, zone);
-      }
-      if (to > max_register) max_register = to;
-    }
-  }
-  return max_register;
 }
 
 void Trace::RestoreAffectedRegisters(RegExpMacroAssembler* assembler,
-                                     int max_register,
-                                     const DynamicBitSet& registers_to_pop,
-                                     const DynamicBitSet& registers_to_clear) {
-  for (int reg = max_register; reg >= 0; reg--) {
-    if (registers_to_pop.Get(reg)) {
+                                     const RegisterFlushInfos& infos) {
+  for (int reg = static_cast<int>(infos.size()) - 1; reg >= 0; reg--) {
+    if (infos[reg].undo_action == RESTORE) {
       assembler->PopRegister(reg);
-    } else if (registers_to_clear.Get(reg)) {
+    } else if (infos[reg].undo_action == CLEAR) {
       int clear_to = reg;
-      while (reg > 0 && registers_to_clear.Get(reg - 1)) {
+      while (reg > 0 && infos[reg - 1].undo_action == CLEAR) {
         reg--;
       }
       assembler->ClearRegisters(reg, clear_to);
@@ -495,20 +501,25 @@ void Trace::RestoreAffectedRegisters(RegExpMacroAssembler* assembler,
   }
 }
 
-// Scans back through the deferred actions to find, for a given register, what
+// Scans back through the deferred actions to find, for each register, what
 // needs to be done to effectuate the deferred actions.  Also tells us what
-// needs to be undone on backtrack.
-void Trace::ScanDeferredActions(Trace* top, int reg, RegisterFlushInfo* info) {
+// needs to be undone on backtrack.  On return, `infos` covers all registers
+// up to the highest one mentioned by any action.
+void Trace::ScanDeferredActions(RegisterFlushInfos* infos) const {
+  DCHECK(infos->empty());
   // The chronologically first deferred action in the trace
   // is used to infer the action needed to restore a register
   // to its previous state (or not, if it's safe to ignore it).
 
   // This is a little tricky because we are scanning the actions in reverse
   // historical order (newest first).
-  for (auto trace : *top) {
+  for (auto trace : *this) {
     ActionNode* action = trace->action_;
     if (!action) continue;
-    if (action->Mentions(reg)) {
+    const int to = action->register_to();
+    if (to >= static_cast<int>(infos->size())) infos->resize(to + 1);
+    for (int reg = action->register_from(); reg <= to; reg++) {
+      RegisterFlushInfo* info = &(*infos)[reg];
       switch (action->action_type()) {
         case ActionNode::SET_REGISTER_FOR_LOOP: {
           if (!info->absolute) {
@@ -579,19 +590,12 @@ void Trace::ScanDeferredActions(Trace* top, int reg, RegisterFlushInfo* info) {
 }
 
 void Trace::PerformDeferredActions(RegExpMacroAssembler* assembler,
-                                   int max_register,
-                                   const DynamicBitSet& affected_registers,
-                                   DynamicBitSet* registers_to_pop,
-                                   DynamicBitSet* registers_to_clear,
-                                   Zone* zone) {
+                                   const RegisterFlushInfos& infos) {
   // Count pushes performed to force a stack limit check occasionally.
   int pushes = 0;
 
-  for (int reg = 0; reg <= max_register; reg++) {
-    if (!affected_registers.Get(reg)) continue;
-
-    RegisterFlushInfo info;
-    ScanDeferredActions(this, reg, &info);
+  for (int reg = 0; reg < static_cast<int>(infos.size()); reg++) {
+    const RegisterFlushInfo& info = infos[reg];
 
     // Prepare for the undo-action (e.g., push if it's going to be popped).
     if (info.undo_action == RESTORE) {
@@ -605,9 +609,6 @@ void Trace::PerformDeferredActions(RegExpMacroAssembler* assembler,
       }
 
       assembler->PushRegister(reg, stack_check);
-      registers_to_pop->Set(reg, zone);
-    } else if (info.undo_action == CLEAR) {
-      registers_to_clear->Set(reg, zone);
     }
     // Perform the chronologically last action (or accumulated increment)
     // for the register.
@@ -715,9 +716,6 @@ EmitResult Trace::Flush(Compiler* compiler, Node* successor,
     return successor->Emit(compiler, &new_state);
   }
 
-  // Generate deferred actions here along with code to undo them again.
-  DynamicBitSet affected_registers;
-
   // Skip the per-flush bt-stack frame when the successor is an atomic
   // LoopChoice (see AtomicLoopKind): retreating before re-entering
   // the outer scan cannot turn a failed continuation into a match, and the
@@ -774,8 +772,9 @@ EmitResult Trace::Flush(Compiler* compiler, Node* successor,
     assembler->PushCurrentPosition();
   }
 
-  int max_register =
-      FindAffectedRegisters(&affected_registers, compiler->zone());
+  // Generate deferred actions here along with code to undo them again.
+  RegisterFlushInfos infos;
+  ScanDeferredActions(&infos);
 
   // Decide whether the entire undo frame can be skipped.  Only IGNORE-only
   // undo qualifies: a RESTORE or CLEAR would need a pop or ClearRegisters in
@@ -784,23 +783,13 @@ EmitResult Trace::Flush(Compiler* compiler, Node* successor,
   bool skip_undo_frame = false;
   if (drain_useless_loop != nullptr &&
       drain_useless_loop->KeepRecursing(compiler)) {
-    skip_undo_frame = true;
-    for (int reg = 0; reg <= max_register; ++reg) {
-      if (!affected_registers.Get(reg)) continue;
-      RegisterFlushInfo info;
-      ScanDeferredActions(this, reg, &info);
-      if (info.undo_action != IGNORE) {
-        skip_undo_frame = false;
-        break;
-      }
-    }
+    skip_undo_frame = std::all_of(infos.begin(), infos.end(),
+                                  [](const RegisterFlushInfo& info) {
+                                    return info.undo_action == IGNORE;
+                                  });
   }
 
-  DynamicBitSet registers_to_pop;
-  DynamicBitSet registers_to_clear;
-  PerformDeferredActions(assembler, max_register, affected_registers,
-                         &registers_to_pop, &registers_to_clear,
-                         compiler->zone());
+  PerformDeferredActions(assembler, infos);
   if (update_current_position) assembler->AdvanceCurrentPosition(cp_offset_);
 
   if (mode == kFlushSuccess) {
@@ -814,8 +803,6 @@ EmitResult Trace::Flush(Compiler* compiler, Node* successor,
     // the undo body; the body's failures GoTo the outer backtrack directly.
     // Call ChoiceNode::Emit to bypass LoopChoiceNode::Emit's
     // non-trivial-trace Flush check (no second frame around this body).
-    DCHECK(registers_to_pop.IsEmpty());
-    DCHECK(registers_to_clear.IsEmpty());
     Trace new_state;
     new_state.set_backtrack(backtrack());
     // Same target, so our grant transfers.  Materializing a nonempty prefix
@@ -843,8 +830,7 @@ EmitResult Trace::Flush(Compiler* compiler, Node* successor,
 
   // On backtrack we need to restore state.
   assembler->BindJumpTarget(&undo);
-  RestoreAffectedRegisters(assembler, max_register, registers_to_pop,
-                           registers_to_clear);
+  RestoreAffectedRegisters(assembler, infos);
   if (backtrack() == nullptr) {
     assembler->Backtrack();
   } else {
@@ -929,9 +915,17 @@ ActionNode* ActionNode::IncrementRegister(int reg, Node* on_success,
                                              flags, reg);
 }
 
-ActionNode* ActionNode::StorePosition(int reg, Node* on_success, Flags flags) {
-  return on_success->zone()->New<ActionNode>(STORE_POSITION, on_success, flags,
-                                             reg);
+ActionNode* ActionNode::StorePosition(int reg, Node* on_success, Flags flags,
+                                      const Capture* capture) {
+  ActionNode* node = on_success->zone()->New<ActionNode>(
+      STORE_POSITION, on_success, flags, reg);
+  node->data_.u_simple.capture = capture;
+  return node;
+}
+
+bool ActionNode::stores_backreferenced_capture() const {
+  return action_type() == STORE_POSITION && data_.u_simple.capture != nullptr &&
+         data_.u_simple.capture->is_backreferenced();
 }
 
 ActionNode* ActionNode::RestorePosition(int reg, Node* on_success,
@@ -1362,7 +1356,18 @@ void EmitClassRanges(Compiler* compiler, RegExpMacroAssembler* macro_assembler,
 
   // Now that all processing (like case-insensitivity) is done, clamp the
   // ranges to the set of ranges that may actually occur in the subject string.
-  if (one_byte) CharacterRange::ClampToOneByte(ranges);
+  if (one_byte) {
+    CharacterRange::ClampToOneByte(ranges);
+  } else {
+    // In unicode mode, negated classes matching only non-surrogate BMP code
+    // points skip desugaring, so their stored ranges can include a trailing
+    // non-BMP range. Drop any range starting above U+FFFF since it cannot match
+    // a UTF-16 code unit; the last remaining range may still end at 0x10ffff.
+    while (!ranges->is_empty() &&
+           ranges->last().from() > String::kMaxUtf16CodeUnitU) {
+      ranges->RemoveLast();
+    }
+  }
 
   const int ranges_length = ranges->length();
   if (ranges_length == 0) {
@@ -1725,9 +1730,9 @@ Node::LimitResult Node::LimitVersions(Compiler* compiler, Trace* trace) {
   TRACE("* Limit Versions: Switch to generic version");
   bool was_limiting = compiler->limiting_recursion();
   compiler->set_limiting_recursion(true);
-  trace->Flush(compiler, this);
+  EmitResult result = trace->Flush(compiler, this);
   compiler->set_limiting_recursion(was_limiting);
-  return DONE;
+  return result.IsError() ? FAILED : DONE;
 }
 
 bool Node::KeepRecursing(Compiler* compiler) {
@@ -2773,6 +2778,7 @@ EmitResult TextNode::Emit(Compiler* compiler, Trace* trace) {
   TRACE_EMIT("TextNode");
   LimitResult limit_result = LimitVersions(compiler, trace);
   if (limit_result == DONE) return EmitResult::Success();
+  if (limit_result == FAILED) return EmitResult::Error();
   DCHECK(limit_result == CONTINUE);
 
   const int max_offset = read_backward() ? trace->cp_offset() - Length()
@@ -3541,6 +3547,7 @@ AtomicLoopKind ClassifyAtomicLoop(LoopChoiceNode* loop) {
 }
 
 AtomicLoopKind LoopChoiceNode::atomic_loop_kind() {
+  if (!v8_flags.regexp_atomic_loop) return AtomicLoopKind::kNone;
   if (!atomic_loop_kind_valid_) {
     atomic_loop_kind_ = ClassifyAtomicLoop(this);
     atomic_loop_kind_valid_ = true;
@@ -3602,8 +3609,8 @@ DrainMode ChooseFixedLengthLoopDrainMode(ChoiceNode* choice, Trace* trace) {
       // enclosing quantifier would wrongly match at a park), so parking needs a
       // grant.  With a grant and a single-unit body every skipped restart
       // re-consumes the run and stops at the old extent, where the continuation
-      // re-fails (its outcome depends only on input position; the failed
-      // attempt's register writes are undone by the flush undo frames).
+      // re-fails. Stores to backreferenced captures revoke the grant in
+      // Trace::add_action.
       return (parkable && trace->backtrack() != nullptr &&
               trace->parked_grant() != ParkedGrant::kNone)
                  ? DrainMode::kOmit
@@ -3903,10 +3910,10 @@ int BoyerMooreLookahead::GetSkipTable(
   const int kDontSkipArrayEntry = 1;
 
   std::memset(boolean_skip_table->begin(), kSkipArrayEntry,
-              boolean_skip_table->ulength().value());
+              boolean_skip_table->length().value());
   const bool fill_nibble_table = !nibble_table.is_null();
   if (fill_nibble_table) {
-    std::memset(nibble_table->begin(), 0, nibble_table->ulength().value());
+    std::memset(nibble_table->begin(), 0, nibble_table->length().value());
   }
 
   for (int i = max_lookahead; i >= min_lookahead; i--) {
@@ -3953,9 +3960,9 @@ bool BoyerMooreLookahead::EmitSkipInstructions(RegExpMacroAssembler* masm) {
   for (int i = min_lookahead; i <= max_lookahead; i++) {
     BoyerMoorePositionInfo* map = bitmaps_->at(i);
     if (map->map_count() == 0) {
-      // If we have a position where no characters can match then we just can't
-      // match.
-      masm->Fail();
+      // No character can match at this position, but another alternative or
+      // search position may still match.
+      masm->Backtrack();
       return true;
     }
 
@@ -4201,6 +4208,7 @@ EmitResult ChoiceNode::Emit(Compiler* compiler, Trace* trace) {
 
   LimitResult limit_result = LimitVersions(compiler, trace);
   if (limit_result == DONE) return EmitResult::Success();
+  if (limit_result == FAILED) return EmitResult::Error();
   DCHECK(limit_result == CONTINUE);
 
   // For loop nodes we already flushed (see LoopChoiceNode::Emit), but for
@@ -4498,6 +4506,29 @@ bool AlternativeMatchesOnlyAtStart(Node* node) {
   }
   return false;
 }
+
+// A parked loop can skip positions when it fails. If another alternative
+// could match there, clear the grant: /:|\w*\s/ on "c:" must still match
+// ":" at index 1. Alternatives requiring input start cannot match at skipped
+// positions, so exclude them.
+struct FloatingAlternatives {
+  FloatingAlternatives(ZoneList<GuardedAlternative>* alternatives,
+                       bool has_parked_grant) {
+    if (!has_parked_grant) return;
+    for (int i = 0; i < alternatives->length(); i++) {
+      if (AlternativeMatchesOnlyAtStart(alternatives->at(i).node())) continue;
+      count++;
+      last = i;
+    }
+  }
+
+  bool HasSibling(int i) const {
+    return count > 1 || (count == 1 && last != i);
+  }
+
+  int count = 0;
+  int last = -1;
+};
 
 }  // namespace
 
@@ -4876,10 +4907,10 @@ bool BuildBitTableForClassPrefix(ClassRanges* cr, bool one_byte,
     nibble_table =
         factory->NewByteArray(kSize / kBitsPerByte, AllocationType::kOld);
   }
-  std::memset(table->begin(), 0, table->ulength().value());
+  std::memset(table->begin(), 0, table->length().value());
   const bool fill_nibble = !nibble_table.is_null();
   if (fill_nibble) {
-    std::memset(nibble_table->begin(), 0, nibble_table->ulength().value());
+    std::memset(nibble_table->begin(), 0, nibble_table->length().value());
   }
 
   for (auto& r : *ranges) {
@@ -5429,6 +5460,9 @@ std::optional<EmitResult> ChoiceNode::TryEmitMaskedValueDispatch(
 
   TRACE("* Emit masked-value dispatch");
 
+  FloatingAlternatives floating(alternatives_,
+                                trace->parked_grant() != ParkedGrant::kNone);
+
   // Preload the word if the trace has not already; the bounds check covers
   // the minimum any alternative eats (mirrors Node::EmitQuickCheck).
   if (trace->characters_preloaded() != preload_characters) {
@@ -5587,6 +5621,7 @@ std::optional<EmitResult> ChoiceNode::TryEmitMaskedValueDispatch(
     for (int i = 0; i < choice_count; i++) {
       if (group_of_alt[i] != g) continue;
       Trace new_trace(*trace);
+      if (floating.HasSibling(i)) new_trace.reset_parked_grant();
       new_trace.set_characters_preloaded(preload_characters);
       new_trace.set_bound_checked_up_to(preload_characters);
       // The dispatch compare already established this alternative's
@@ -5655,21 +5690,8 @@ EmitResult ChoiceNode::EmitChoices(Compiler* compiler,
   // emission; see its use below and the binding after the loop.
   NonAssertingLabel parked_reentry(compiler);
 
-  // An inherited parked-position grant may flow into an alternative only if no
-  // sibling can match at a position the park skips (/:|\w*\s/ on "c:" must
-  // still match ":" at index 1).  "Floating" = an alternative that can match
-  // away from the input start; a start-anchored sibling matches only at
-  // position 0, which a park never skips (see AlternativeMatchesOnlyAtStart),
-  // so the grant is safe exactly when at most the current alternative floats.
-  int floating_alternatives = 0;
-  int last_floating = -1;
-  if (trace->parked_grant() != ParkedGrant::kNone) {
-    for (int i = 0; i < choice_count; i++) {
-      if (AlternativeMatchesOnlyAtStart(alternatives_->at(i).node())) continue;
-      floating_alternatives++;
-      last_floating = i;
-    }
-  }
+  FloatingAlternatives floating(alternatives_,
+                                trace->parked_grant() != ParkedGrant::kNone);
 
   for (int i = first_choice; i < choice_count; i++) {
     bool is_last = i == choice_count - 1;
@@ -5680,10 +5702,7 @@ EmitResult ChoiceNode::EmitChoices(Compiler* compiler,
     const ZoneList<Guard*>* guards = alternative.guards();
     int guard_count = (guards == nullptr) ? 0 : guards->length();
     Trace new_trace(*trace);
-    const bool siblings_all_anchored =
-        floating_alternatives == 0 ||
-        (floating_alternatives == 1 && last_floating == i);
-    if (!siblings_all_anchored) new_trace.reset_parked_grant();
+    if (floating.HasSibling(i)) new_trace.reset_parked_grant();
     new_trace.set_characters_preloaded(
         preload->preload_is_current_ ? preload->preload_characters_ : 0);
     if (preload->preload_has_checked_bounds_) {
@@ -5850,6 +5869,7 @@ EmitResult ActionNode::Emit(Compiler* compiler, Trace* trace) {
   RegExpMacroAssembler* assembler = compiler->macro_assembler();
   LimitResult limit_result = LimitVersions(compiler, trace);
   if (limit_result == DONE) return EmitResult::Success();
+  if (limit_result == FAILED) return EmitResult::Error();
   DCHECK(limit_result == CONTINUE);
 
   RecursionCheck rc(compiler);
@@ -5878,7 +5898,7 @@ EmitResult ActionNode::Emit(Compiler* compiler, Trace* trace) {
         // Complex situation: Flush the trace state to the assembler and
         // generate a generic version of this action.  This call will
         // recurse back to the else clause here.
-        trace->Flush(compiler, this);
+        return trace->Flush(compiler, this);
       } else {
         assembler->WriteCurrentPositionToRegister(
             data_.u_submatch.current_position_register, 0);
@@ -5902,7 +5922,7 @@ EmitResult ActionNode::Emit(Compiler* compiler, Trace* trace) {
         // immediately.
         RETURN_IF_ERROR(on_success()->Emit(compiler, trace));
       } else if (!trace->is_trivial()) {
-        trace->Flush(compiler, this);
+        return trace->Flush(compiler, this);
       } else {
         Label skip_empty_check;
         // If we have a minimum number of repetitions we check the current
@@ -5991,6 +6011,7 @@ EmitResult BackReferenceNode::Emit(Compiler* compiler, Trace* trace) {
 
   LimitResult limit_result = LimitVersions(compiler, trace);
   if (limit_result == DONE) return EmitResult::Success();
+  if (limit_result == FAILED) return EmitResult::Error();
   DCHECK(limit_result == CONTINUE);
 
   RecursionCheck rc(compiler);
@@ -6412,35 +6433,6 @@ void TextNode::FillInBMInfo(Isolate* isolate, int initial_offset, int budget,
   if (initial_offset == 0) set_bm_info(not_at_start, bm);
 }
 
-Node* Compiler::OptionallyStepBackToLeadSurrogate(Node* on_success) {
-  TRACE_COMPILER(this, "* Optionally step back to lead surrogate");
-  DCHECK(!read_backward());
-  ZoneList<CharacterRange>* lead_surrogates = CharacterRange::List(
-      zone(), CharacterRange::Range(kLeadSurrogateStart, kLeadSurrogateEnd));
-  ZoneList<CharacterRange>* trail_surrogates = CharacterRange::List(
-      zone(), CharacterRange::Range(kTrailSurrogateStart, kTrailSurrogateEnd));
-
-  ChoiceNode* optional_step_back = zone()->New<ChoiceNode>(2, flags(), zone());
-
-  int stack_register = UnicodeLookaroundStackRegister();
-  int position_register = UnicodeLookaroundPositionRegister();
-  Node* step_back = TextNode::CreateForCharacterRanges(
-      zone(), lead_surrogates, true, on_success, flags());
-  Lookaround::Builder builder(true, step_back, this, stack_register,
-                              position_register);
-  REGISTER_NODE(step_back);
-  Node* match_trail = TextNode::CreateForCharacterRanges(
-      zone(), trail_surrogates, false, builder.on_match_success(), flags());
-  REGISTER_NODE(match_trail);
-
-  optional_step_back->AddAlternative(
-      GuardedAlternative(builder.ForMatch(this, match_trail)));
-  optional_step_back->AddAlternative(GuardedAlternative(on_success));
-
-  REGISTER_NODE(optional_step_back);
-  return optional_step_back;
-}
-
 Node* Compiler::PreprocessRegExp(CompileData* data, bool is_one_byte) {
 #ifdef V8_ENABLE_REGEXP_DIAGNOSTICS
   TraceTreeScope trace_tree_scope(diagnostics());
@@ -6448,7 +6440,7 @@ Node* Compiler::PreprocessRegExp(CompileData* data, bool is_one_byte) {
   TRACE_GRAPH_WITH_NODE("* Preprocess RegExp ", data->tree);
   REGISTER_NODE(accept());
   // Wrap the body of the regexp in capture #0.
-  Node* captured_body = Capture::ToNode(data->tree, 0, this, accept());
+  Node* captured_body = Capture::ToNode(data->tree, this, accept(), nullptr);
   Node* node = captured_body;
   if (!data->tree->IsCertainlyAnchoredAtStart(Node::kRecursionBudget) &&
       !IsSticky(flags())) {
@@ -6467,20 +6459,18 @@ Node* Compiler::PreprocessRegExp(CompileData* data, bool is_one_byte) {
       TRACE_GRAPH("* Unroll loop once");
       ChoiceNode* first_step_node = zone()->New<ChoiceNode>(2, flags(), zone());
       first_step_node->AddAlternative(GuardedAlternative(captured_body));
-      first_step_node->AddAlternative(GuardedAlternative(zone()->New<TextNode>(
-          zone()->New<ClassRanges>(StandardCharacterSet::kEverything), false,
-          loop_node, flags())));
+      // Use code point advancement in Unicode mode to avoid matching between
+      // surrogate halves.
+      Node* step = zone()
+                       ->New<ClassRanges>(StandardCharacterSet::kEverything)
+                       ->ToNode(this, loop_node);
+      first_step_node->AddAlternative(GuardedAlternative(step));
       REGISTER_NODE(first_step_node);
       node = first_step_node;
     } else {
       node = loop_node;
     }
   }
-  if (!is_one_byte && IsEitherUnicode(flags()) &&
-      (IsGlobal(flags()) || IsSticky(flags()))) {
-    node = OptionallyStepBackToLeadSurrogate(node);
-  }
-
   // We can run out of registers during preprocessing, or we can recurse too
   // deep during ToNode. Indicate an error in either case.
   if (reg_exp_too_big_) {

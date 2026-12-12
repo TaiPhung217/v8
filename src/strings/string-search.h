@@ -8,6 +8,7 @@
 #include "src/base/strings.h"
 #include "src/base/vector.h"
 #include "src/execution/isolate.h"
+#include "src/objects/simd.h"
 #include "src/objects/string.h"
 
 namespace v8 {
@@ -20,6 +21,12 @@ namespace internal {
 // Class holding constants and methods that apply to all string search variants,
 // independently of subject and pattern char size.
 class StringSearchBase {
+ public:
+  // Bad-char shift table stored in the state. It's length is the alphabet size.
+  // For patterns below this length, the skip length of Boyer-Moore is too short
+  // to compensate for the algorithmic overhead compared to simple brute force.
+  static const int kBMMinPatternLength = 7;
+
  protected:
   // Cap on the maximal shift in the Boyer-Moore implementation. By setting a
   // limit, we can fix the size of tables. For a needle longer than this limit,
@@ -36,11 +43,6 @@ class StringSearchBase {
   // there is no search speed degradation.
   static const int kLatin1AlphabetSize = 256;
   static const int kUC16AlphabetSize = Isolate::kUC16AlphabetSize;
-
-  // Bad-char shift table stored in the state. It's length is the alphabet size.
-  // For patterns below this length, the skip length of Boyer-Moore is too short
-  // to compensate for the algorithmic overhead compared to simple brute force.
-  static const int kBMMinPatternLength = 7;
 
   static inline bool IsOneByteString(base::Vector<const uint8_t> string) {
     return true;
@@ -67,19 +69,40 @@ class StringSearch : private StringSearchBase {
       }
     }
     int pattern_length = pattern_.length();
-    if (pattern_length < kBMMinPatternLength) {
-      if (pattern_length == 1) {
-        strategy_ = &SingleCharSearch;
+    if (pattern_length == 1) {
+      strategy_ = &SingleCharSearch;
+      return;
+    }
+#ifdef V8_SIMD_ONE_BYTE_SEARCH
+    if constexpr (sizeof(PatternChar) == 1 && sizeof(SubjectChar) == 1) {
+      strategy_ = &SimdOneByteSearch;
+      return;
+    } else {
+      if (pattern_length < kBMMinPatternLength) {
+        strategy_ = &LinearSearch;
         return;
       }
+      strategy_ = &InitialSearch;
+    }
+#else
+    if (pattern_length < kBMMinPatternLength) {
       strategy_ = &LinearSearch;
       return;
     }
     strategy_ = &InitialSearch;
+#endif  // V8_SIMD_ONE_BYTE_SEARCH
   }
 
   int Search(base::Vector<const SubjectChar> subject, int index) {
     return strategy_(this, subject, index);
+  }
+
+  void UseBoyerMooreHorspool()
+    requires(sizeof(PatternChar) == 1 && sizeof(SubjectChar) == 1)
+  {
+    DCHECK_GE(pattern_.length(), kBMMinPatternLength);
+    PopulateBoyerMooreHorspoolTable();
+    strategy_ = &BoyerMooreHorspoolSearch;
   }
 
   static inline int AlphabetSize() {
@@ -109,6 +132,13 @@ class StringSearch : private StringSearchBase {
   static int LinearSearch(StringSearch<PatternChar, SubjectChar>* search,
                           base::Vector<const SubjectChar> subject,
                           int start_index);
+
+#ifdef V8_SIMD_ONE_BYTE_SEARCH
+  static int SimdOneByteSearch(StringSearch<PatternChar, SubjectChar>* search,
+                               base::Vector<const SubjectChar> subject,
+                               int start_index)
+    requires(sizeof(PatternChar) == 1 && sizeof(SubjectChar) == 1);
+#endif  // V8_SIMD_ONE_BYTE_SEARCH
 
   static int InitialSearch(StringSearch<PatternChar, SubjectChar>* search,
                            base::Vector<const SubjectChar> subject,
@@ -202,6 +232,19 @@ inline int FindFirstCharacter(base::Vector<const PatternChar> pattern,
   const PatternChar pattern_first_char = pattern[0];
   const int max_n = (subject.length() - pattern.length() + 1);
 
+  if constexpr (sizeof(SubjectChar) == 1) {
+    if constexpr (sizeof(PatternChar) == 2) {
+      DCHECK_LE(pattern_first_char, String::kMaxOneByteCharCodeU);
+    }
+    DCHECK_GE(max_n - index, 0);
+    const void* char_pos =
+        memchr(subject.begin() + index,
+               static_cast<uint8_t>(pattern_first_char), max_n - index);
+    if (char_pos == nullptr) return -1;
+    return static_cast<int>(static_cast<const SubjectChar*>(char_pos) -
+                            subject.begin());
+  }
+
   if (sizeof(SubjectChar) == 2 && pattern_first_char == 0) {
     // Special-case looking for the 0 char in other than one-byte strings.
     // memchr mostly fails in this case due to every other byte being 0 in text
@@ -289,6 +332,43 @@ int StringSearch<PatternChar, SubjectChar>::LinearSearch(
   return -1;
 }
 
+#ifdef V8_SIMD_ONE_BYTE_SEARCH
+// Search for one-byte patterns in one-byte subjects with memchr and a SIMD
+// first+last character filter. Switches to Boyer-Moore-Horspool if false
+// positives get too costly.
+template <typename PatternChar, typename SubjectChar>
+int StringSearch<PatternChar, SubjectChar>::SimdOneByteSearch(
+    StringSearch<PatternChar, SubjectChar>* search,
+    base::Vector<const SubjectChar> subject, int start_index)
+  requires(sizeof(PatternChar) == 1 && sizeof(SubjectChar) == 1)
+{
+  base::Vector<const PatternChar> pattern = search->pattern_;
+  const int pattern_length = pattern.length();
+  const int last_valid = subject.length() - pattern_length;
+  CHECK_GE(start_index, 0);
+  CHECK_GE(pattern_length, 2);
+  if (start_index > last_valid) return -1;
+  // Many searches find no occurrence of the first pattern character, or a
+  // match at its first occurrence. Handle these inline, as LinearSearch does.
+  const int first = FindFirstCharacter(pattern, subject, start_index);
+  if (first == -1) return -1;
+  if (CharCompare(pattern.begin() + 1, subject.begin() + first + 1,
+                  pattern_length - 1)) {
+    return first;
+  }
+  if (first == last_valid) return -1;
+  const bool allow_bailout = pattern_length >= kBMMinPatternLength;
+  int resume_index;
+  int result = SimdSearchOneByte(subject, pattern, first + 1, allow_bailout,
+                                 &resume_index);
+  if (result != kSimdSearchBailout) return result;
+  DCHECK(allow_bailout);
+  search->PopulateBoyerMooreHorspoolTable();
+  search->strategy_ = &BoyerMooreHorspoolSearch;
+  return BoyerMooreHorspoolSearch(search, subject, resume_index);
+}
+#endif  // V8_SIMD_ONE_BYTE_SEARCH
+
 //---------------------------------------------------------------------
 // Boyer-Moore string search
 //---------------------------------------------------------------------
@@ -300,26 +380,30 @@ int StringSearch<PatternChar, SubjectChar>::BoyerMooreSearch(
   base::Vector<const PatternChar> pattern = search->pattern_;
   int subject_length = subject.length();
   int pattern_length = pattern.length();
+  CHECK_GE(start_index, 0);
+  CHECK_GE(pattern_length, kBMMinPatternLength);
+  const PatternChar* pattern_data = pattern.data();
+  const SubjectChar* subject_data = subject.data();
   // Only preprocess at most kBMMaxShift last characters of pattern.
   int start = search->start_;
 
   int* bad_char_occurence = search->bad_char_table();
   int* good_suffix_shift = search->good_suffix_shift_table();
 
-  PatternChar last_char = pattern[pattern_length - 1];
+  PatternChar last_char = pattern_data[pattern_length - 1];
   int index = start_index;
   // Continue search from i.
   while (index <= subject_length - pattern_length) {
     int j = pattern_length - 1;
     int c;
-    while (last_char != (c = subject[index + j])) {
+    while (last_char != (c = subject_data[index + j])) {
       int shift = j - CharOccurrence(bad_char_occurence, c);
       index += shift;
       if (index > subject_length - pattern_length) {
         return -1;
       }
     }
-    while (j >= 0 && pattern[j] == (c = subject[index + j])) j--;
+    while (j >= 0 && pattern_data[j] == (c = subject_data[index + j])) j--;
     if (j < 0) {
       return index;
     } else if (j < start) {
@@ -345,10 +429,11 @@ int StringSearch<PatternChar, SubjectChar>::BoyerMooreSearch(
 template <typename PatternChar, typename SubjectChar>
 void StringSearch<PatternChar, SubjectChar>::PopulateBoyerMooreTable() {
   int pattern_length = pattern_.length();
-  const PatternChar* pattern = pattern_.begin();
+  const PatternChar* pattern = pattern_.data();
   // Only look at the last kBMMaxShift characters of pattern (from start_
   // to pattern_length).
   int start = start_;
+  CHECK_GE(start, 0);
   int length = pattern_length - start;
 
   // Biased tables so that we can use pattern indices as table indices,
@@ -419,11 +504,15 @@ int StringSearch<PatternChar, SubjectChar>::BoyerMooreHorspoolSearch(
   base::Vector<const PatternChar> pattern = search->pattern_;
   int subject_length = subject.length();
   int pattern_length = pattern.length();
+  CHECK_GE(start_index, 0);
+  CHECK_GE(pattern_length, kBMMinPatternLength);
+  const PatternChar* pattern_data = pattern.data();
+  const SubjectChar* subject_data = subject.data();
   int* char_occurrences = search->bad_char_table();
   int badness = -pattern_length;
 
   // How bad we are doing without a good-suffix table.
-  PatternChar last_char = pattern[pattern_length - 1];
+  PatternChar last_char = pattern_data[pattern_length - 1];
   int last_char_shift =
       pattern_length - 1 -
       CharOccurrence(char_occurrences, static_cast<SubjectChar>(last_char));
@@ -432,7 +521,7 @@ int StringSearch<PatternChar, SubjectChar>::BoyerMooreHorspoolSearch(
   while (index <= subject_length - pattern_length) {
     int j = pattern_length - 1;
     int subject_char;
-    while (last_char != (subject_char = subject[index + j])) {
+    while (last_char != (subject_char = subject_data[index + j])) {
       int bc_occ = CharOccurrence(char_occurrences, subject_char);
       int shift = j - bc_occ;
       index += shift;
@@ -442,7 +531,7 @@ int StringSearch<PatternChar, SubjectChar>::BoyerMooreHorspoolSearch(
       }
     }
     j--;
-    while (j >= 0 && pattern[j] == (subject[index + j])) j--;
+    while (j >= 0 && pattern_data[j] == (subject_data[index + j])) j--;
     if (j < 0) {
       return index;
     } else {
@@ -465,11 +554,13 @@ int StringSearch<PatternChar, SubjectChar>::BoyerMooreHorspoolSearch(
 template <typename PatternChar, typename SubjectChar>
 void StringSearch<PatternChar, SubjectChar>::PopulateBoyerMooreHorspoolTable() {
   int pattern_length = pattern_.length();
+  const PatternChar* pattern = pattern_.data();
 
   int* bad_char_occurrence = bad_char_table();
 
   // Only preprocess at most kBMMaxShift last characters of pattern.
   int start = start_;
+  CHECK_GE(start, 0);
   // Run forwards to populate bad_char_table, so that *last* instance
   // of character equivalence class is the one registered.
   // Notice: Doesn't include the last character.
@@ -482,7 +573,7 @@ void StringSearch<PatternChar, SubjectChar>::PopulateBoyerMooreHorspoolTable() {
     }
   }
   for (int i = start; i < pattern_length - 1; i++) {
-    PatternChar c = pattern_[i];
+    PatternChar c = pattern[i];
     int bucket = (sizeof(PatternChar) == 1) ? c : c % AlphabetSize();
     bad_char_occurrence[bucket] = i;
   }
@@ -500,6 +591,10 @@ int StringSearch<PatternChar, SubjectChar>::InitialSearch(
     base::Vector<const SubjectChar> subject, int index) {
   base::Vector<const PatternChar> pattern = search->pattern_;
   int pattern_length = pattern.length();
+  CHECK_GE(index, 0);
+  CHECK_GE(pattern_length, kBMMinPatternLength);
+  const PatternChar* pattern_data = pattern.data();
+  const SubjectChar* subject_data = subject.data();
   // Badness is a count of how much work we have done.  When we have
   // done enough work we decide it's probably worth switching to a better
   // algorithm.
@@ -515,7 +610,7 @@ int StringSearch<PatternChar, SubjectChar>::InitialSearch(
       DCHECK_LE(i, n);
       int j = 1;
       do {
-        if (pattern[j] != subject[i + j]) {
+        if (pattern_data[j] != subject_data[i + j]) {
           break;
         }
         j++;

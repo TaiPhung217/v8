@@ -1123,9 +1123,8 @@ class AggregateLiteral : public MaterializedLiteral {
   enum Flags {
     kNoFlags = 0,
     kIsShallow = 1,
-    kDisableMementos = 1 << 1,
+    kDisableAllocationSiteTracking = 1 << 1,
     kNeedsInitialAllocationSite = 1 << 2,
-    kIsShallowAndDisableMementos = kIsShallow | kDisableMementos,
   };
 
  protected:
@@ -1163,10 +1162,9 @@ class LiteralBoilerplateBuilder {
     return NeedsInitialAllocationSiteField::decode(bit_field_);
   }
 
-  int ComputeFlags(bool disable_mementos = false) const {
+  int ComputeFlags() const {
     int flags = AggregateLiteral::kNoFlags;
     if (is_shallow()) flags |= AggregateLiteral::kIsShallow;
-    if (disable_mementos) flags |= AggregateLiteral::kDisableMementos;
     if (needs_initial_allocation_site()) {
       flags |= AggregateLiteral::kNeedsInitialAllocationSite;
     }
@@ -1382,7 +1380,7 @@ class ObjectLiteralBoilerplateBuilder final : public LiteralBoilerplateBuilder {
            properties()->length() == 0;
   }
   // Assemble bitfield of flags for the CreateObjectLiteral helper.
-  int ComputeFlags(bool disable_mementos = false) const;
+  int ComputeFlags() const;
 
   bool IsEmptyObjectLiteral() const {
     return is_empty() && !has_null_prototype();
@@ -1474,9 +1472,7 @@ class ArrayLiteralBoilerplateBuilder final : public LiteralBoilerplateBuilder {
   bool IsFastCloningSupported() const;
 
   // Assemble bitfield of flags for the CreateArrayLiteral helper.
-  int ComputeFlags(bool disable_mementos = false) const {
-    return LiteralBoilerplateBuilder::ComputeFlags(disable_mementos);
-  }
+  int ComputeFlags() const { return LiteralBoilerplateBuilder::ComputeFlags(); }
 
   int first_spread_index() const { return first_spread_index_; }
 
@@ -2413,9 +2409,6 @@ class FunctionLiteral final : public Expression {
   // This should only be called if we don't have a shared function info yet.
   void set_raw_inferred_name(AstConsString* raw_inferred_name);
 
-  bool pretenure() const { return Pretenure::decode(bit_field_); }
-  void set_pretenure() { bit_field_ = Pretenure::update(bit_field_, true); }
-
   bool has_duplicate_parameters() const {
     // Not valid for lazy functions.
     DCHECK(ShouldEagerCompile());
@@ -2484,9 +2477,33 @@ class FunctionLiteral final : public Expression {
     return produced_preparse_data_;
   }
 
+  // ClosureFeedbackCellArray slot index assigned during bytecode generation for
+  // functions in a consecutive prototype assignment sequence
+  // (SetPrototypeProperties), used to initialize
+  // SharedFunctionInfo::feedback_slot_ for lazy closure instantiation. Stored
+  // shifted by +1 in bit_field_ so kNoPrototypeFeedbackSlot (0) means unset.
+  bool has_prototype_feedback_slot() const {
+    return EncodedPrototypeFeedbackSlotField::decode(bit_field_) !=
+           kNoPrototypeFeedbackSlot;
+  }
+  int prototype_feedback_slot() const {
+    DCHECK(has_prototype_feedback_slot());
+    return EncodedPrototypeFeedbackSlotField::decode(bit_field_) - 1;
+  }
+  // This should only be called once, before the SharedFunctionInfo is created.
+  void set_prototype_feedback_slot(int slot) {
+    DCHECK(shared_function_info_.is_null());
+    DCHECK(!has_prototype_feedback_slot());
+    DCHECK(base::IsInRange(slot, 0, kMaxUInt16 - 1));
+    bit_field_ = EncodedPrototypeFeedbackSlotField::update(
+        bit_field_, static_cast<uint16_t>(slot + 1));
+  }
+
  private:
   friend class AstNodeFactory;
   friend Zone;
+
+  static constexpr uint16_t kNoPrototypeFeedbackSlot = 0;
 
   FunctionLiteral(Zone* zone, const AstConsString* name,
                   AstValueFactory* ast_value_factory, DeclarationScope* scope,
@@ -2509,26 +2526,28 @@ class FunctionLiteral final : public Expression {
         body_(body.ToConstVector(), zone),
         raw_inferred_name_(ast_value_factory->empty_cons_string()),
         produced_preparse_data_(produced_preparse_data) {
-    bit_field_ |= FunctionSyntaxKindBits::encode(function_syntax_kind) |
-                  Pretenure::encode(false) |
-                  HasDuplicateParameters::encode(has_duplicate_parameters ==
-                                                 kHasDuplicateParameters) |
-                  RequiresInstanceMembersInitializer::encode(false) |
-                  HasBracesField::encode(has_braces) |
-                  ShouldParallelCompileField::encode(false);
+    bit_field_ |=
+        FunctionSyntaxKindBits::encode(function_syntax_kind) |
+        HasDuplicateParameters::encode(has_duplicate_parameters ==
+                                       kHasDuplicateParameters) |
+        RequiresInstanceMembersInitializer::encode(false) |
+        HasBracesField::encode(has_braces) |
+        ShouldParallelCompileField::encode(false) |
+        EncodedPrototypeFeedbackSlotField::encode(kNoPrototypeFeedbackSlot);
     if (eager_compile_hint == kShouldEagerCompile) SetShouldEagerCompile();
   }
 
   using FunctionSyntaxKindBits =
       Expression::NextBitField<FunctionSyntaxKind, 3>;
-  using Pretenure = FunctionSyntaxKindBits::Next<bool, 1>;
-  using HasDuplicateParameters = Pretenure::Next<bool, 1>;
+  using HasDuplicateParameters = FunctionSyntaxKindBits::Next<bool, 1>;
   using RequiresInstanceMembersInitializer =
       HasDuplicateParameters::Next<bool, 1>;
   using HasStaticPrivateMethodsOrAccessorsField =
       RequiresInstanceMembersInitializer::Next<bool, 1>;
   using HasBracesField = HasStaticPrivateMethodsOrAccessorsField::Next<bool, 1>;
   using ShouldParallelCompileField = HasBracesField::Next<bool, 1>;
+  using EncodedPrototypeFeedbackSlotField =
+      ShouldParallelCompileField::Next<uint16_t, 16>;
 
   // expected_property_count_ is the sum of instance fields and properties.
   // It can vary depending on whether a function is lazily or eagerly parsed.
@@ -3470,10 +3489,6 @@ class AstNodeFactory final {
     DCHECK(Token::IsAssignmentOp(op));
     DCHECK_NOT_NULL(target);
     DCHECK_NOT_NULL(value);
-
-    if (op != Token::kInit && target->IsVariableProxy()) {
-      target->AsVariableProxy()->set_is_assigned();
-    }
 
     if (op == Token::kAssign || op == Token::kInit) {
       return zone_->New<Assignment>(AstNode::kAssignment, op, target, value,

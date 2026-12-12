@@ -4,11 +4,13 @@
 
 #include "src/deoptimizer/deoptimizer.h"
 
+#include <array>
 #include <optional>
 
 #include "src/base/logging.h"
 #include "src/base/memory.h"
 #include "src/base/numerics/safe_conversions.h"
+#include "src/builtins/builtins-inl.h"
 #include "src/codegen/interface-descriptors-inl.h"
 #include "src/codegen/register-configuration.h"
 #include "src/codegen/reloc-info.h"
@@ -30,6 +32,7 @@
 #include "src/objects/js-function-inl.h"
 #include "src/objects/oddball.h"
 #include "src/snapshot/embedded/embedded-data.h"
+#include "src/tracing/trace-event.h"
 #include "src/utils/utils.h"
 #if V8_ENABLE_MAGLEV
 #include "src/maglev/maglev-concurrent-dispatcher.h"
@@ -37,6 +40,7 @@
 
 #if V8_ENABLE_WEBASSEMBLY
 #include "src/wasm/baseline/liftoff-compiler.h"
+#include "src/wasm/baseline/liftoff-register.h"
 #include "src/wasm/baseline/liftoff-varstate.h"
 #include "src/wasm/compilation-environment-inl.h"
 #include "src/wasm/function-compiler.h"
@@ -118,6 +122,26 @@ Tagged<Code> DeoptimizableCodeIterator::Next() {
   }
 }
 
+// The following invariant is fairly tricky to guarantee, since the size of
+// an optimized frame and its deoptimized counterparts usually differs. We
+// thus need to consider the case in which deoptimized frames are larger than
+// the optimized frame in stack checks in optimized code. We do this by
+// applying an offset to stack checks (see kArchStackPointerGreaterThan in the
+// code generator).
+// Note that we explicitly allow deopts to exceed the limit by a certain
+// number of slack bytes.
+// GE and not GT because the runtime stack check allows SP == stack limit.
+void CheckOutputFrameStackLimit(Address caller_frame_top,
+                                size_t total_output_frame_size,
+                                uintptr_t real_jslimit) {
+  constexpr uintptr_t kDeoptSlack = kStackLimitSlackForDeoptimizationInBytes;
+  const uintptr_t caller_top = static_cast<uintptr_t>(caller_frame_top);
+  const uintptr_t min_sp =
+      real_jslimit > kDeoptSlack ? real_jslimit - kDeoptSlack : 0;
+  CHECK_GE(caller_top, total_output_frame_size);
+  CHECK_GE(caller_top - total_output_frame_size, min_sp);
+}
+
 }  // namespace
 
 // {FrameWriter} offers a stack writer abstraction for writing
@@ -178,11 +202,18 @@ class FrameWriter {
     DebugPrintOutputValue(cp, "caller's constant_pool\n");
   }
 
-  void PushTranslatedValue(const TranslatedFrame::iterator& iterator,
-                           const char* debug_hint = "") {
+  Tagged<Object> PushTranslatedValue(const TranslatedFrame::iterator& iterator,
+                                     const char* debug_hint = "") {
     CHECK_GE(top_offset_, kSystemPointerSize);
     top_offset_ -= kSystemPointerSize;
-    WriteTranslatedValueAt(top_offset_, iterator, debug_hint);
+    return WriteTranslatedValueAt(top_offset_, iterator, debug_hint);
+  }
+
+  void PushTranslatedContext(const TranslatedFrame::iterator& iterator) {
+    Tagged<Object> obj = PushTranslatedValue(iterator, "context");
+    // The context slot of a StandardFrame shares its offset with the frame
+    // type marker of a TypedFrame, so it must never contain a Smi marker.
+    SBXCHECK(IsHeapObject(obj));
   }
 
   void PushFeedbackVectorForMaterialization(
@@ -227,9 +258,9 @@ class FrameWriter {
     return output_address;
   }
 
-  void WriteTranslatedValueAt(unsigned offset,
-                              const TranslatedFrame::iterator& iterator,
-                              const char* debug_hint) {
+  Tagged<Object> WriteTranslatedValueAt(
+      unsigned offset, const TranslatedFrame::iterator& iterator,
+      const char* debug_hint) {
     Tagged<Object> obj = iterator->GetRawValue();
     frame_->SetFrameSlot(offset, obj.ptr());
     if (trace_scope_ != nullptr) {
@@ -238,6 +269,7 @@ class FrameWriter {
     }
     deoptimizer_->QueueValueForMaterialization(output_address(offset), obj,
                                                iterator);
+    return obj;
   }
 
   void DebugPrintOutputValue(intptr_t value, const char* debug_hint = "") {
@@ -513,12 +545,31 @@ void Deoptimizer::DeoptimizeFunction(Tagged<JSFunction> function,
 }
 
 // static
-void Deoptimizer::DeoptimizeAllOptimizedCodeWithFunction(
-    Isolate* isolate, DirectHandle<SharedFunctionInfo> function) {
-  RCS_SCOPE(isolate, RuntimeCallCounterId::kDeoptimizeCode);
-  TimerEventScope<TimerEventDeoptimizeCode> timer(isolate);
-  TRACE_EVENT("v8", "V8.DeoptimizeAllOptimizedCodeWithFunction");
+void Deoptimizer::DeoptimizeTopmostFrame(Isolate* isolate) {
+  DisallowGarbageCollection no_gc;
+  DCHECK(!isolate->heap()->IsInGC());
+  // If the top frame is optimized, deoptimize it. A debugger pause or
+  // interrupt that re-allows JS can modify heap state (like detaching or
+  // moving typed arrays). We must deoptimize the execution stack to
+  // discard any load-eliminated values (like backing store pointers or
+  // array lengths) that could be invalidated. We only need to deoptimize
+  // the topmost frame because any caller frames are at a call site, which
+  // acts as a memory serialization barrier, forcing them to reload all
+  // heap state upon return anyway.
+  JavaScriptStackFrameIterator it(isolate);
+  if (!it.done()) {
+    JavaScriptFrame* frame = it.frame();
+    if (frame->is_optimized()) {
+      DeoptimizeFunction(frame->function(), LazyDeoptimizeReason::kDebugger,
+                         frame->LookupCode());
+    }
+  }
+}
 
+namespace {
+template <typename Predicate>
+void DeoptimizeAllOptimizedCodeSatisfying(Isolate* isolate,
+                                          Predicate&& should_deopt) {
   // Wait for ongoing compilation jobs to complete and finalize them. If we
   // aborted ongoing jobs, we would risk aborting unrelated jobs, and if we're
   // e.g. stepping a lot, this could lead to abort loops.
@@ -534,12 +585,12 @@ void Deoptimizer::DeoptimizeAllOptimizedCodeWithFunction(
 #endif  // V8_ENABLE_MAGLEV
   }
 
-  // Mark all code that inlines this function, then deoptimize.
+  // Mark all matching code for deoptimization, then deoptimize.
   bool any_marked = false;
   {
     DeoptimizableCodeIterator it(isolate);
     for (Tagged<Code> code = it.Next(); !code.is_null(); code = it.Next()) {
-      if (code->Inlines(*function)) {
+      if (should_deopt(code)) {
         code->SetMarkedForDeoptimization(isolate,
                                          LazyDeoptimizeReason::kDebugger);
         any_marked = true;
@@ -547,9 +598,36 @@ void Deoptimizer::DeoptimizeAllOptimizedCodeWithFunction(
     }
   }
   if (any_marked) {
-    DeoptimizeMarkedCode(isolate);
+    Deoptimizer::DeoptimizeMarkedCode(isolate);
   }
 }
+}  // namespace
+
+// static
+void Deoptimizer::DeoptimizeAllOptimizedCodeWithFunction(
+    Isolate* isolate, DirectHandle<SharedFunctionInfo> function) {
+  RCS_SCOPE(isolate, RuntimeCallCounterId::kDeoptimizeCode);
+  TimerEventScope<TimerEventDeoptimizeCode> timer(isolate);
+  TRACE_EVENT("v8", "V8.DeoptimizeAllOptimizedCodeWithFunction");
+
+  DeoptimizeAllOptimizedCodeSatisfying(
+      isolate, [&](Tagged<Code> code) { return code->Inlines(*function); });
+}
+
+#if V8_ENABLE_WEBASSEMBLY
+// static
+void Deoptimizer::DeoptimizeAllOptimizedCodeWithWasmFunction(
+    Isolate* isolate, const wasm::NativeModule* native_module, int func_index) {
+  RCS_SCOPE(isolate, RuntimeCallCounterId::kDeoptimizeCode);
+  TimerEventScope<TimerEventDeoptimizeCode> timer(isolate);
+  TRACE_EVENT("v8", "V8.DeoptimizeAllOptimizedCodeWithWasmFunction");
+
+  DeoptimizeAllOptimizedCodeSatisfying(
+      isolate, [native_module, func_index](Tagged<Code> code) {
+        return code->InlinesWasmFunction(native_module, func_index);
+      });
+}
+#endif  // V8_ENABLE_WEBASSEMBLY
 
 #define DEOPTIMIZATION_HELPER_BUILTINS(V)                                    \
   V(Builtin::kInterpreterEnterAtBytecode,                                    \
@@ -593,6 +671,10 @@ Address Deoptimizer::EnsureValidReturnAddress(Isolate* isolate,
   }
 
 #if V8_ENABLE_WEBASSEMBLY
+  if (v8_flags.wasm_growable_stacks &&
+      Builtins::EntryOf(Builtin::kWasmReturnFromSegment, isolate) == address) {
+    return address;
+  }
   if (v8_flags.wasm_deopt &&
       wasm::GetWasmCodeManager()->LookupCode(isolate, address) != nullptr) {
     // TODO(42204618): This does not check for the PC being a valid "deopt
@@ -607,10 +689,6 @@ Address Deoptimizer::EnsureValidReturnAddress(Isolate* isolate,
 
 void Deoptimizer::ComputeOutputFrames(Deoptimizer* deoptimizer) {
   deoptimizer->DoComputeOutputFrames();
-  // TODO(mliedtke,415707239): Ideally we'd only reset this when destroying this
-  // object, however when calling the WasmLiftoffDeoptFinish builtin, we read
-  // from the heap (probably in DEBUG-only code).
-  deoptimizer->disallow_sandbox_access_.reset();
 }
 
 const char* Deoptimizer::MessageFor(DeoptimizeKind kind) {
@@ -782,10 +860,12 @@ Deoptimizer::Deoptimizer(Isolate* isolate, Tagged<JSFunction> function,
 }
 
 DirectHandle<JSFunction> Deoptimizer::function() const {
+  DCHECK(!function_.is_null());
   return DirectHandle<JSFunction>(function_, isolate());
 }
 
 DirectHandle<Code> Deoptimizer::compiled_code() const {
+  if (!compiled_code_handle_.is_null()) return compiled_code_handle_;
   return DirectHandle<Code>(compiled_code_, isolate());
 }
 
@@ -795,6 +875,7 @@ Deoptimizer::~Deoptimizer() {
   DCHECK_NULL(shadow_stack_);
 #endif
   DCHECK_NULL(disallow_garbage_collection_);
+  DCHECK(!disallow_sandbox_access_.has_value());
   delete trace_scope_;
 }
 
@@ -818,6 +899,7 @@ void Deoptimizer::DeleteFrameDescriptions() {
   delete disallow_garbage_collection_;
   disallow_garbage_collection_ = nullptr;
 #endif  // DEBUG
+  disallow_sandbox_access_.reset();
 }
 
 Builtin Deoptimizer::GetDeoptimizationEntry(DeoptimizeKind kind) {
@@ -864,6 +946,8 @@ const char* CodeValidityToString(Deoptimizer::CodeValidity code_validity) {
       return "invalidated";
     case Deoptimizer::CodeValidity::kInvalidatedOsr:
       return "invalidated-osr";
+    case Deoptimizer::CodeValidity::kUnaffectedOsr:
+      return "unaffected-osr";
     case Deoptimizer::CodeValidity::kUnknown:
       return "unknown";
   }
@@ -1015,6 +1099,7 @@ CompileWithLiftoffAndGetDeoptInfo(wasm::NativeModule* native_module,
   // WasmCodeManager as a deopt was reached.
   wasm::UnpublishedWasmCode compiled_code =
       native_module->AddCompiledCode(result);
+  compiled_code.for_deopt = true;
   wasm::WasmCodeRefScope code_ref_scope;
   // TODO(mliedtke): This might unoptimize functions because they were inlined
   // into a function that now needs to deopt them while the optimized function
@@ -1165,8 +1250,48 @@ FrameDescription* Deoptimizer::DoComputeWasmLiftoffFrame(
   }
 
   bool int64_lowering_is_low = true;
+  wasm::LiftoffRegList live_regs;
+  const Tagged<Object> optimized_out = ReadOnlyRoots(isolate()).optimized_out();
 
   for (const TranslatedValue& value : frame) {
+    CHECK(liftoff_iter != liftoff_description->var_state.end());
+    // Dead Wasm locals pruned by local liveness analysis are encoded as
+    // `OPTIMIZED_OUT` (a single slot even for i64 on 32-bit platforms).
+    // Only reference locals need a GC-safe placeholder (`Smi::zero()`); dead
+    // scalars are never read or GC-scanned, and `FrameDescription` already zaps
+    // all GP registers and stack slots with `kZapUint32`.
+    if (value.kind() == TranslatedValue::Kind::kTagged &&
+        value.raw_literal() == optimized_out) {
+      // Materialized deopt frames must never be inspectable by the debugger,
+      // so dead-local placeholders cannot be observed. Note:
+      // `CompileWithLiftoffAndGetDeoptInfo` passes `kForDebugging` under
+      // `--wasm-code-coverage`, which is unreachable here because of
+      // `DEFINE_NEG_IMPLICATION(wasm_code_coverage, wasm_inlining)`.
+      DCHECK(!wasm_code->is_inspectable());
+      DCHECK(int64_lowering_is_low);
+      if (wasm::is_reference(liftoff_iter->kind())) {
+        // Use `Smi::zero()` rather than `optimized_out`: zero is GC-safe, valid
+        // for `i31ref`, and fails fast with a null deref (rather than RO-space
+        // type confusion) if a liveness bug ever read a dead typed reference.
+        if (liftoff_iter->loc() == wasm::LiftoffVarState::kStack) {
+          output_frame->SetLiftoffFrameSlotPointer(
+              base_offset - liftoff_iter->offset(), Smi::zero().ptr());
+        } else {
+          DCHECK_EQ(liftoff_iter->loc(), wasm::LiftoffVarState::kRegister);
+          DCHECK(liftoff_iter->is_gp_reg());
+          // Liftoff shares physical registers across locals via `local.get` +
+          // `local.set`/`local.tee`. Never overwrite a register already written
+          // by a lower-indexed live local (it already holds a GC-safe value).
+          if (!live_regs.has(liftoff_iter->reg().gp())) {
+            output_frame->SetRegister(liftoff_iter->reg().gp().code(),
+                                      Smi::zero().ptr());
+          }
+        }
+      }
+      ++liftoff_iter;
+      continue;
+    }
+
     bool skip_increase_liftoff_iter = false;
     switch (liftoff_iter->loc()) {
       case wasm::LiftoffVarState::kIntConst:
@@ -1176,6 +1301,7 @@ FrameDescription* Deoptimizer::DoComputeWasmLiftoffFrame(
         }
         break;  // Nothing to be done for constants in liftoff frame.
       case wasm::LiftoffVarState::kRegister:
+        live_regs.set(liftoff_iter->reg());
         if (liftoff_iter->is_gp_reg()) {
           intptr_t reg_value = kZapValue;
           switch (value.kind()) {
@@ -1229,19 +1355,10 @@ FrameDescription* Deoptimizer::DoComputeWasmLiftoffFrame(
           output_frame->SetSimd128Register(liftoff_iter->reg().simd128().code(),
                                            value.simd_value());
         } else if (!Is64() && liftoff_iter->is_gp_reg_pair()) {
-          intptr_t reg_value = kZapValue;
-          switch (value.kind()) {
-            case TranslatedValue::Kind::kInt32:
-              CHECK_EQ(liftoff_iter->kind(), wasm::ValueKind::kI64);
-              // Ensure that the upper half is zeroed out.
-              reg_value = static_cast<uint32_t>(value.int32_value());
-              break;
-            case TranslatedValue::Kind::kTagged:
-              reg_value = value.raw_literal().ptr();
-              break;
-            default:
-              UNREACHABLE();
-          }
+          CHECK_EQ(liftoff_iter->kind(), wasm::ValueKind::kI64);
+          CHECK_EQ(value.kind(), TranslatedValue::Kind::kInt32);
+          // Ensure that the upper half is zeroed out.
+          intptr_t reg_value = static_cast<uint32_t>(value.int32_value());
           int8_t reg = int64_lowering_is_low
                            ? liftoff_iter->reg().low_gp().code()
                            : liftoff_iter->reg().high_gp().code();
@@ -1338,29 +1455,15 @@ FrameDescription* Deoptimizer::DoComputeWasmLiftoffFrame(
       ++liftoff_iter;
     }
   }
+  CHECK(liftoff_iter == liftoff_description->var_state.end());
 
   // Store frame kind.
-  // For growable stacks, the frame at the entry point of a new stack segment
-  // is marked as WASM_SEGMENT_START. Preserving this marker on the bottommost
-  // frame during deoptimization ensures that the return sequence will shrink
-  // the stack segment when returning to the caller.
   uint32_t frame_type_offset =
       base_offset + WasmLiftoffFrameConstants::kFrameTypeOffset;
-  StackFrame::Type frame_type = StackFrame::WASM;
-  if (is_bottommost) {
-    intptr_t input_frame_marker =
-        base::Memory<intptr_t>(input_->GetFramePointerAddress() +
-                               TypedFrameConstants::kFrameTypeOffset);
-    if (StackFrame::MarkerToType(input_frame_marker) ==
-        StackFrame::WASM_SEGMENT_START) {
-      DCHECK(v8_flags.wasm_growable_stacks);
-      frame_type = StackFrame::WASM_SEGMENT_START;
-    }
-  }
   output_frame->SetFrameSlot(frame_type_offset,
-                             StackFrame::TypeToMarker(frame_type));
+                             StackFrame::TypeToMarker(StackFrame::WASM));
   // Fill feedback vector stack slot.
-  // Instead of storing the actual feedback vector, we simply store the declared
+  // Instead of storing the actual feedback vector, we simply store the defined
   // function index of the wasm function. This is done because the feedback
   // vector may not exist yet (in case of multiple instantiations of the same
   // wasm module) and heap allocations during a deoptimization aren't allowed.
@@ -1368,7 +1471,7 @@ FrameDescription* Deoptimizer::DoComputeWasmLiftoffFrame(
   // feedback vector object in the runtime function WasmLiftoffDeoptFinish.
   uint32_t feedback_offset =
       base_offset - WasmLiftoffFrameConstants::kFeedbackVectorOffset;
-  uint32_t fct_feedback_index = wasm::declared_function_index(
+  uint32_t fct_feedback_index = wasm::defined_function_index(
       native_module->module(), frame.wasm_function_index());
   output_frame->SetFrameSlot(feedback_offset,
                              Smi::FromInt(fct_feedback_index).ptr());
@@ -1520,14 +1623,14 @@ void Deoptimizer::DoComputeOutputFramesWasmImpl() {
   }
 
   // Reset tiering budget of the function that triggered the deopt.
-  int declared_func_index =
-      wasm::declared_function_index(native_module->module(), code->index());
+  int defined_func_index =
+      wasm::defined_function_index(native_module->module(), code->index());
   {
     // We're running under a DisallowSandboxAccess scope, which also removes
     // write access into the sandbox.
     AllowSandboxAccess sandbox_access_for_write(
         "Writing in-sandbox tiering budget. Not reading any untrusted data.");
-    wasm_trusted_instance->tiering_budget_array()[declared_func_index].store(
+    wasm_trusted_instance->tiering_budget_array()[defined_func_index].store(
         v8_flags.wasm_tiering_budget, std::memory_order_relaxed);
   }
 
@@ -1539,18 +1642,8 @@ void Deoptimizer::DoComputeOutputFramesWasmImpl() {
     TraceDeoptEnd(timer.Elapsed().InMillisecondsF());
   }
 
-  // The following invariant is fairly tricky to guarantee, since the size of
-  // an optimized frame and its deoptimized counterparts usually differs. We
-  // thus need to consider the case in which deoptimized frames are larger than
-  // the optimized frame in stack checks in optimized code. We do this by
-  // applying an offset to stack checks (see kArchStackPointerGreaterThan in the
-  // code generator).
-  // Note that we explicitly allow deopts to exceed the limit by a certain
-  // number of slack bytes.
-  // GE and not GT because the runtime stack check allows SP == stack limit.
-  CHECK_GE(
-      static_cast<uintptr_t>(caller_frame_top_) - total_output_frame_size,
-      stack_guard->real_jslimit() - kStackLimitSlackForDeoptimizationInBytes);
+  CheckOutputFrameStackLimit(caller_frame_top_, total_output_frame_size,
+                             stack_guard->real_jslimit());
 }
 
 void Deoptimizer::GetWasmStackSlotsCounts(const wasm::FunctionSig* sig,
@@ -1740,8 +1833,16 @@ void Deoptimizer::DoComputeOutputFrames() {
   size_t count = translated_state_.frames().size();
   if (is_restart_frame()) {
     // If the debugger requested to restart a particular frame, only materialize
-    // up to that frame.
-    count = restart_frame_index_ + 1;
+    // up to that JavaScript frame. `restart_frame_index_` is a JS-frame index
+    // (skipping non-JS frames such as construct stubs and inlined extra
+    // arguments), matching `FrameSummaries::GetJSFrameIndex`.
+    TranslatedFrame* target_frame =
+        translated_state_.GetFrameFromJSFrameIndex(restart_frame_index_);
+    CHECK_NOT_NULL(target_frame);
+    CHECK_EQ(target_frame->kind(), TranslatedFrame::kUnoptimizedFunction);
+    count =
+        static_cast<size_t>(target_frame - translated_state_.frames().data()) +
+        1;
   } else if (deoptimizing_throw_) {
     // If we are supposed to go to the catch handler, find the catching frame
     // for the catch and make sure we only deoptimize up to that frame.
@@ -1890,12 +1991,15 @@ void Deoptimizer::DoComputeOutputFrames() {
             // TODO(olivf): We should also check if this osr code is actually
             // the active one.
             code_validity_ = CodeValidity::kInvalidatedOsr;
+          } else {
+            code_validity_ = CodeValidity::kUnaffectedOsr;
           }
         }
       }
 
       // Only invalidated code affects tiering decisions.
-      if (code_validity_ != CodeValidity::kUnaffected) {
+      if (code_validity_ == CodeValidity::kInvalidated ||
+          code_validity_ == CodeValidity::kInvalidatedOsr) {
         if (v8_flags.profile_guided_optimization &&
             function_->shared()->cached_tiering_decision() !=
                 CachedTieringDecision::kDelayMaglev) {
@@ -1917,7 +2021,9 @@ void Deoptimizer::DoComputeOutputFrames() {
         function_->SetTieringInProgress(isolate_, false);
         function_->SetInterruptBudget(isolate_, BudgetModification::kReset,
                                       CodeKind::INTERPRETED_FUNCTION);
-        function_->feedback_vector()->set_was_once_deoptimized();
+        function_->feedback_vector()->set_invocation_count_before_stable(
+            FeedbackVector::kInvocationCountBeforeStableDeoptSentinel,
+            kRelaxedStore);
 
         isolate()->counters()->deopts()->Increment();
       } else {
@@ -1933,18 +2039,8 @@ void Deoptimizer::DoComputeOutputFrames() {
     TraceDeoptEnd(timer.Elapsed().InMillisecondsF());
   }
 
-  // The following invariant is fairly tricky to guarantee, since the size of
-  // an optimized frame and its deoptimized counterparts usually differs. We
-  // thus need to consider the case in which deoptimized frames are larger than
-  // the optimized frame in stack checks in optimized code. We do this by
-  // applying an offset to stack checks (see kArchStackPointerGreaterThan in the
-  // code generator).
-  // Note that we explicitly allow deopts to exceed the limit by a certain
-  // number of slack bytes.
-  // GE and not GT because the runtime stack check allows SP == stack limit.
-  CHECK_GE(
-      static_cast<uintptr_t>(caller_frame_top_) - total_output_frame_size,
-      stack_guard->real_jslimit() - kStackLimitSlackForDeoptimizationInBytes);
+  CheckOutputFrameStackLimit(caller_frame_top_, total_output_frame_size,
+                             stack_guard->real_jslimit());
 }
 
 // static
@@ -2074,17 +2170,10 @@ void Deoptimizer::DoComputeUnoptimizedFrame(TranslatedFrame* translated_frame,
 
   {
     AllowSandboxAccess sandbox_access(
-        "Fetching DebugBytecodeArray via SFI. This is probably unsafe but we "
-        "only do it when debugging is enabled. Just in case the defence in "
-        "depth checks below should protect against swaps.");
-    std::optional<Tagged<DebugInfo>> debug_info =
-        translated_frame->raw_shared_info()->TryGetDebugInfo(isolate());
-    if (debug_info.has_value() && debug_info.value()->HasBreakInfo()) {
-      bytecode_array = debug_info.value()->DebugBytecodeArray(isolate());
-      // Defence-in-depth in case bytecode is swapped.
-      SBXCHECK_EQ(bytecode_array->parameter_count(), parameters_count);
-      SBXCHECK_EQ(bytecode_array->register_count(), locals_count);
-    }
+        "Fetching DebugBytecodeArray via SFI. This is safe because we verify "
+        "below that the SFI's original BytecodeArray matches the frame's "
+        "trusted BytecodeArray.");
+    bytecode_array = translated_frame->GetActiveBytecodeArray(isolate());
   }
 
   // Allocate and store the output frame description.
@@ -2208,7 +2297,7 @@ void Deoptimizer::DoComputeUnoptimizedFrame(TranslatedFrame* translated_frame,
     }
   }
   // Read the context from the translations.
-  frame_writer.PushTranslatedValue(context_pos, "context");
+  frame_writer.PushTranslatedContext(context_pos);
 
   // The function was mentioned explicitly in the BEGIN_FRAME.
   frame_writer.PushTranslatedValue(function_iterator, "function");
@@ -3086,21 +3175,21 @@ void Deoptimizer::DoComputeBuiltinContinuation(
       config->num_allocatable_general_registers();
   for (int i = 0; i < allocatable_register_count; ++i) {
     int code = config->GetAllocatableGeneralCode(i);
-    auto str = base::OwnedVector<char>::NewForOverwrite(128);
+    std::array<char, 128> str;
     if (verbose_tracing_enabled()) {
       if (BuiltinContinuationModeIsJavaScript(mode) &&
           code == kJavaScriptCallArgCountRegister.code()) {
-        SNPrintF(
-            str.as_vector(),
+        base::SNPrintF(
+            str,
             "tagged argument count %s (will be untagged by continuation)\n",
             RegisterName(Register::from_code(code)));
       } else {
-        SNPrintF(str.as_vector(), "builtin register argument %s\n",
-                 RegisterName(Register::from_code(code)));
+        base::SNPrintF(str, "builtin register argument %s\n",
+                       RegisterName(Register::from_code(code)));
       }
     }
     frame_writer.PushTranslatedValue(
-        register_values[code], verbose_tracing_enabled() ? str.begin() : "");
+        register_values[code], verbose_tracing_enabled() ? str.data() : "");
   }
 
   // Some architectures must pad the stack frame with extra stack slots
@@ -3175,6 +3264,12 @@ void Deoptimizer::DoComputeBuiltinContinuation(
 }
 
 void Deoptimizer::MaterializeHeapObjects() {
+  // Materialization can cause a GC. Clear the raw heap pointers, keeping a
+  // handle to the Code.
+  compiled_code_handle_ = handle(compiled_code_, isolate());
+  compiled_code_ = {};
+  function_ = {};
+
   translated_state_.Prepare(static_cast<Address>(stack_fp_));
   if (v8_flags.deopt_every_n_times > 0) {
     // Doing a GC here will find problems with the deoptimized frames.
@@ -3184,6 +3279,7 @@ void Deoptimizer::MaterializeHeapObjects() {
 
   for (auto& materialization : values_to_materialize_) {
     DirectHandle<Object> value = materialization.value_->GetValue();
+    SBXCHECK(IsHeapObject(*value));
 
     if (verbose_tracing_enabled()) {
       PrintF(trace_scope()->file(),
@@ -3220,7 +3316,7 @@ void Deoptimizer::ProcessDeoptReason(DeoptimizeReason reason) {
     FILE* file = trace_scope()->file();
     PrintF(file, "Feedback updated from deoptimization at ");
     OFStream outstr(file);
-    GetDeoptInfo().position.Print(outstr, compiled_code_);
+    GetDeoptInfo().position.Print(outstr, *compiled_code());
     PrintF(file, ", %s\n",
            DeoptimizeReasonToString(GetDeoptInfo().deopt_reason));
   }

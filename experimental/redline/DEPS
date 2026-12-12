@@ -1,0 +1,27 @@
+include_rules = [
+  # Redline is a standalone executable (like d8) that brings up its own
+  # platform for the in-process syntax oracle.
+  "+include/libplatform/libplatform.h",
+  # The lexer and the printer use V8's number conversions and character
+  # classes, so that they read and print literals and identifiers as V8 does.
+  "+src/base/vector.h",
+  "+src/numbers/conversions.h",
+  "+src/strings/char-predicates-inl.h",
+  # The WebAssembly typing analysis uses V8's in-process decoder and validator.
+  "+src/wasm/canonical-types.h",
+  "+src/wasm/decoder.h",
+  "+src/wasm/function-body-decoder.h",
+  "+src/wasm/function-body-decoder-impl.h",
+  "+src/wasm/fuzzing/random-module-generation.h",
+  "+src/wasm/module-decoder.h",
+  "+src/wasm/struct-types.h",
+  "+src/wasm/value-type.h",
+  "+src/wasm/wasm-constants.h",
+  "+src/wasm/wasm-engine.h",
+  "+src/wasm/wasm-features.h",
+  "+src/wasm/wasm-module.h",
+  "+src/wasm/wasm-opcodes.h",
+  "+src/wasm/wasm-opcodes-inl.h",
+  "+src/zone/accounting-allocator.h",
+  "+src/zone/zone.h",
+]

@@ -75,31 +75,39 @@ class V8_NODISCARD PerThreadAssertScope
 
 // Per-isolate assert scopes.
 
-#define PER_ISOLATE_DCHECK_TYPE(V, enable)                              \
-  /* Scope to document where we do not expect javascript execution. */  \
-  /* Scope to introduce an exception to DisallowJavascriptExecution. */ \
-  V(AllowJavascriptExecution, DisallowJavascriptExecution,              \
-    javascript_execution_assert, enable)                                \
-  /* Scope to document where we do not expect deoptimization. */        \
-  /* Scope to introduce an exception to DisallowDeoptimization. */      \
-  V(AllowDeoptimization, DisallowDeoptimization, deoptimization_assert, \
-    enable)                                                             \
-  /* Scope to document where we do not expect deoptimization. */        \
-  /* Scope to introduce an exception to DisallowDeoptimization. */      \
-  V(AllowCompilation, DisallowCompilation, compilation_assert, enable)  \
-  /* Scope to document where we do not expect exceptions. */            \
-  /* Scope to introduce an exception to DisallowExceptions. */          \
-  V(AllowExceptions, DisallowExceptions, no_exception_assert, enable)
+#define PER_ISOLATE_DCHECK_TYPE(V, enable)                                \
+  /* Scope to document where we do not expect javascript execution. */    \
+  /* Scope to introduce an exception to DisallowJavascriptExecution. */   \
+  V(AllowJavascriptExecution, DisallowJavascriptExecution,                \
+    javascript_execution_assert, enable)                                  \
+  /* Scope to document where we do not expect deoptimization. */          \
+  /* Scope to introduce an exception to DisallowDeoptimization. */        \
+  V(AllowDeoptimization, DisallowDeoptimization, deoptimization_assert,   \
+    enable)                                                               \
+  /* Scope to document where we do not expect deoptimization. */          \
+  /* Scope to introduce an exception to DisallowDeoptimization. */        \
+  V(AllowCompilation, DisallowCompilation, compilation_assert, enable)    \
+  /* Scope to document where we do not expect exceptions. */              \
+  /* Scope to introduce an exception to DisallowExceptions. */            \
+  V(AllowExceptions, DisallowExceptions, no_exception_assert, enable)     \
+  /* Scope to document where we do not expect JS object modifications. */ \
+  /* Scope to introduce an exception to DisallowJSObjectModification. */  \
+  V(AllowJSObjectModification, DisallowJSObjectModification,              \
+    js_object_modification_assert, enable)
 
-#define PER_ISOLATE_CHECK_TYPE(V, enable)                                    \
-  /* Scope in which javascript execution leads to exception being thrown. */ \
-  /* Scope to introduce an exception to ThrowOnJavascriptExecution. */       \
-  V(NoThrowOnJavascriptExecution, ThrowOnJavascriptExecution,                \
-    javascript_execution_throws, enable)                                     \
-  /* Scope in which javascript execution causes dumps. */                    \
-  /* Scope in which javascript execution doesn't cause dumps. */             \
-  V(NoDumpOnJavascriptExecution, DumpOnJavascriptExecution,                  \
-    javascript_execution_dump, enable)
+#define PER_ISOLATE_CHECK_TYPE(V, enable)                                      \
+  /* Scope in which javascript execution leads to exception being thrown. */   \
+  /* Scope to introduce an exception to ThrowOnJavascriptExecution. */         \
+  V(NoThrowOnJavascriptExecution, ThrowOnJavascriptExecution,                  \
+    javascript_execution_throws, enable)                                       \
+  /* Scope in which javascript execution causes dumps. */                      \
+  /* Scope in which javascript execution doesn't cause dumps. */               \
+  V(NoDumpOnJavascriptExecution, DumpOnJavascriptExecution,                    \
+    javascript_execution_dump, enable)                                         \
+  /* Scope in which side effects (e.g. AccessorInfo callbacks and lazy */      \
+  /* JSObject materializations) are disallowed in interrupt handlers. */       \
+  V(AllowSideEffectsInInterruptHandler, DisallowSideEffectsInInterruptHandler, \
+    allow_side_effects_in_interrupt_handler, enable)
 
 #define PER_ISOLATE_ASSERT_SCOPE_DECLARATION(ScopeType)              \
   class V8_NODISCARD ScopeType {                                     \

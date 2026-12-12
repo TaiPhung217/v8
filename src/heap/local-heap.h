@@ -7,11 +7,15 @@
 
 #include <atomic>
 #include <memory>
+#include <optional>
+#include <string_view>
+#include <vector>
 
 #if V8_OS_DARWIN
 #include "pthread.h"
 #endif
 
+#include "include/v8-isolate.h"
 #include "src/base/logging.h"
 #include "src/base/macros.h"
 #include "src/base/platform/condition-variable.h"
@@ -28,9 +32,11 @@ namespace v8 {
 namespace internal {
 
 class Heap;
+class HeapVerification;
 class LocalHandles;
 class MarkingBarrier;
 class MutablePage;
+class PendingObjectInitializationScope;
 class Safepoint;
 
 // Do not use this variable directly, use LocalHeap::Current() instead.
@@ -51,9 +57,13 @@ class V8_EXPORT_PRIVATE LocalHeap {
  public:
   using GCEpilogueCallback = void(void*);
 
+  // The parameter `stack_start` is only used for stack-allocated instances,
+  // where `kind == ThreadKind::kBackground`.
   explicit LocalHeap(
       Heap* heap, ThreadKind kind,
-      std::unique_ptr<PersistentHandles> persistent_handles = nullptr);
+      std::unique_ptr<PersistentHandles> persistent_handles = nullptr,
+      v8::base::Stack::StackSlot stack_start =
+          v8::base::Stack::GetCurrentFrameAddress());
   ~LocalHeap();
 
   // Frequently invoked by local thread to check whether safepoint was requested
@@ -71,7 +81,21 @@ class V8_EXPORT_PRIVATE LocalHeap {
     if (V8_UNLIKELY(current.IsRunningWithSlowPathFlag())) {
       SafepointSlowPath();
     }
+
+#ifdef V8_ENABLE_TEST_ONLY_SYNC_POINTS
+    if (V8_UNLIKELY(!pending_synchronization_point_.empty())) {
+      BlockAtPendingSynchronizationPoint();
+    }
+#endif  // V8_ENABLE_TEST_ONLY_SYNC_POINTS
   }
+
+#ifdef V8_ENABLE_TEST_ONLY_SYNC_POINTS
+  // Defers `synchronization_point` so this thread blocks there, parked, on its
+  // next call to Safepoint(). `synchronization_point` must remain valid until
+  // that Safepoint() call.
+  void DeferSynchronizationPointToNextSafepoint(
+      std::string_view synchronization_point);
+#endif  // V8_ENABLE_TEST_ONLY_SYNC_POINTS
 
   LocalHandles* handles() { return handles_.get(); }
 
@@ -115,6 +139,7 @@ class V8_EXPORT_PRIVATE LocalHeap {
   bool HasPersistentHandles() { return !!persistent_handles_; }
   bool ContainsPersistentHandle(Address* location);
   bool ContainsLocalHandle(Address* location);
+  bool ContainsStrongRoot(FullObjectSlot slot);
   bool IsHandleDereferenceAllowed();
 #endif
 
@@ -211,6 +236,10 @@ class V8_EXPORT_PRIVATE LocalHeap {
   void NotifyObjectSizeChange(Tagged<HeapObject> object, int old_size,
                               int new_size,
                               ClearRecordedSlots clear_recorded_slots);
+
+  bool has_pending_object_initializations() const {
+    return pending_object_initializations_ > 0;
+  }
 
   bool is_main_thread() const { return is_main_thread_; }
   bool is_main_thread_for(Heap* heap) const {
@@ -407,6 +436,13 @@ class V8_EXPORT_PRIVATE LocalHeap {
   bool allocation_failed_;
   int nested_parked_scopes_;
 
+#ifdef V8_ENABLE_TEST_ONLY_SYNC_POINTS
+  void BlockAtPendingSynchronizationPoint();
+
+  // Set by DeferSynchronizationPointToNextSafepoint, empty if there is none.
+  std::string_view pending_synchronization_point_;
+#endif  // V8_ENABLE_TEST_ONLY_SYNC_POINTS
+
   LocalHeap* saved_current_local_heap_ = nullptr;
   Isolate* saved_current_isolate_ = nullptr;
 
@@ -423,22 +459,34 @@ class V8_EXPORT_PRIVATE LocalHeap {
 
   HeapAllocator heap_allocator_;
 
-  MarkingBarrier* saved_marking_barrier_ = nullptr;
-
   // Stack information for the thread using this local heap.
   ::heap::base::Stack stack_;
+  CPPGC_STACK_ALLOCATED_IGNORE(
+      "Only emplaced for stack-allocated background LocalHeaps")
+  std::optional<StackStartScope> stack_start_scope_;
 
 #if V8_VERIFY_WRITE_BARRIERS
   Address write_barrier_mode_for_object_ = kNullAddress;
 #endif  // V8_VERIFY_WRITE_BARRIERS
 
+  int pending_object_initializations_ = 0;
+
+#ifdef VERIFY_HEAP
+  CPPGC_STACK_ALLOCATED_IGNORE(
+      "Registry of active scopes, pushed/popped by their ctor/dtor")
+  std::vector<PendingObjectInitializationScope*>
+      pending_object_initialization_scopes_;
+#endif  // VERIFY_HEAP
+
   friend class CollectionBarrier;
   friend class GlobalSafepoint;
   friend class Heap;
+  friend class HeapVerification;
   friend class Isolate;
   friend class IsolateSafepoint;
   friend class IsolateSafepointScope;
   friend class ParkedScope;
+  friend class PendingObjectInitializationScope;
   friend class UnparkedScope;
   friend class GCRootsProviderScope;
   friend class WriteBarrierModeScope;
@@ -452,6 +500,41 @@ class V8_NODISCARD SetCurrentLocalHeapScope final {
 
  private:
   LocalHeap* saved_local_heap_;
+};
+
+// Scope for code that allocates objects directly with their final Map and
+// GC-safe placeholder slots and finishes populating their fields later
+// (e.g. deoptimizer Pass-1/Pass-2 materialization).
+//
+// While active, LocalHeap::has_pending_object_initializations() is true so
+// heap walkers requiring full object invariants (such as heap snapshot
+// generation and ObjectStatsCollector) skip walking the heap. Under
+// VERIFY_HEAP with --verify-heap, objects added via Add() have
+// Object::ObjectVerify deferred until the scope exits.
+class V8_NODISCARD V8_EXPORT_PRIVATE PendingObjectInitializationScope final {
+  V8_STACK_ALLOCATED();
+
+ public:
+  explicit PendingObjectInitializationScope(LocalHeap* local_heap);
+  ~PendingObjectInitializationScope();
+  PendingObjectInitializationScope(const PendingObjectInitializationScope&) =
+      delete;
+  PendingObjectInitializationScope& operator=(
+      const PendingObjectInitializationScope&) = delete;
+
+#ifdef VERIFY_HEAP
+  void Add(Handle<HeapObject> object);
+#else
+  void Add(Handle<HeapObject>) {}
+#endif  // VERIFY_HEAP
+
+ private:
+  LocalHeap* local_heap_;
+#ifdef VERIFY_HEAP
+  friend class HeapVerification;
+  bool verify_heap_ = false;
+  std::vector<Handle<HeapObject>> objects_;
+#endif  // VERIFY_HEAP
 };
 
 }  // namespace internal

@@ -374,15 +374,23 @@ constexpr size_t kMaxExternalPointers = 0;
 
 #endif  // V8_COMPRESS_POINTERS
 
+#if V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57
+constexpr uint64_t kExternalPointerMarkBit = 1ULL << 56;
+constexpr uint64_t kExternalPointerTagShift = 57;
+constexpr uint64_t kExternalPointerTagMask = 0xfe00000000000000ULL;
+constexpr uint64_t kExternalPointerTagAndMarkbitMask = 0xff00000000000000ULL;
+constexpr uint64_t kExternalPointerPayloadMask = 0x00ffffffffffffffULL;
+#else   // !(V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57)
 constexpr uint64_t kExternalPointerMarkBit = 1ULL << 48;
 constexpr uint64_t kExternalPointerTagShift = 49;
 constexpr uint64_t kExternalPointerTagMask = 0x00fe000000000000ULL;
+constexpr uint64_t kExternalPointerTagAndMarkbitMask = 0x00ff000000000000ULL;
+constexpr uint64_t kExternalPointerPayloadMask = 0xff00ffffffffffffULL;
+#endif  // !(V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57)
 constexpr uint64_t kExternalPointerShiftedTagMask =
     kExternalPointerTagMask >> kExternalPointerTagShift;
 static_assert(kExternalPointerShiftedTagMask << kExternalPointerTagShift ==
               kExternalPointerTagMask);
-constexpr uint64_t kExternalPointerTagAndMarkbitMask = 0x00ff000000000000ULL;
-constexpr uint64_t kExternalPointerPayloadMask = 0xff00ffffffffffffULL;
 
 // A ExternalPointerHandle represents a (opaque) reference to an external
 // pointer that can be stored inside the sandbox. A ExternalPointerHandle has
@@ -393,10 +401,10 @@ constexpr uint64_t kExternalPointerPayloadMask = 0xff00ffffffffffffULL;
 // that it is smaller than the size of the table.
 using ExternalPointerHandle = uint32_t;
 
-// ExternalPointers point to objects located outside the sandbox. When the V8
-// sandbox is enabled, these are stored on heap as ExternalPointerHandles,
+// ExternalPointers point to objects located outside the V8 heap. When pointer
+// compression is enabled, these are stored on heap as ExternalPointerHandles,
 // otherwise they are simply raw pointers.
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
 using ExternalPointer_t = ExternalPointerHandle;
 #else
 using ExternalPointer_t = Address;
@@ -433,6 +441,9 @@ constexpr uint64_t kCppHeapPointerTagMask =
     << kCppHeapPointerTagShift;
 
 #ifdef V8_COMPRESS_POINTERS
+#if V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57
+#define V8_COMPRESS_CPPHEAP_POINTERS 1
+#endif  // V8_TARGET_ARCH_X64 && V8_SUPPORT_LA57
 // CppHeapPointers use a dedicated pointer table. These constants control the
 // size and layout of the table. See the corresponding constants for the
 // external pointer table for further details.
@@ -475,11 +486,14 @@ constexpr size_t kMaxCppHeapPointers = 0;
 //
 // As an example, consider the following type hierarchy:
 //
-//          A     F
-//         / \
-//        B   E
-//       / \
-//      C   D
+//   A
+//   +-- B
+//   |   +-- C
+//   |   +-- D
+//.  |
+//   +-- E
+//
+//   F
 //
 // A potential type id assignment for range-based type checks is
 // {A: 0, B: 1, C: 2, D: 3, E: 4, F: 5}. With that, the type check for type A
@@ -529,7 +543,7 @@ struct TagRange {
 
   // Construct the inclusive tag range [first, last].
   constexpr TagRange(Tag first, Tag last) : first(first), last(last) {
-#ifdef V8_ENABLE_CHECKS
+#if defined(V8_ENABLE_CHECKS) && V8_HAS_BUILTIN_UNREACHABLE
     // This would typically be a DCHECK, but that's not available here.
     if (first > last) __builtin_unreachable();  // Invalid tag range.
 #endif
@@ -601,9 +615,11 @@ enum class ManagedTypeId : uint32_t {
   kTemporalPlainMonthDay,
   kTemporalZonedDateTime,
   kDisplayNamesInternal,
+  kPluralRulesInternal,
   kD8Worker,
   kD8ModuleEmbedderData,
   kD8AsyncHooksWrap,
+  kCodeCacheForTesting,
 };
 
 #define SHARED_MANAGED_TAG_LIST(V) V(WasmFutexManagedObjectWaitListTag)
@@ -617,7 +633,6 @@ enum class ManagedTypeId : uint32_t {
   V(IcuDateIntervalFormatTag)        \
   V(IcuRelativeDateTimeFormatterTag) \
   V(IcuLocalizedNumberFormatterTag)  \
-  V(IcuPluralRulesTag)               \
   V(IcuCollatorTag)
 
 #define FOREIGN_TAG_LIST(V)                               \
@@ -637,9 +652,9 @@ enum class ManagedTypeId : uint32_t {
 //
 // External Pointers.
 //
-// When the sandbox is enabled, external pointers are stored in an external
-// pointer table and are referenced from HeapObjects through an index (a
-// "handle"). When stored in the table, the pointers are tagged with per-type
+// When pointer compression is enabled, external pointers are stored in an
+// external pointer table and are referenced from HeapObjects through an index
+// (a "handle"). When stored in the table, the pointers are tagged with per-type
 // tags to prevent type confusion attacks between different external objects.
 //
 // When loading an external pointer, a range of allowed tags can be specified.
@@ -668,16 +683,8 @@ enum class ManagedTypeId : uint32_t {
 // other purpose. This bit also does not collide with the memory tagging
 // extension (MTE) which would use bits [56, 60).
 //
-// External pointer tables are also available even when the sandbox is off but
-// pointer compression is on. In that case, the mechanism can be used to ease
-// alignment requirements as it turns unaligned 64-bit raw pointers into
-// aligned 32-bit indices. To "opt-in" to the external pointer table mechanism
-// for this purpose, instead of using the ExternalPointer accessors one needs to
-// use ExternalPointerHandles directly and use them to access the pointers in an
-// ExternalPointerTable.
-//
-// The tag is currently in practice limited to 15 bits since it needs to fit
-// together with a marking bit into the unused parts of a pointer.
+// The tag is limited to 7 bits since it needs to fit together with a marking
+// bit into the unused parts of a 57-bit pointer to support LA57 on x64.
 enum ExternalPointerTag : uint16_t {
   kFirstExternalPointerTag = 0,
   kExternalPointerNullTag = 0,
@@ -691,9 +698,7 @@ enum ExternalPointerTag : uint16_t {
   // be accessed from multiple threads at the same time. The objects referenced
   // in this way must therefore always be thread-safe.
   kFirstSharedExternalPointerTag,
-  kWaiterQueueNodeTag = kFirstSharedExternalPointerTag,
-  kExternalStringResourceTag,
-  kExternalStringResourceDataTag,
+  kExternalStringResourceDataTag = kFirstSharedExternalPointerTag,
   kLastSharedExternalPointerTag = kExternalStringResourceDataTag,
 
   // External pointers using these tags are kept in a per-Isolate external
@@ -704,16 +709,19 @@ enum ExternalPointerTag : uint16_t {
   kFirstEmbedderDataTag,
   kLastEmbedderDataTag = kFirstEmbedderDataTag + V8_EMBEDDER_DATA_TAG_COUNT - 1,
 
+  // External pointers using these tags may live in read-only objects (e.g. via
+  // read-only promotion), see IsMaybeReadOnlyExternalPointerType.
+  kFirstMaybeReadOnlyExternalPointerTag,
+
   // Placeholders for pointers store in v8::External.
-  kFirstExternalTypeTag,
+  kFirstExternalTypeTag = kFirstMaybeReadOnlyExternalPointerTag,
   kLastExternalTypeTag =
       kFirstExternalTypeTag + V8_EXTERNAL_POINTER_TAG_COUNT - 1,
   // This tag is used when a fast-api callback as a parameter of type
   // `kPointer`. The V8 fast API is only able to use this generic tag, and is
   // therefore not supposed to be used in Chrome.
   kFastApiExternalTypeTag = kLastExternalTypeTag,
-  kFirstMaybeReadOnlyExternalPointerTag,
-  kFunctionTemplateInfoCallbackTag = kFirstMaybeReadOnlyExternalPointerTag,
+  kFunctionTemplateInfoCallbackTag,
   kAccessorInfoGetterTag,
   kAccessorInfoSetterTag,
 
@@ -740,8 +748,6 @@ enum ExternalPointerTag : uint16_t {
 
   kLastMaybeReadOnlyExternalPointerTag = kLastInterceptorInfoExternalPointerTag,
 
-  kWasmStackMemoryTag,
-
 #define AS_ENUM(name) k##name,
   FOREIGN_TAG_LIST(AS_ENUM)
 
@@ -749,6 +755,7 @@ enum ExternalPointerTag : uint16_t {
 
   // External resources whose lifetime is tied to their entry in the
   // external pointer table but which are not referenced via a Managed
+  kWasmStackMemoryTag,
   kArrayBufferExtensionTag,
   kLastManagedResourceTag = kArrayBufferExtensionTag,
 
@@ -758,6 +765,9 @@ enum ExternalPointerTag : uint16_t {
   // The tags are limited to 7 bits, so the last tag is 0x7f.
   kLastExternalPointerTag = 0x7f,
 };
+
+// All tags must fit into the 7 tag bits of an external pointer table entry.
+static_assert(kLastExternalPointerTag <= 0x7f);
 
 constexpr const char* ToString(ExternalPointerTag tag) {
   switch (tag) {
@@ -876,33 +886,6 @@ V8_INLINE static constexpr bool ExternalPointerCanBeEmpty(
          kAnyInterceptorInfoExternalPointerTagRange.Contains(tag_range);
 }
 
-// Indirect Pointers.
-//
-// When the sandbox is enabled, indirect pointers are used to reference
-// HeapObjects that live outside of the sandbox (but are still managed by V8's
-// garbage collector). When object A references an object B through an indirect
-// pointer, object A will contain a IndirectPointerHandle, i.e. a shifted
-// 32-bit index, which identifies an entry in a pointer table (either the
-// trusted pointer table for TrustedObjects, or the code pointer table if it is
-// a Code object). This table entry then contains the actual pointer to object
-// B. Further, object B owns this pointer table entry, and it is responsible
-// for updating the "self-pointer" in the entry when it is relocated in memory.
-// This way, in contrast to "normal" pointers, indirect pointers never need to
-// be tracked by the GC (i.e. there is no remembered set for them).
-// These pointers do not exist when the sandbox is disabled.
-
-// An IndirectPointerHandle represents a 32-bit index into a pointer table.
-using IndirectPointerHandle = uint32_t;
-
-// A null handle always references an entry that contains nullptr.
-constexpr IndirectPointerHandle kNullIndirectPointerHandle = 0;
-
-// When the sandbox is enabled, indirect pointers are used to implement:
-// - TrustedPointers: an indirect pointer using the trusted pointer table (TPT)
-//   and referencing a TrustedObject in one of the trusted heap spaces.
-// - CodePointers, an indirect pointer using the code pointer table (CPT) and
-//   referencing a Code object together with its instruction stream.
-
 //
 // Trusted Pointers.
 //
@@ -910,9 +893,19 @@ constexpr IndirectPointerHandle kNullIndirectPointerHandle = 0;
 // When the sandbox is enabled, these are indirect pointers using the trusted
 // pointer table (TPT). They are used to reference trusted objects (located in
 // one of V8's trusted heap spaces, outside of the sandbox) from inside the
-// sandbox in a memory-safe way. When the sandbox is disabled, these are
-// regular tagged pointers.
-using TrustedPointerHandle = IndirectPointerHandle;
+// sandbox in a memory-safe way. When object A references an object B through a
+// trusted pointer, object A will contain a TrustedPointerHandle, i.e. a shifted
+// 32-bit index, which identifies an entry in the trusted pointer table. This
+// table entry then contains the actual pointer to object B. Further, object B
+// owns this pointer table entry, and it is responsible for updating the
+// "self-pointer" in the entry when it is relocated in memory. This way, in
+// contrast to "normal" pointers, trusted pointers never need to be tracked by
+// the GC (i.e. there is no remembered set for them).
+// When the sandbox is disabled, these are regular tagged pointers.
+
+// A TrustedPointerHandle represents a 32-bit index into a trusted pointer
+// table.
+using TrustedPointerHandle = uint32_t;
 
 // The size of the virtual memory reservation for the trusted pointer table.
 // As with the external pointer table, a maximum table size in combination with
@@ -924,8 +917,7 @@ constexpr size_t kTrustedPointerTableReservationSize = 64 * MB;
 constexpr uint32_t kTrustedPointerHandleShift = 9;
 
 // A null handle always references an entry that contains nullptr.
-constexpr TrustedPointerHandle kNullTrustedPointerHandle =
-    kNullIndirectPointerHandle;
+constexpr TrustedPointerHandle kNullTrustedPointerHandle = 0;
 
 // The byte size of an entry in the trusted pointer table.
 constexpr int kTrustedPointerTableEntrySize = 8;
@@ -949,13 +941,6 @@ constexpr bool kBuiltinCodeObjectsLiveInTrustedSpace = false;
 constexpr bool kAllCodeObjectsLiveInTrustedSpace =
     kRuntimeGeneratedCodeObjectsLiveInTrustedSpace &&
     kBuiltinCodeObjectsLiveInTrustedSpace;
-
-// {obj} must be the raw tagged pointer representation of a HeapObject
-// that's guaranteed to never be in ReadOnlySpace.
-V8_DEPRECATE_SOON(
-    "Use GetCurrentIsolate() instead, which is guaranteed to return the same "
-    "isolate since https://crrev.com/c/6458560.")
-V8_EXPORT internal::Isolate* IsolateFromNeverReadOnlySpaceObject(Address obj);
 
 // Returns if we need to throw when an error occurs. This infers the language
 // mode based on the current context and the closure. This returns true if the
@@ -999,6 +984,10 @@ class Internals {
   static const int kMapInstanceTypeOffset = 1 * kApiTaggedSize + kApiInt32Size;
   static const int kStringResourceOffset =
       1 * kApiTaggedSize + 2 * kApiInt32Size;
+  // The resource field of an external string references a cppgc object
+  // (ExternalStringResourceWrapper) which stores the resource pointer at this
+  // offset.
+  static const int kExternalStringResourceWrapperResourceOffset = 0;
 
   static const int kOddballKindOffset = 4 * kApiTaggedSize + kApiDoubleSize;
   static const int kJSObjectHeaderSize = 3 * kApiTaggedSize;
@@ -1010,10 +999,12 @@ class Internals {
       kJSObjectHeaderSize + kApiTaggedSize;
 #endif  // !V8_COMPRESS_POINTERS
   static const int kFixedArrayHeaderSize = 2 * kApiTaggedSize;
-  static const int kEmbedderDataArrayHeaderSize = 2 * kApiTaggedSize;
   static const int kEmbedderDataSlotSize = 2 * kApiTaggedSize;
   static const int kEmbedderDataSlotCppHeapPointerOffset = kApiTaggedSize;
-  static const int kNativeContextEmbedderDataOffset = 6 * kApiTaggedSize;
+  // Context has a FixedArray header (map + length) plus 3 common context slots
+  // (scope_info, previous, extension) before the inlined embedder data slots.
+  static const int kNativeContextEmbedderDataOffset =
+      kFixedArrayHeaderSize + 3 * kApiTaggedSize;
   static const int kStringRepresentationAndEncodingMask = 0x0f;
   static const int kStringEncodingMask = 0x8;
   static const int kExternalTwoByteRepresentationTag = 0x02;
@@ -1031,7 +1022,7 @@ class Internals {
   static const int kBuiltinTier0EntryTableSize = 7 * kApiSystemPointerSize;
   static const int kBuiltinTier0TableSize = 7 * kApiSystemPointerSize;
   static const int kLinearAllocationAreaSize = 3 * kApiSystemPointerSize;
-  static const int kThreadLocalTopSize = 28 * kApiSystemPointerSize;
+  static const int kThreadLocalTopSize = 31 * kApiSystemPointerSize;
   static const int kHandleScopeDataSize =
       2 * kApiSystemPointerSize + 2 * kApiInt32Size;
   static const int kHandleScopeImplementerSize =
@@ -1060,20 +1051,9 @@ class Internals {
   static const int kOldAllocationInfoOffset =
       kNewAllocationInfoOffset + kLinearAllocationAreaSize;
   static const int kLastYoungAllocationOffset =
-      kOldAllocationInfoOffset + kApiSystemPointerSize;
-
-  static const int kFastCCallAlignmentPaddingSize =
-      kApiSystemPointerSize == 8 ? 5 * kApiSystemPointerSize
-                                 : 1 * kApiSystemPointerSize;
-  static const int kIsolateFastCCallCallerPcOffset =
-      kLastYoungAllocationOffset + kLinearAllocationAreaSize +
-      kFastCCallAlignmentPaddingSize;
-  static const int kIsolateFastCCallCallerFpOffset =
-      kIsolateFastCCallCallerPcOffset + kApiSystemPointerSize;
-  static const int kIsolateFastApiCallTargetOffset =
-      kIsolateFastCCallCallerFpOffset + kApiSystemPointerSize;
+      kOldAllocationInfoOffset + kLinearAllocationAreaSize;
   static const int kIsolateLongTaskStatsCounterOffset =
-      kIsolateFastApiCallTargetOffset + kApiSystemPointerSize;
+      kLastYoungAllocationOffset + kApiSystemPointerSize;
   static const int kIsolateThreadLocalTopOffset =
       kIsolateLongTaskStatsCounterOffset + kApiSizetSize;
   static const int kIsolateHandleScopeDataOffset =
@@ -1085,13 +1065,15 @@ class Internals {
 #ifdef V8_COMPRESS_POINTERS
   static const int kIsolateExternalPointerTableOffset =
       kIsolateEmbedderDataOffset + kNumIsolateDataSlots * kApiSystemPointerSize;
-  static const int kIsolateSharedExternalPointerTableAddressOffset =
+  static const int kIsolateCppHeapCageBaseOffset =
       kIsolateExternalPointerTableOffset + kExternalEntityTableSize;
   static const int kIsolateCppHeapPointerTableOffset =
-      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize;
+      kIsolateCppHeapCageBaseOffset + kApiSystemPointerSize;
+  static const int kIsolateSharedExternalPointerTableAddressOffset =
+      kIsolateCppHeapPointerTableOffset + kExternalEntityTableSize;
 #ifdef V8_ENABLE_SANDBOX
   static const int kIsolateTrustedCageBaseOffset =
-      kIsolateCppHeapPointerTableOffset + kExternalEntityTableSize;
+      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize;
   static const int kIsolateTrustedPointerTableOffset =
       kIsolateTrustedCageBaseOffset + kApiSystemPointerSize;
   static const int kIsolateSharedTrustedPointerTableAddressOffset =
@@ -1102,7 +1084,7 @@ class Internals {
       kIsolateTrustedPointerPublishingScopeOffset + kApiSystemPointerSize;
 #else
   static const int kIsolateJSDispatchTableOffset =
-      kIsolateCppHeapPointerTableOffset + kExternalEntityTableSize;
+      kIsolateSharedExternalPointerTableAddressOffset + kApiSystemPointerSize;
 #endif  // V8_ENABLE_SANDBOX
 #else
   static const int kIsolateJSDispatchTableOffset =
@@ -1118,8 +1100,10 @@ class Internals {
       kContinuationPreservedEmbedderDataOffset + kApiSystemPointerSize;
   static const int kCurrentMicrotaskNativeContextOffset =
       kCurrentMicrotaskQueueOffset + kApiSystemPointerSize;
-  static const int kIsolateRootsOffset =
+  static const int kAllocationSiteCacheOffset =
       kCurrentMicrotaskNativeContextOffset + kApiSystemPointerSize;
+  static const int kIsolateRootsOffset =
+      kAllocationSiteCacheOffset + kApiSystemPointerSize;
 
 #if V8_TARGET_ARCH_PPC64
   static constexpr int kFrameCPSlotCount = 1;
@@ -1146,31 +1130,23 @@ class Internals {
 #if V8_STATIC_ROOTS_BOOL
 
 // These constants are copied from static-roots.h and guarded by static asserts.
-#define EXPORTED_STATIC_ROOTS_PTR_LIST(V)                            \
-  V(UndefinedValue, 0x11)                                            \
-  V(NullValue, 0x2d)                                                 \
-  V(TrueValue, 0x71)                                                 \
-  V(FalseValue, 0x55)                                                \
-  V(EmptyString, 0x49)                                               \
-  /* The Hole moves around depending on build flags, so define it */ \
-  /* separately inside StaticReadOnlyRoot using build macros */      \
-  V(TheHoleValue, kBuildDependentTheHoleValue)
+#define EXPORTED_STATIC_ROOTS_PTR_LIST(V) \
+  V(UndefinedValue, 0x11)                 \
+  V(NullValue, 0x2d)                      \
+  V(TrueValue, 0x71)                      \
+  V(FalseValue, 0x55)                     \
+  V(EmptyString, 0x49)                    \
+  V(TheHoleValue, 0xfffd)
 
   using Tagged_t = uint32_t;
   struct StaticReadOnlyRoot {
-#ifdef V8_ENABLE_WEBASSEMBLY
-    static constexpr Tagged_t kBuildDependentTheHoleValue = 0x2fffd;
-#else
-    static constexpr Tagged_t kBuildDependentTheHoleValue = 0xfffd;
-#endif
-
 #define DEF_ROOT(name, value) static constexpr Tagged_t k##name = value;
     EXPORTED_STATIC_ROOTS_PTR_LIST(DEF_ROOT)
 #undef DEF_ROOT
 
     // Use 0 for kStringMapLowerBound since string maps are the first maps.
     static constexpr Tagged_t kStringMapLowerBound = 0;
-    static constexpr Tagged_t kStringMapUpperBound = 0x425;
+    static constexpr Tagged_t kStringMapUpperBound = 0x385;
 
 #define PLUSONE(...) +1
     static constexpr size_t kNumberOfExportedStaticRoots =
@@ -1403,7 +1379,13 @@ class Internals {
     return *GetRootSlot(isolate, index);
   }
 
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
+  V8_INLINE static Address GetCppHeapCageBase(v8::Isolate* isolate) {
+    Address addr =
+        reinterpret_cast<Address>(isolate) + kIsolateCppHeapCageBaseOffset;
+    return *reinterpret_cast<Address*>(addr);
+  }
+
   V8_INLINE static Address* GetExternalPointerTableBase(v8::Isolate* isolate) {
     Address addr = reinterpret_cast<Address>(isolate) +
                    kIsolateExternalPointerTableOffset +
@@ -1464,10 +1446,10 @@ class Internals {
   V8_EXPORT static v8::Isolate* GetCurrentIsolate();
 
   V8_INLINE static v8::Isolate* GetCurrentIsolateForSandbox() {
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
     return GetCurrentIsolate();
 #else
-    // Not used in non-sandbox mode.
+    // Not used in non-pointer-compression mode.
     return nullptr;
 #endif
   }
@@ -1476,7 +1458,7 @@ class Internals {
   V8_INLINE static Address ReadExternalPointerField(v8::Isolate* isolate,
                                                     Address heap_object_ptr,
                                                     int offset) {
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
     static_assert(!tag_range.IsEmpty());
     // See src/sandbox/external-pointer-table.h. Logic duplicated here so
     // it can be inlined and doesn't require an additional call.
@@ -1500,13 +1482,13 @@ class Internals {
     return safe_entry;
 #else
     return ReadRawField<Address>(heap_object_ptr, offset);
-#endif  // V8_ENABLE_SANDBOX
+#endif  // V8_COMPRESS_POINTERS
   }
 
   V8_INLINE static Address ReadExternalPointerField(
       v8::Isolate* isolate, Address heap_object_ptr, int offset,
       ExternalPointerTagRange tag_range) {
-#ifdef V8_ENABLE_SANDBOX
+#ifdef V8_COMPRESS_POINTERS
     // See src/sandbox/external-pointer-table.h. Logic duplicated here so
     // it can be inlined and doesn't require an additional call.
     Address* table = IsSharedExternalPointerType(tag_range)
@@ -1530,7 +1512,7 @@ class Internals {
     return safe_entry;
 #else
     return ReadRawField<Address>(heap_object_ptr, offset);
-#endif  // V8_ENABLE_SANDBOX
+#endif  // V8_COMPRESS_POINTERS
   }
 
 #ifdef V8_COMPRESS_POINTERS
@@ -1803,9 +1785,9 @@ class ValueHelper final {
   // methods like GetDataFromSnapshotOnce that need access to a handle's
   // internal representation. In particular, if `x` is a `v8::Local<T>`, then
   // `v8::Local<T>::FromRepr(x.repr())` gives exactly the same handle as `x`.
-#ifdef V8_ENABLE_DIRECT_HANDLE
   static constexpr Address kTaggedNullAddress = 1;
 
+#ifdef V8_ENABLE_DIRECT_HANDLE
   using InternalRepresentationType = internal::Address;
   static constexpr InternalRepresentationType kEmpty = kTaggedNullAddress;
 #else
@@ -1895,9 +1877,7 @@ class HandleHelper final {
    */
   template <typename T1, typename T2>
   V8_INLINE static bool EqualHandles(const T1& lhs, const T2& rhs) {
-    if (lhs.IsEmpty()) return rhs.IsEmpty();
-    if (rhs.IsEmpty()) return false;
-    return lhs.ptr() == rhs.ptr();
+    return lhs.ptr_relaxed() == rhs.ptr_relaxed();
   }
 };
 
@@ -1912,5 +1892,43 @@ void PrintPropertyCallbackInfo(void* property_callback_info);
 
 }  // namespace internal
 }  // namespace v8
+
+// Customize `std::pointer_traits::to_address` for contiguous `WrappedIterator`s
+// so `std::to_address` (used by `std::span` and contiguous range algorithms)
+// forwards to the underlying iterator instead of calling `operator->()`, which
+// is undefined on past-the-end (`end()`) iterators and traps under hardened
+// bounded-iterator standard library implementations.
+template <std::contiguous_iterator Iterator, typename ElementType>
+struct std::pointer_traits<
+    v8::internal::WrappedIterator<Iterator, ElementType>> {
+  using pointer = v8::internal::WrappedIterator<Iterator, ElementType>;
+  using element_type = std::remove_reference_t<typename pointer::reference>;
+  using difference_type = typename pointer::difference_type;
+
+  static constexpr element_type* to_address(const pointer& it) noexcept {
+    auto* addr = std::to_address(it.base());
+    using raw_element = std::remove_pointer_t<decltype(addr)>;
+    static_assert(sizeof(raw_element) == sizeof(element_type));
+    if constexpr (std::is_same_v<std::remove_cv_t<raw_element>,
+                                 std::remove_cv_t<element_type>>) {
+      return addr;
+    } else {
+      static_assert(std::is_base_of_v<element_type, raw_element>);
+      static_assert(std::is_standard_layout_v<raw_element>);
+      static_assert(!std::is_empty_v<element_type>);
+      // `reinterpret_cast` is disallowed in constant expressions, so fall back
+      // to the implicit upcast (valid for dereferenceable and null pointers).
+      if (std::is_constant_evaluated()) {
+        return addr;
+      }
+      // `addr` may be a past-the-end (`end()`) pointer, where a `Derived*` ->
+      // `Base*` upcast is undefined behavior (`-fsanitize=object-size`). Since
+      // `Derived` is standard-layout and inherits from non-empty `Base`,
+      // `Derived` has no non-static data members of its own, so `Derived` and
+      // its `Base` subobject are pointer-interconvertible.
+      return reinterpret_cast<element_type*>(addr);
+    }
+  }
+};
 
 #endif  // INCLUDE_V8_INTERNAL_H_

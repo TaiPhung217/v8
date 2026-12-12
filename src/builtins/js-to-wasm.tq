@@ -23,9 +23,6 @@ extern builtin JSToWasmStressSwitchStacksAsm(
 
 extern macro UniqueIntPtrConstant(constexpr intptr): intptr;
 
-const kWasmExportedFunctionDataSignatureOffset: constexpr int32
-    generates 'static_cast<int>(offsetof(WasmExportedFunctionData, sig_))';
-
 const kWasmReturnCountOffset:
     constexpr intptr generates 'wasm::FunctionSig::kReturnCountOffset';
 
@@ -74,18 +71,7 @@ extern enum Promise extends int32 constexpr 'wasm::Promise' {
 
 extern enum StandardType extends uint32 constexpr 'wasm::StandardType' {
   kExtern,
-  kNoExtern,
   kString,
-  kEq,
-  kI31,
-  kAny,
-  ...
-}
-
-extern enum RefTypeKind extends uint32 constexpr 'wasm::RefTypeKind' {
-  kStruct,
-  kArray,
-  kFunction,
   ...
 }
 
@@ -118,8 +104,6 @@ const kWrapperBufferGPReturnRegister2: constexpr intptr
     generates 'JSToWasmWrapperFrameConstants::kWrapperBufferGPReturnRegister2';
 const kWrapperBufferSize: constexpr int32
     generates 'JSToWasmWrapperFrameConstants::kWrapperBufferSize';
-const kMaxParamBufferSize: constexpr intptr
-    generates 'wasm::kGenericJSToWasmWrapperParamBufferMaxSize';
 
 const kValueTypeIsRefBit:
     constexpr uint32 generates 'wasm::ValueType::kIsRefBit';
@@ -129,11 +113,6 @@ const kValueTypeIsNullableBit:
     constexpr uint32 generates 'wasm::ValueType::kIsNullableBit';
 const kValueTypeIsSharedBit:
     constexpr uint32 generates 'wasm::ValueType::kIsSharedBit';
-
-const kValueTypeRefKindBits:
-    constexpr uint32 generates 'wasm::ValueType::kRefKindBits';
-const kValueTypeRefKindShift:
-    constexpr uint32 generates 'wasm::ValueType::kRefKindShift';
 
 const kValueTypeIndexBits:
     constexpr uint32 generates 'wasm::ValueType::kIndexBits';
@@ -154,6 +133,10 @@ Bitcast<uint32, float32>(v: float32): uint32 {
 macro RefCast<To: type>(i: &intptr):
   &To {
   return torque_internal::unsafe::NewReference<To>(i.object, i.offset);
+}
+
+macro LoadWasmRef(slot: &intptr): Object {
+  return LoadWasmRefFromSlot(slot.object, slot.offset);
 }
 
 macro TruncateBigIntToI64(context: Context, input: JSAny): intptr {
@@ -184,11 +167,7 @@ struct Int64AsInt32Pair {
 // This is only safe to use on 32-bit platforms.
 extern macro BigIntToRawBytes(BigInt): Int64AsInt32Pair;
 
-extern macro GenericJSToWasmWrapperParamBuffer(): RawPtr<intptr>;
-
 extern macro AllocateBuffer(intptr): RawPtr<intptr>;
-
-extern macro DeallocateBuffer(RawPtr<intptr>): void;
 
 // The ReturnSlotAllocator calculates the size of the space needed on the stack
 // for return values.
@@ -792,7 +771,7 @@ macro JSToWasmWrapperHelper(
   const paramEnd = locationAllocator.GetStackEnd();
   locationAllocator.CheckBufferOverflow();
 
-  const callTarget = functionData.internal.raw_call_target;
+  const callTarget = functionData.internal.call_target;
 
   // We construct a state that will be passed to `JSToWasmWrapperAsm`
   // and `JSToWasmHandleReturns`. There are too many parameters to pass
@@ -833,41 +812,40 @@ macro JSToWasmWrapperHelper(
 }
 
 transitioning javascript builtin JSToWasmWrapper(
-    js-implicit context: NativeContext, receiver: JSAny, target: JSFunction,
-    dispatchHandle: DispatchHandle)(...arguments): JSAny {
-  // This is a generic builtin that can be installed on functions with different
-  // parameter counts, so we need to support that.
-  SetSupportsDynamicParameterCount(target, dispatchHandle);
-
+    js-implicit context: NativeContext, receiver: JSAny, target: JSFunction)(
+    ...arguments): JSAny {
   return JSToWasmWrapperHelper(
       context, receiver, target, arguments, Promise::kNoPromise);
 }
 
 transitioning javascript builtin WasmPromising(
-    js-implicit context: NativeContext, receiver: JSAny, target: JSFunction,
-    dispatchHandle: DispatchHandle)(...arguments): JSAny {
-  // This is a generic builtin that can be installed on functions with different
-  // parameter counts, so we need to support that.
-  SetSupportsDynamicParameterCount(target, dispatchHandle);
-
+    js-implicit context: NativeContext, receiver: JSAny, target: JSFunction)(
+    ...arguments): JSAny {
   return JSToWasmWrapperHelper(
       context, receiver, target, arguments, Promise::kPromise);
 }
 
 transitioning javascript builtin WasmStressSwitch(
-    js-implicit context: NativeContext, receiver: JSAny, target: JSFunction,
-    dispatchHandle: DispatchHandle)(...arguments): JSAny {
-  // This is a generic builtin that can be installed on functions with different
-  // parameter counts, so we need to support that.
-  SetSupportsDynamicParameterCount(target, dispatchHandle);
-
+    js-implicit context: NativeContext, receiver: JSAny, target: JSFunction)(
+    ...arguments): JSAny {
   return JSToWasmWrapperHelper(
       context, receiver, target, arguments, Promise::kStressSwitch);
 }
 
-// Precondition: {retType.is_ref()}.
 macro WasmToJSObject(context: NativeContext, value: Object): JSAny {
   if (value == kWasmNull) return Null;
+  @if(V8_IS_TSAN) {
+    if (!TaggedIsSmi(value)) {
+      runtime::TsanAcquireForInitializationFence(kNoContext, value);
+    }
+  }
+  // Descriptor structs are mapped to their wrapper, which is lazily allocated
+  // on first use.
+  if (Is<WasmCustomMap>(value)) {
+    const maybeWrapper = UnsafeCast<WasmCustomMap>(value).js_wrapper;
+    if (maybeWrapper != Null) return maybeWrapper;
+    return runtime::WasmWasmToJSObject(context, value);
+  }
   // Functions are mapped to their "external" representation, if it has
   // already been lazily created.
   if (Is<WasmFuncRef>(value)) {
@@ -942,10 +920,9 @@ builtin JSToWasmHandleReturns(
       }
     } else {
       check((retType & kValueTypeIsRefBit) != 0);
-      const ptr = %RawDownCast<RawPtr<uintptr>>(
-          wrapperBuffer + kWrapperBufferGPReturnRegister1);
-      const rawRef = *GetRefAt<uintptr>(ptr, 0);
-      const value = BitcastWordToTagged(rawRef);
+      const slot =
+          GetRefAt<intptr>(wrapperBuffer, kWrapperBufferGPReturnRegister1);
+      const value = LoadWasmRef(slot);
       return WasmToJSObject(jsContext, value);
     }
   }
@@ -995,8 +972,7 @@ builtin JSToWasmHandleReturns(
       const retType = *retTypes.UncheckedAtIndex(k);
       if ((retType & kValueTypeIsRefBit) != 0) {
         const slot = locationAllocator.GetGPSlot();
-        const rawRef = *slot;
-        const value: Object = BitcastWordToTagged(rawRef);
+        const value: Object = LoadWasmRef(slot);
         // Store the wasm object in the JSArray to make it GC safe. The
         // transformation will happen later in a second loop.
         fixedArray.objects[k] = value;

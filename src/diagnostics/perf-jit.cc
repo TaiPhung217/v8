@@ -41,6 +41,7 @@
 
 #include "include/v8config.h"
 #include "src/base/platform/wrappers.h"
+#include "src/base/unique-array.h"
 #include "src/codegen/assembler.h"
 #include "src/codegen/source-position-table.h"
 #include "src/diagnostics/eh-frame.h"
@@ -140,9 +141,9 @@ FILE* PerfJitLogger::perf_output_handle_ = nullptr;
 void PerfJitLogger::OpenJitDumpFile() {
   size_t bufferSize = strlen(v8_flags.perf_prof_path) +
                       sizeof(kFilenameFormatString) + kFilenameBufferPadding;
-  auto perf_dump_name = base::OwnedVector<char>::NewForOverwrite(bufferSize);
-  int size = SNPrintF(perf_dump_name.as_vector(), kFilenameFormatString,
-                      v8_flags.perf_prof_path.value(), process_id_);
+  auto perf_dump_name = base::UniqueArray<char>::NewForOverwrite(bufferSize);
+  int size = base::SNPrintF(perf_dump_name.as_span(), kFilenameFormatString,
+                            v8_flags.perf_prof_path.value(), process_id_);
   CHECK_NE(size, -1);
 
   int fd = open(perf_dump_name.begin(), O_RDWR | O_TRUNC | O_CREAT | O_NOFOLLOW,
@@ -353,7 +354,7 @@ void PerfJitLogger::LogWriteDebugInfo(Tagged<Code> code,
   uint32_t size = sizeof(debug_info);
 
   Tagged<TrustedByteArray> source_position_table =
-      code->SourcePositionTable(isolate_, raw_shared);
+      code->SourcePositionTable(isolate_);
   // Compute the entry count and get the names of all scripts.
   // Avoid additional work if the script name is repeated. Multiple script
   // names only occur for cross-script inlining.

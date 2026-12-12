@@ -46,7 +46,6 @@ enum class DeoptimizationLiteralKind : uint8_t {
   kNumber,
   kSignedBigInt64,
   kUnsignedBigInt64,
-  kHoleNaN,
   kInvalid,
 
   // These kinds are used by Wasm only (as unoptimized JS doesn't have these
@@ -86,13 +85,10 @@ class DeoptimizationLiteral {
   explicit DeoptimizationLiteral(Tagged<Smi> smi)
       : kind_(DeoptimizationLiteralKind::kWasmI31Ref), int32_(smi.value()) {}
 
-  static DeoptimizationLiteral HoleNaN() {
-    DeoptimizationLiteral literal;
-    literal.kind_ = DeoptimizationLiteralKind::kHoleNaN;
-    return literal;
+  bool IsObject(IndirectHandle<Object> object) const {
+    return kind_ == DeoptimizationLiteralKind::kObject &&
+           object_.equals(object);
   }
-
-  IndirectHandle<Object> object() const { return object_; }
 
   bool operator==(const DeoptimizationLiteral& other) const {
     if (kind_ != other.kind_) {
@@ -111,8 +107,6 @@ class DeoptimizationLiteral {
         return int64_ == other.int64_;
       case DeoptimizationLiteralKind::kUnsignedBigInt64:
         return uint64_ == other.uint64_;
-      case DeoptimizationLiteralKind::kHoleNaN:
-        return other.kind() == DeoptimizationLiteralKind::kHoleNaN;
       case DeoptimizationLiteralKind::kInvalid:
         return true;
       case DeoptimizationLiteralKind::kWasmFloat32:
@@ -123,7 +117,8 @@ class DeoptimizationLiteral {
     UNREACHABLE();
   }
 
-  DirectHandle<Object> Reify(Isolate* isolate) const;
+  template <typename IsolateT>
+  DirectHandle<Object> Reify(IsolateT* isolate) const;
 
 #if V8_ENABLE_WEBASSEMBLY
   Float64 GetFloat64() const {
@@ -268,13 +263,14 @@ class DeoptimizationData : public ProtectedFixedArray {
  public:
   using SharedFunctionInfoWrapperOrSmi =
       UnionOf<Smi, SharedFunctionInfoWrapper>;
+  using BytecodeArrayOrSmi = UnionOf<Smi, BytecodeArray>;
 
   // Layout description.  Indices in the array.
   static const int kFrameTranslationIndex = 0;
   static const int kInlinedFunctionCountIndex = 1;
   static const int kProtectedLiteralArrayIndex = 2;
   static const int kLiteralArrayIndex = 3;
-  static const int kOsrBytecodeOffsetIndex = 4;
+  static const int kOsrBytecodeArrayIndex = 4;
   static const int kOsrPcOffsetIndex = 5;
   static const int kOptimizationIdIndex = 6;
   static const int kWrappedSharedFunctionInfoIndex = 7;
@@ -306,7 +302,7 @@ class DeoptimizationData : public ProtectedFixedArray {
   DECL_ELEMENT_ACCESSORS(ProtectedLiteralArray,
                          Tagged<ProtectedDeoptimizationLiteralArray>)
   DECL_ELEMENT_ACCESSORS(LiteralArray, Tagged<DeoptimizationLiteralArray>)
-  DECL_ELEMENT_ACCESSORS(OsrBytecodeOffset, Tagged<Smi>)
+  DECL_ELEMENT_ACCESSORS(OsrBytecodeArray, Tagged<BytecodeArrayOrSmi>)
   DECL_ELEMENT_ACCESSORS(OsrPcOffset, Tagged<Smi>)
   DECL_ELEMENT_ACCESSORS(OptimizationId, Tagged<Smi>)
   DECL_ELEMENT_ACCESSORS(WrappedSharedFunctionInfo,

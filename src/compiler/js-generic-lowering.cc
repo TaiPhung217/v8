@@ -217,14 +217,19 @@ bool ShouldUseMegamorphicAccessBuiltin(FeedbackSource const& source,
   ProcessedFeedback const& feedback =
       broker->GetFeedbackForPropertyAccess(source, mode, name);
 
-  if (feedback.kind() == ProcessedFeedback::kElementAccess) {
-    return feedback.AsElementAccess().transition_groups().empty();
-  } else if (feedback.kind() == ProcessedFeedback::kNamedAccess) {
-    return feedback.AsNamedAccess().maps().empty();
-  } else if (feedback.kind() == ProcessedFeedback::kInsufficient) {
-    return false;
+  switch (feedback.kind()) {
+    case ProcessedFeedback::kElementAccess:
+      return feedback.AsElementAccess().transition_groups().empty();
+    case ProcessedFeedback::kNamedAccess:
+      return feedback.AsNamedAccess().maps().empty();
+    case ProcessedFeedback::kHomomorphicPropertyAccess:
+      return true;
+    case ProcessedFeedback::kInsufficient:
+    case ProcessedFeedback::kProxy:
+      return false;
+    default:
+      UNREACHABLE();
   }
-  UNREACHABLE();
 }
 
 }  // namespace
@@ -243,7 +248,7 @@ void JSGenericLowering::LowerJSHasProperty(Node* node) {
     node->RemoveInput(JSHasPropertyNode::FeedbackVectorIndex());
     ReplaceWithBuiltinCall(node, Builtin::kHasProperty);
   } else {
-    static_assert(n.FeedbackVectorIndex() == 2);
+    static_assert(JSHasPropertyNode::FeedbackVectorIndex() == 2);
     n->InsertInput(zone(), 2,
                    jsgraph()->TaggedIndexConstant(p.feedback().index()));
     ReplaceWithBuiltinCall(node, Builtin::kKeyedHasIC);
@@ -255,9 +260,9 @@ void JSGenericLowering::LowerJSLoadProperty(Node* node) {
   const PropertyAccess& p = n.Parameters();
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 2);
+  static_assert(JSLoadPropertyNode::FeedbackVectorIndex() == 2);
   if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSLoadPropertyNode::FeedbackVectorIndex());
     n->InsertInput(zone(), 2,
                    jsgraph()->TaggedIndexConstant(p.feedback().index()));
     ReplaceWithBuiltinCall(
@@ -281,13 +286,13 @@ void JSGenericLowering::LowerJSLoadNamed(Node* node) {
   NamedAccess const& p = n.Parameters();
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 1);
+  static_assert(JSLoadNamedNode::FeedbackVectorIndex() == 1);
   if (!p.feedback().IsValid()) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSLoadNamedNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
     ReplaceWithBuiltinCall(node, Builtin::kGetProperty);
   } else if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSLoadNamedNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
     node->InsertInput(zone(), 2,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
@@ -322,9 +327,10 @@ void JSGenericLowering::LowerJSLoadNamedFromSuper(Node* node) {
   Node* home_object_proto = effect = graph()->NewNode(
       jsgraph()->simplified()->LoadField(AccessBuilder::ForMapPrototype()),
       home_object_map, effect, control);
-  n->ReplaceInput(n.HomeObjectIndex(), home_object_proto);
+  n->ReplaceInput(JSLoadNamedFromSuperNode::HomeObjectIndex(),
+                  home_object_proto);
   NodeProperties::ReplaceEffectInput(node, effect);
-  static_assert(n.FeedbackVectorIndex() == 2);
+  static_assert(JSLoadNamedFromSuperNode::FeedbackVectorIndex() == 2);
   // If the code below will be used for the invalid feedback case, it needs to
   // be double-checked that the FeedbackVector parameter will be the
   // UndefinedConstant.
@@ -341,9 +347,9 @@ void JSGenericLowering::LowerJSLoadGlobal(Node* node) {
   CallDescriptor::Flags flags = FrameStateFlagForCall(node);
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 0);
+  static_assert(JSLoadGlobalNode::FeedbackVectorIndex() == 0);
   if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSLoadGlobalNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 0, jsgraph()->ConstantNoHole(p.name(), broker()));
     node->InsertInput(zone(), 1,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
@@ -376,7 +382,7 @@ void JSGenericLowering::LowerJSGetIterator(Node* node) {
       jsgraph()->TaggedIndexConstant(p.loadFeedback().slot.ToInt());
   Node* call_slot =
       jsgraph()->TaggedIndexConstant(p.callFeedback().slot.ToInt());
-  static_assert(n.FeedbackVectorIndex() == 1);
+  static_assert(JSGetIteratorNode::FeedbackVectorIndex() == 1);
   node->InsertInput(zone(), 1, load_slot);
   node->InsertInput(zone(), 2, call_slot);
 
@@ -388,9 +394,9 @@ void JSGenericLowering::LowerJSSetKeyedProperty(Node* node) {
   const PropertyAccess& p = n.Parameters();
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 3);
+  static_assert(JSSetKeyedPropertyNode::FeedbackVectorIndex() == 3);
   if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSSetKeyedPropertyNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 3,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
 
@@ -420,9 +426,9 @@ void JSGenericLowering::LowerJSDefineKeyedOwnProperty(Node* node) {
   const PropertyAccess& p = n.Parameters();
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 4);
+  static_assert(JSDefineKeyedOwnPropertyNode::FeedbackVectorIndex() == 4);
   if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSDefineKeyedOwnPropertyNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 4,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
     ReplaceWithBuiltinCall(node, Builtin::kDefineKeyedOwnICTrampoline);
@@ -438,13 +444,13 @@ void JSGenericLowering::LowerJSSetNamedProperty(Node* node) {
   NamedAccess const& p = n.Parameters();
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 2);
+  static_assert(JSSetNamedPropertyNode::FeedbackVectorIndex() == 2);
   if (!p.feedback().IsValid()) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSSetNamedPropertyNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
     ReplaceWithRuntimeCall(node, Runtime::kSetNamedProperty);
   } else if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSSetNamedPropertyNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
     node->InsertInput(zone(), 3,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
@@ -476,19 +482,24 @@ void JSGenericLowering::LowerJSDefineNamedOwnProperty(Node* node) {
   DefineNamedOwnPropertyParameters const& p = n.Parameters();
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 2);
+  static_assert(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex() == 2);
   if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSDefineNamedOwnPropertyNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
     node->InsertInput(zone(), 3,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
-    Callable callable = CodeFactory::DefineNamedOwnIC(isolate());
+    Callable callable = p.in_literal()
+                            ? CodeFactory::DefineNamedOwnInLiteralIC(isolate())
+                            : CodeFactory::DefineNamedOwnIC(isolate());
     ReplaceWithBuiltinCall(node, callable, flags);
   } else {
     node->InsertInput(zone(), 1, jsgraph()->ConstantNoHole(p.name(), broker()));
     node->InsertInput(zone(), 3,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
-    Callable callable = CodeFactory::DefineNamedOwnICInOptimizedCode(isolate());
+    Callable callable =
+        p.in_literal()
+            ? CodeFactory::DefineNamedOwnInLiteralICInOptimizedCode(isolate())
+            : CodeFactory::DefineNamedOwnICInOptimizedCode(isolate());
     ReplaceWithBuiltinCall(node, callable, flags);
   }
 }
@@ -498,9 +509,9 @@ void JSGenericLowering::LowerJSStoreGlobal(Node* node) {
   const StoreGlobalParameters& p = n.Parameters();
   FrameState frame_state = n.frame_state();
   Node* outer_state = frame_state.outer_frame_state();
-  static_assert(n.FeedbackVectorIndex() == 1);
+  static_assert(JSStoreGlobalNode::FeedbackVectorIndex() == 1);
   if (outer_state->opcode() != IrOpcode::kFrameState) {
-    n->RemoveInput(n.FeedbackVectorIndex());
+    n->RemoveInput(JSStoreGlobalNode::FeedbackVectorIndex());
     node->InsertInput(zone(), 0, jsgraph()->ConstantNoHole(p.name(), broker()));
     node->InsertInput(zone(), 2,
                       jsgraph()->TaggedIndexConstant(p.feedback().index()));
@@ -516,8 +527,8 @@ void JSGenericLowering::LowerJSStoreGlobal(Node* node) {
 void JSGenericLowering::LowerJSDefineKeyedOwnPropertyInLiteral(Node* node) {
   JSDefineKeyedOwnPropertyInLiteralNode n(node);
   FeedbackParameter const& p = n.Parameters();
-  static_assert(n.FeedbackVectorIndex() == 4);
-  RelaxControls(node);
+  static_assert(JSDefineKeyedOwnPropertyInLiteralNode::FeedbackVectorIndex() ==
+                4);
   node->InsertInput(zone(), 5,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
   ReplaceWithRuntimeCall(node, Runtime::kDefineKeyedOwnPropertyInLiteral);
@@ -526,8 +537,7 @@ void JSGenericLowering::LowerJSDefineKeyedOwnPropertyInLiteral(Node* node) {
 void JSGenericLowering::LowerJSStoreInArrayLiteral(Node* node) {
   JSStoreInArrayLiteralNode n(node);
   FeedbackParameter const& p = n.Parameters();
-  static_assert(n.FeedbackVectorIndex() == 3);
-  RelaxControls(node);
+  static_assert(JSStoreInArrayLiteralNode::FeedbackVectorIndex() == 3);
   node->InsertInput(zone(), 3,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
   ReplaceWithBuiltinCall(node, Builtin::kStoreInArrayLiteralIC);
@@ -672,19 +682,17 @@ void JSGenericLowering::LowerJSRegExpTest(Node* node) {
 
 void JSGenericLowering::LowerJSCreateClosure(Node* node) {
   JSCreateClosureNode n(node);
-  CreateClosureParameters const& p = n.Parameters();
-  SharedFunctionInfoRef shared_info = p.shared_info();
-  static_assert(n.FeedbackCellIndex() == 0);
+  SharedFunctionInfoRef shared_info = n.shared_info();
+  static_assert(JSCreateClosureNode::FeedbackCellIndex() == 0);
   node->InsertInput(zone(), 0,
                     jsgraph()->ConstantNoHole(shared_info, broker()));
-  node->RemoveInput(4);  // control
 
-  // Use the FastNewClosure builtin only for functions allocated in new space.
-  if (p.allocation() == AllocationType::kYoung) {
-    ReplaceWithBuiltinCall(node, Builtin::kFastNewClosure);
-  } else {
-    ReplaceWithRuntimeCall(node, Runtime::kNewClosure_Tenured);
-  }
+  // Preserve the control input so the call cannot float above a resumable
+  // loop's SwitchOnGeneratorState where its context input may be undefined.
+  Callable callable =
+      Builtins::CallableFor(isolate(), Builtin::kFastNewClosure);
+  ReplaceWithBuiltinCall(node, callable, FrameStateFlagForCall(node),
+                         Operator::kNoDeopt | Operator::kNoThrow);
 }
 
 void JSGenericLowering::LowerJSCreateFunctionContext(Node* node) {
@@ -710,7 +718,6 @@ void JSGenericLowering::LowerJSCreateFunctionContext(Node* node) {
 }
 
 void JSGenericLowering::LowerJSCreateGeneratorObject(Node* node) {
-  node->RemoveInput(4);  // control
   ReplaceWithBuiltinCall(node, Builtin::kCreateGeneratorObject);
 }
 
@@ -737,7 +744,7 @@ void JSGenericLowering::LowerJSCreateTypedArray(Node* node) {
 void JSGenericLowering::LowerJSCreateLiteralArray(Node* node) {
   JSCreateLiteralArrayNode n(node);
   CreateLiteralParameters const& p = n.Parameters();
-  static_assert(n.FeedbackVectorIndex() == 0);
+  static_assert(JSCreateLiteralArrayNode::FeedbackVectorIndex() == 0);
   node->InsertInput(zone(), 1,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
   node->InsertInput(zone(), 2,
@@ -760,9 +767,6 @@ void JSGenericLowering::LowerJSGetTemplateObject(Node* node) {
   SharedFunctionInfoRef shared = p.shared();
   TemplateObjectDescriptionRef description = p.description();
 
-  DCHECK_EQ(node->op()->ControlInputCount(), 1);
-  node->RemoveInput(NodeProperties::FirstControlIndex(node));
-
   static_assert(JSGetTemplateObjectNode::FeedbackVectorIndex() == 0);
   node->InsertInput(zone(), 0, jsgraph()->ConstantNoHole(shared, broker()));
   node->InsertInput(zone(), 1,
@@ -776,11 +780,15 @@ void JSGenericLowering::LowerJSGetTemplateObject(Node* node) {
 void JSGenericLowering::LowerJSCreateEmptyLiteralArray(Node* node) {
   JSCreateEmptyLiteralArrayNode n(node);
   FeedbackParameter const& p = n.Parameters();
-  static_assert(n.FeedbackVectorIndex() == 0);
+  static_assert(JSCreateEmptyLiteralArrayNode::FeedbackVectorIndex() == 0);
   node->InsertInput(zone(), 1,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
-  node->RemoveInput(4);  // control
-  ReplaceWithBuiltinCall(node, Builtin::kCreateEmptyArrayLiteral);
+  // Preserve the control input so the call cannot float above a resumable
+  // loop's SwitchOnGeneratorState.
+  Callable callable =
+      Builtins::CallableFor(isolate(), Builtin::kCreateEmptyArrayLiteral);
+  ReplaceWithBuiltinCall(node, callable, FrameStateFlagForCall(node),
+                         Operator::kNoDeopt | Operator::kNoThrow);
 }
 
 void JSGenericLowering::LowerJSCreateArrayFromIterable(Node* node) {
@@ -808,7 +816,7 @@ void JSGenericLowering::LowerJSSetPrototypeProperties(Node* node) {
 void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
   JSCreateLiteralObjectNode n(node);
   CreateLiteralParameters const& p = n.Parameters();
-  static_assert(n.FeedbackVectorIndex() == 0);
+  static_assert(JSCreateLiteralObjectNode::FeedbackVectorIndex() == 0);
   node->InsertInput(zone(), 1,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
   node->InsertInput(zone(), 2,
@@ -829,7 +837,7 @@ void JSGenericLowering::LowerJSCreateLiteralObject(Node* node) {
 void JSGenericLowering::LowerJSCloneObject(Node* node) {
   JSCloneObjectNode n(node);
   CloneObjectParameters const& p = n.Parameters();
-  static_assert(n.FeedbackVectorIndex() == 1);
+  static_assert(JSCloneObjectNode::FeedbackVectorIndex() == 1);
   node->InsertInput(zone(), 1, jsgraph()->SmiConstant(p.flags()));
   node->InsertInput(zone(), 2,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
@@ -843,7 +851,7 @@ void JSGenericLowering::LowerJSCreateEmptyLiteralObject(Node* node) {
 void JSGenericLowering::LowerJSCreateLiteralRegExp(Node* node) {
   JSCreateLiteralRegExpNode n(node);
   CreateLiteralParameters const& p = n.Parameters();
-  static_assert(n.FeedbackVectorIndex() == 0);
+  static_assert(JSCreateLiteralRegExpNode::FeedbackVectorIndex() == 0);
   node->InsertInput(zone(), 1,
                     jsgraph()->TaggedIndexConstant(p.feedback().index()));
   node->InsertInput(zone(), 2,
@@ -1143,7 +1151,7 @@ void JSGenericLowering::LowerJSForOfNext(Node* node) {
   ForOfNextParameters const& p = n.Parameters();
 
   Node* call_slot = jsgraph()->SmiConstant(p.callFeedback().slot.ToInt());
-  static_assert(n.FeedbackVectorIndex() == 2);
+  static_assert(JSForOfNextNode::FeedbackVectorIndex() == 2);
 
   node->InsertInput(zone(), 3, call_slot);
   ReplaceWithBuiltinCall(node, Builtin::kForOfNext);
@@ -1182,7 +1190,7 @@ void JSGenericLowering::LowerJSGeneratorRestoreContextNoCell(Node* node) {
   UNREACHABLE();  // Eliminated in typed lowering.
 }
 
-void JSGenericLowering::LowerJSGeneratorRestoreInputOrDebugPos(Node* node) {
+void JSGenericLowering::LowerJSGeneratorRestoreInput(Node* node) {
   UNREACHABLE();  // Eliminated in typed lowering.
 }
 

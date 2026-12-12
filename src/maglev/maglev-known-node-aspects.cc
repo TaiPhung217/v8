@@ -65,20 +65,6 @@ void TraceMerge(ValueNode* node, NodeInfo& lhs, const NodeInfo& rhs) {
   std::cout << " (stale=" << rhs.maps_are_stale() << ")" << std::endl;
 }
 
-struct DefaultMergeFunc {
-  template <typename Key, typename Value>
-  bool operator()(const Key&, const Value& lhs, const Value& rhs) {
-    return lhs == rhs;
-  }
-};
-
-struct NeverKeepLhsOnly {
-  template <typename Key, typename Value>
-  bool operator()(const Key&, Value&) {
-    return false;
-  }
-};
-
 // Destructively merges the right map into the left map, such that the left
 // map is mutated to become the result. Values that are in both maps are
 // passed to `merge` to be merged with each other -- the LHS here is expected
@@ -88,60 +74,11 @@ struct NeverKeepLhsOnly {
 // ascending order.
 template <typename Key, typename Value, typename MergeFunc,
           typename KeepLhsOnlyFunc>
-void DestructivelyMerge(ZoneMap<Key, Value>& lhs_map,
-                        const ZoneMap<Key, Value>& rhs_map, MergeFunc&& merge,
+void DestructivelyMerge(KnaMap<Key, Value>& lhs_map,
+                        const KnaMap<Key, Value>& rhs_map, MergeFunc&& merge,
                         KeepLhsOnlyFunc&& keep_lhs_only) {
-  // Walk the two maps in lock step. This relies on the fact that ZoneMaps are
-  // sorted.
-  typename ZoneMap<Key, Value>::iterator lhs_it = lhs_map.begin();
-  typename ZoneMap<Key, Value>::const_iterator rhs_it = rhs_map.begin();
-  while (lhs_it != lhs_map.end() && rhs_it != rhs_map.end()) {
-    if (lhs_it->first < rhs_it->first) {
-      if (keep_lhs_only(lhs_it->first, lhs_it->second)) {
-        ++lhs_it;
-      } else {
-        lhs_it = lhs_map.erase(lhs_it);
-      }
-    } else if (rhs_it->first < lhs_it->first) {
-      // Skip over elements that are only in RHS.
-      ++rhs_it;
-    } else {
-      // Apply the merge function to the values of the two iterators. If the
-      // function returns false, remove the value.
-      bool keep_value = merge(lhs_it->first, lhs_it->second, rhs_it->second);
-      if constexpr (std::is_same_v<decltype(lhs_it->second), ValueNode*>) {
-        if (!keep_value && lhs_it->second && rhs_it->second) {
-          auto l = lhs_it->second->UnwrapIdentities();
-          auto r = rhs_it->second->UnwrapIdentities();
-          if (l != lhs_it->second || r != rhs_it->second) {
-            lhs_it->second = l;
-            keep_value = merge(lhs_it->first, l, r);
-          }
-        }
-      }
-      if (keep_value) {
-        ++lhs_it;
-      } else {
-        lhs_it = lhs_map.erase(lhs_it);
-      }
-      ++rhs_it;
-    }
-  }
-  // The remaining LHS items have no RHS counterpart.
-  if constexpr (std::is_same_v<std::decay_t<KeepLhsOnlyFunc>,
-                               NeverKeepLhsOnly>) {
-    if (lhs_it != lhs_map.end()) {
-      lhs_map.erase(lhs_it, lhs_map.end());
-    }
-  } else {
-    while (lhs_it != lhs_map.end()) {
-      if (keep_lhs_only(lhs_it->first, lhs_it->second)) {
-        ++lhs_it;
-      } else {
-        lhs_it = lhs_map.erase(lhs_it);
-      }
-    }
-  }
+  lhs_map.DestructivelyMergeWith(rhs_map, std::forward<MergeFunc>(merge),
+                                 std::forward<KeepLhsOnlyFunc>(keep_lhs_only));
 }
 
 // Destructively intersects the right map into the left map, such that the
@@ -149,8 +86,8 @@ void DestructivelyMerge(ZoneMap<Key, Value>& lhs_map,
 // are in both maps are passed to the merging function to be merged with each
 // other -- again, the LHS here is expected to be mutated.
 template <typename Key, typename Value, typename MergeFunc = DefaultMergeFunc>
-void DestructivelyIntersect(ZoneMap<Key, Value>& lhs_map,
-                            const ZoneMap<Key, Value>& rhs_map,
+void DestructivelyIntersect(KnaMap<Key, Value>& lhs_map,
+                            const KnaMap<Key, Value>& rhs_map,
                             MergeFunc&& func = DefaultMergeFunc()) {
   DestructivelyMerge(lhs_map, rhs_map, std::forward<MergeFunc>(func),
                      NeverKeepLhsOnly());
@@ -195,28 +132,24 @@ class IgnoreListCursor {
 
 // Decides whether a cached property fact provably survives a loop whose
 // writes are summarized by `loop_effects`. StartKey must be called with
-// ascending keys, and ObjectInvariant with ascending objects per key.
+// ascending keys.
 class LoopInvariantPropertyFilter {
  public:
   LoopInvariantPropertyFilter(const LoopEffects* loop_effects,
-                              const ZoneSet<ValueNode*>& objects_written,
                               const KnownNodeAspects* aspects)
       : loop_effects_(loop_effects),
         keys_cleared_(loop_effects->keys_cleared),
-        objects_written_(objects_written),
         aspects_(aspects) {}
 
   bool StartKey(PropertyKey key) {
     key_cleared_ = keys_cleared_.Contains(key);
     check_elements_transition_ = loop_effects_->elements_kind_transitioned &&
                                  key == PropertyKey::Elements();
-    objects_written_.Reset();
     return !key_cleared_;
   }
 
   bool ObjectInvariant(ValueNode* obj) {
     if (key_cleared_) return false;
-    if (objects_written_.Contains(obj)) return false;
     if (check_elements_transition_ && !aspects_->TryGetInfoWithFreshMaps(obj)) {
       return false;
     }
@@ -226,7 +159,6 @@ class LoopInvariantPropertyFilter {
  private:
   const LoopEffects* loop_effects_;
   IgnoreListCursor<PropertyKey> keys_cleared_;
-  IgnoreListCursor<ValueNode*> objects_written_;
   const KnownNodeAspects* aspects_;
   bool key_cleared_ = false;
   bool check_elements_transition_ = false;
@@ -241,28 +173,7 @@ template <typename As, typename Bs, typename CompareFunction,
           typename IsEmptyFunction = std::nullptr_t>
 bool AspectIncludes(const As& as, const Bs& bs, const CompareFunction& Compare,
                     const IsEmptyFunction IsEmpty = nullptr) {
-  typename As::const_iterator a = as.begin();
-  typename Bs::const_iterator b = bs.begin();
-  while (a != as.end()) {
-    if constexpr (!std::is_same_v<IsEmptyFunction, std::nullptr_t>) {
-      if (IsEmpty(a->second)) {
-        ++a;
-        continue;
-      }
-    }
-    if (b == bs.end()) return false;
-    while (b->first < a->first) {
-      ++b;
-      if (b == bs.end()) return false;
-    }
-    if (!(a->first == b->first)) return false;
-    if (!Compare(a->second, b->second)) {
-      return false;
-    }
-    ++a;
-    ++b;
-  }
-  return true;
+  return as.Includes(bs, Compare, IsEmpty);
 }
 
 // Same as above but allows `as` to contain empty collections as values, which
@@ -270,8 +181,8 @@ bool AspectIncludes(const As& as, const Bs& bs, const CompareFunction& Compare,
 template <typename As, typename Bs, typename Function>
 bool MaybeEmptyAspectIncludes(const As& as, const Bs& bs,
                               const Function& Compare) {
-  return AspectIncludes<As, Bs, Function>(as, bs, Compare,
-                                          [](auto x) { return x.empty(); });
+  return AspectIncludes<As, Bs, Function>(
+      as, bs, Compare, [](const auto& x) { return x.empty(); });
 }
 
 template <typename As, typename Bs, typename Function>
@@ -313,9 +224,10 @@ bool NodeInfoTypeIs(const NodeInfo& before, const NodeInfo& after) {
 }
 
 bool SameValue(ValueNode* before, ValueNode* after) {
-  // Nodes from loop headers can contain identities since the KnownNodeAspects
-  // constructor used in CloneForLoopHeader does not unwrap them.
-  return before == after || (before && before->UnwrapIdentities() == after);
+  // Strip aliases on both sides; keys/values from loop headers may hold
+  // identities or demoted single-input phis.
+  return before == after ||
+         (before && after && before->UnwrapAliases() == after->UnwrapAliases());
 }
 
 }  // namespace
@@ -333,6 +245,11 @@ void NodeInfo::TraceSetPossibleMaps(const KnownNodeAspects& known_node_aspects,
   std::cout << std::endl;
 }
 
+// Note: `KnaMap::CanSkipSharedRange` skips shared roots and leaves during
+// `DestructivelyIntersect` based on the survival and side-effect invariants of
+// the merge callbacks below; keep `CanSkipSharedRange` in sync if these
+// callbacks change.
+// LINT.IfChange(KnaMergeSkipShared)
 void KnownNodeAspects::Merge(const KnownNodeAspects& other, Zone* zone) {
   bool side_effects_require_invalidation = false;
   DestructivelyIntersect(
@@ -365,14 +282,13 @@ void KnownNodeAspects::Merge(const KnownNodeAspects& other, Zone* zone) {
 
   side_effects_require_invalidation_ = side_effects_require_invalidation;
 
-  auto merge_loaded_properties =
-      [](PropertyKey key, ZoneMap<ValueNode*, ValueNode*>& lhs,
-         const ZoneMap<ValueNode*, ValueNode*>& rhs) {
-        // Loaded properties are maps of maps, so just do the destructive
-        // intersection recursively.
-        DestructivelyIntersect(lhs, rhs);
-        return !lhs.empty();
-      };
+  auto merge_loaded_properties = [](PropertyKey key, PropertyObjectMap& lhs,
+                                    const PropertyObjectMap& rhs) {
+    // Loaded properties are maps of maps, so just do the destructive
+    // intersection recursively.
+    DestructivelyIntersect(lhs, rhs);
+    return !lhs.empty();
+  };
   DestructivelyIntersect(loaded_constant_properties_,
                          other.loaded_constant_properties_,
                          merge_loaded_properties);
@@ -386,6 +302,7 @@ void KnownNodeAspects::Merge(const KnownNodeAspects& other, Zone* zone) {
       may_have_aliasing_contexts_, other.may_have_aliasing_contexts());
   DestructivelyIntersect(loaded_context_slots_, other.loaded_context_slots_);
 }
+// LINT.ThenChange(maglev-kna-map.h:KnaMergeSkipShared)
 
 // Loop-header variant of Merge. The forward (LHS) predecessor dominates the
 // loop body, so its facts hold throughout the loop: keep them instead of
@@ -393,118 +310,82 @@ void KnownNodeAspects::Merge(const KnownNodeAspects& other, Zone* zone) {
 // loop-invariant values the peeler cloned), invalidating only what the loop
 // body can change.
 void KnownNodeAspects::MergeForLoop(const KnownNodeAspects& backedge,
-                                    Zone* zone,
-                                    const LoopEffects* loop_effects) {
+                                    Zone* zone, const LoopEffects* loop_effects,
+                                    bool loop_has_effects) {
+  // The backedge snapshot drops node infos and expressions. Reading them would
+  // first require remapping their keys in UnwrapAliasesInKeys and
+  // RemapLoopHeaderPhis.
+  DCHECK(backedge.node_infos_.empty());
+  DCHECK(backedge.available_expressions_.empty());
   if (side_effects_require_invalidation_ &&
       (loop_effects == nullptr || loop_effects->unstable_aspects_cleared ||
        loop_effects->elements_kind_transitioned)) {
-    ZoneMap<ValueNode*, NodeInfo> cleared(zone);
-    for (auto& entry : node_infos_) {
-      cleared.emplace(entry.first,
-                      NodeInfo::ClearUnstableMapsOnCopy{entry.second});
-    }
-    node_infos_ = std::move(cleared);
-    side_effects_require_invalidation_ = false;
+    OnSideEffect();
   }
 
-  if (effect_epoch_ != backedge.effect_epoch_) {
-    effect_epoch_ = std::max(effect_epoch_, backedge.effect_epoch_) + 1;
-  }
-  // Forward entries for pure (epoch-exempt) expressions are kept even without
-  // a backedge equivalent: the forward predecessor dominates the loop body and
-  // loop effects cannot invalidate a pure expression. Other entries need a
-  // structurally equal backedge entry with a still-valid epoch.
-  for (auto it = available_expressions_.begin();
-       it != available_expressions_.end();) {
-    const AvailableExpression& lhs = it->second;
-    DCHECK_NE(lhs.effect_epoch, kEffectEpochOverflow);
-    DCHECK_IMPLIES(!lhs.node->Is<Identity>(),
-                   Node::needs_epoch_check(lhs.node->opcode()) ==
-                       (lhs.effect_epoch != kEffectEpochForPureInstructions));
-    if (lhs.node->Is<Identity>()) {
-      it = available_expressions_.erase(it);
-      continue;
-    }
-    if (lhs.effect_epoch == kEffectEpochForPureInstructions) {
-      ++it;
-      continue;
-    }
-    bool keep = false;
-    auto rhs_it = backedge.available_expressions_.find(it->first);
-    if (rhs_it != backedge.available_expressions_.end()) {
-      const AvailableExpression& rhs = rhs_it->second;
-      DCHECK_IMPLIES(lhs.node == rhs.node,
-                     lhs.effect_epoch == rhs.effect_epoch);
-      ValueNode* rhs_value = rhs.node->TryCast<ValueNode>();
-      NodeBase* rhs_node = rhs_value ? rhs_value->UnwrapIdentities() : rhs.node;
-      keep = lhs.node->IsStructurallyEqualTo(rhs_node) &&
-             lhs.effect_epoch >= effect_epoch_;
-    }
-    if (keep) {
-      ++it;
-    } else {
-      it = available_expressions_.erase(it);
-    }
-  }
+  // TODO(jgruber): Recompute loop effects after lazy inlining, which can
+  // replace effectful calls with pure operations.
+  if (loop_has_effects) increment_effect_epoch();
+
+  available_expressions_.EraseIf([&](uint32_t,
+                                     const AvailableExpression& expr) {
+    DCHECK_NE(expr.effect_epoch, kEffectEpochOverflow);
+    DCHECK_IMPLIES(!expr.node->Is<Identity>(),
+                   Node::needs_epoch_check(expr.node->opcode()) ==
+                       (expr.effect_epoch != kEffectEpochForPureInstructions));
+    if (expr.node->Is<Identity>()) return true;
+    if (expr.effect_epoch == kEffectEpochForPureInstructions) return false;
+    // The graph builder's backedge epoch is not comparable with the recomputed
+    // forward epoch. loop_has_effects was determined during graph building.
+    if (loop_has_effects) return true;
+    return expr.effect_epoch < effect_epoch_;
+  });
 
   const bool keep_invariant_loads =
       loop_effects != nullptr && !loop_effects->unstable_aspects_cleared;
   auto same_load = [](ValueNode* lhs, ValueNode* rhs) {
     return lhs != nullptr && rhs != nullptr &&
-           lhs->UnwrapIdentities()->IsStructurallyEqualTo(
-               rhs->UnwrapIdentities());
+           lhs->UnwrapAliases()->IsStructurallyEqualTo(rhs->UnwrapAliases());
   };
-  auto merge_constant_properties =
-      [&](PropertyKey key, ZoneMap<ValueNode*, ValueNode*>& lhs,
-          const ZoneMap<ValueNode*, ValueNode*>& rhs) {
-        DestructivelyIntersect(lhs, rhs,
-                               [&](ValueNode* obj, ValueNode* l, ValueNode* r) {
-                                 return l == r || same_load(l, r);
-                               });
-        return !lhs.empty();
-      };
-  ZoneSet<ValueNode*> objects_written(zone);
-  if (keep_invariant_loads) {
-    for (ValueNode* obj : loop_effects->objects_written) {
-      objects_written.insert(obj->UnwrapIdentities());
-    }
-  }
+  auto merge_constant_properties = [&](PropertyKey key, PropertyObjectMap& lhs,
+                                       const PropertyObjectMap& rhs) {
+    DestructivelyIntersect(lhs, rhs,
+                           [&](ValueNode* obj, ValueNode* l, ValueNode* r) {
+                             return l == r || same_load(l, r);
+                           });
+    return !lhs.empty();
+  };
   std::optional<LoopInvariantPropertyFilter> filter;
   if (keep_invariant_loads) {
-    filter.emplace(loop_effects, objects_written, this);
+    filter.emplace(loop_effects, this);
   }
   auto entry_invariant = [&](ValueNode* obj) {
     return filter.has_value() && filter->ObjectInvariant(obj);
   };
   auto keep_forward_fact = [&](ValueNode* obj, ValueNode*& l) {
-    if (l) l = l->UnwrapIdentities();
+    if (l) l = l->UnwrapAliases();
     return l != nullptr && entry_invariant(obj);
   };
   auto merge_object_fact = [&](ValueNode* obj, ValueNode*& l, ValueNode* r) {
-    if (l) l = l->UnwrapIdentities();
-    if (r) r = r->UnwrapIdentities();
+    if (l) l = l->UnwrapAliases();
+    if (r) r = r->UnwrapAliases();
     if (!r) return l != nullptr && entry_invariant(obj);
     return l == r || (entry_invariant(obj) && same_load(l, r));
   };
-  auto merge_properties_of_key =
-      [&](PropertyKey key, ZoneMap<ValueNode*, ValueNode*>& lhs,
-          const ZoneMap<ValueNode*, ValueNode*>& rhs) {
-        if (filter) filter->StartKey(key);
-        DestructivelyMerge(lhs, rhs, merge_object_fact, keep_forward_fact);
-        return !lhs.empty();
-      };
-  auto keep_forward_properties_of_key =
-      [&](PropertyKey key, ZoneMap<ValueNode*, ValueNode*>& lhs) {
-        if (!filter || !filter->StartKey(key)) return false;
-        for (auto it = lhs.begin(); it != lhs.end();) {
-          if (keep_forward_fact(it->first, it->second)) {
-            ++it;
-          } else {
-            it = lhs.erase(it);
-          }
-        }
-        return !lhs.empty();
-      };
+  auto merge_properties_of_key = [&](PropertyKey key, PropertyObjectMap& lhs,
+                                     const PropertyObjectMap& rhs) {
+    if (filter) filter->StartKey(key);
+    DestructivelyMerge(lhs, rhs, merge_object_fact, keep_forward_fact);
+    return !lhs.empty();
+  };
+  auto keep_forward_properties_of_key = [&](PropertyKey key,
+                                            PropertyObjectMap& lhs) {
+    if (!filter || !filter->StartKey(key)) return false;
+    lhs.EraseIf([&](ValueNode* obj, ValueNode*& val) {
+      return !keep_forward_fact(obj, val);
+    });
+    return !lhs.empty();
+  };
   DestructivelyIntersect(loaded_constant_properties_,
                          backedge.loaded_constant_properties_,
                          merge_constant_properties);
@@ -523,16 +404,21 @@ void KnownNodeAspects::MergeForLoop(const KnownNodeAspects& backedge,
   may_have_aliasing_contexts_ = ContextSlotLoadsAliasMerge(
       may_have_aliasing_contexts_, backedge.may_have_aliasing_contexts());
   const bool context_stores_may_alias =
-      may_have_aliasing_contexts_ != ContextSlotLoadsAlias::kNever;
+      may_have_aliasing_contexts_ != ContextSlotLoadsAlias::kNever ||
+      (keep_invariant_loads && loop_effects->may_have_aliasing_contexts);
   std::optional<IgnoreListCursor<LoadedContextSlotsKey>> slot_written;
-  if (keep_invariant_loads && !loop_effects->may_have_aliasing_contexts) {
+  if (keep_invariant_loads) {
     slot_written.emplace(loop_effects->context_slot_written);
   }
   auto context_slot_invariant = [&](const LoadedContextSlotsKey& key) {
     if (!slot_written.has_value()) return false;
+    // `backedge` keys were normalized by UnwrapAliasesInKeys() before
+    // merging, and DestructivelyIntersect only visits keys in both maps.
+    DCHECK(!key.root->IsAlias());
+    DCHECK(!key.root->Is<LoadContextSlotNoCells>());
     if (slot_written->Contains(key)) return false;
     if (context_stores_may_alias &&
-        loop_effects->WritesContextSlotOffset(std::get<int>(key))) {
+        loop_effects->WritesContextSlotOffset(key.offset)) {
       return false;
     }
     return true;
@@ -546,87 +432,172 @@ void KnownNodeAspects::MergeForLoop(const KnownNodeAspects& backedge,
       });
 }
 
-void KnownNodeAspects::UnwrapIdentitiesAndPhisInKeys(Zone* zone) {
-  auto unwrap = [](ValueNode* node) -> ValueNode* {
-    return node == nullptr ? nullptr : node->UnwrapIdentitiesAndPhis();
+template <bool kRemapValues, bool kCanonicalizeContexts, typename RemapFn>
+void KnownNodeAspects::RemapPropertyAndContextNodes(RemapFn&& remap) {
+  auto remap_value = [&](const auto&, ValueNode*& value) {
+    value = remap(value);
   };
 
-  // node_infos_ is keyed by value node.
-  NodeInfos remapped_infos(zone);
-  for (auto& entry : node_infos_) {
-    ValueNode* key = unwrap(entry.first);
-    auto it = remapped_infos.find(key);
-    if (it == remapped_infos.end()) {
-      remapped_infos.emplace(key, entry.second);
-    } else {
-      // A phi and its single input normalize to the same node; both entries
-      // then describe the same value, so combine their facts.
-      it->second.CombineSameValueFrom(entry.second);
-    }
-  }
-  node_infos_ = std::move(remapped_infos);
-
-  // Cached property loads: key -> object -> value. Only the object is a node
-  // key; values are left as-is (the merge already unwraps identities on value
-  // comparison, and available_expressions_ is not remapped at all).
   auto remap_loaded_properties = [&](LoadedPropertyMap& map) {
-    LoadedPropertyMap remapped(zone);
-    for (auto& [property_key, objects] : map) {
-      ZoneMap<ValueNode*, ValueNode*> remapped_objects(zone);
-      for (auto& [object, value] : objects) {
-        remapped_objects[unwrap(object)] = value;
-      }
-      remapped.emplace(property_key, std::move(remapped_objects));
-    }
-    map = std::move(remapped);
+    map.MutateValues([&](PropertyKey, PropertyObjectMap& objects) {
+      objects.RemapKeys(remap);
+      if constexpr (kRemapValues) objects.MutateValues(remap_value);
+    });
   };
   remap_loaded_properties(loaded_properties_);
   remap_loaded_properties(loaded_constant_properties_);
 
-  {
-    ZoneMap<std::pair<ValueNode*, ValueNode*>, ValueNode*> remapped(zone);
-    for (auto& [key, value] : loaded_tagged_keyed_properties_) {
-      remapped[{unwrap(key.first), unwrap(key.second)}] = value;
-    }
-    loaded_tagged_keyed_properties_ = std::move(remapped);
+  loaded_tagged_keyed_properties_.RemapKeys(
+      [&](std::pair<ValueNode*, ValueNode*> key) {
+        return std::make_pair(remap(key.first), remap(key.second));
+      });
+  if constexpr (kRemapValues) {
+    loaded_tagged_keyed_properties_.MutateValues(remap_value);
   }
 
-  // Context slot loads: (context node, offset) -> value. Only the context node
-  // in the key is remapped.
-  auto remap_context_slots =
-      [&](ZoneMap<LoadedContextSlotsKey, ValueNode*>& m) {
-        ZoneMap<LoadedContextSlotsKey, ValueNode*> remapped(zone);
-        for (auto& [key, value] : m) {
-          remapped[LoadedContextSlotsKey{unwrap(std::get<0>(key)),
-                                         std::get<1>(key)}] = value;
-        }
-        m = std::move(remapped);
-      };
+  auto remap_context_slots = [&](LoadedContextSlots& m) {
+    m.RemapKeys(
+        [&](const LoadedContextSlotsKey& key) {
+          if constexpr (kCanonicalizeContexts) {
+            return CanonicalizeContextSlotKey(key);
+          } else {
+            return LoadedContextSlotsKey{remap(key.root), key.depth,
+                                         key.offset};
+          }
+        },
+        [&](ValueNode*& dst, ValueNode* src) {
+          if (!SameValue(remap(dst), remap(src))) dst = nullptr;
+        });
+    if constexpr (kRemapValues) m.MutateValues(remap_value);
+  };
   remap_context_slots(loaded_context_constants_);
   remap_context_slots(loaded_context_slots_);
+}
+
+KnownNodeAspects::Ptr KnownNodeAspects::CloneForLoopBackedge() const {
+  Ptr snapshot = Clone();
+  snapshot->node_infos_.clear();
+  snapshot->available_expressions_.clear();
+  return snapshot;
+}
+
+void KnownNodeAspects::UnwrapAliasesInKeys() {
+  auto unwrap = [](ValueNode* node) -> ValueNode* {
+    return node == nullptr ? nullptr : node->UnwrapAliases();
+  };
+
+  // The saved backedge KNA only keeps the property and context maps (see
+  // CloneForLoopBackedge), and values are unwrapped on comparison during the
+  // merge.
+  RemapPropertyAndContextNodes</*kRemapValues=*/false,
+                               /*kCanonicalizeContexts=*/true>(unwrap);
+}
+
+void KnownNodeAspects::RemapLoopHeaderPhis(
+    const ZoneAbslFlatHashMap<Phi*, Phi*>& replacements) {
+  if (replacements.empty()) return;
+  auto remap = [&](ValueNode* node) -> ValueNode* {
+    if (node == nullptr) return nullptr;
+    ValueNode* unwrapped = node->UnwrapAliases();
+    if (Phi* phi = unwrapped->TryCast<Phi>()) {
+      auto it = replacements.find(phi);
+      if (it != replacements.end()) return it->second;
+    }
+    return node;
+  };
+  // MergeForLoop only reads the property and context maps from the saved
+  // backedge KNA (not node_infos_ or available_expressions_).
+  RemapPropertyAndContextNodes</*kRemapValues=*/true,
+                               /*kCanonicalizeContexts=*/false>(remap);
+}
+
+void KnownNodeAspects::RemoveBackedgeNodesIf(
+    base::FunctionRef<bool(ValueNode*)> should_remove_node) {
+  DCHECK(node_infos_.empty());
+  DCHECK(available_expressions_.empty());
+  auto should_remove_slow = [&](ValueNode* node) {
+    while (node != nullptr) {
+      if (should_remove_node(node)) return true;
+      if (node->is_conversion() || node->IsAlias()) {
+        node = node->input_node(0);
+      } else {
+        return false;
+      }
+    }
+    return false;
+  };
+  auto should_remove = [&](ValueNode* node) {
+    if (node == nullptr) return false;
+    if (V8_UNLIKELY(node->is_conversion() || node->IsAlias())) {
+      return should_remove_slow(node);
+    }
+    return should_remove_node(node);
+  };
+
+  auto erase_loaded_properties = [&](LoadedPropertyMap& map) {
+    map.EraseIf([&](PropertyKey, PropertyObjectMap& objects) {
+      objects.EraseIf([&](ValueNode* obj, ValueNode* val) {
+        return should_remove(obj) || should_remove(val);
+      });
+      return objects.empty();
+    });
+  };
+  erase_loaded_properties(loaded_properties_);
+  erase_loaded_properties(loaded_constant_properties_);
+
+  loaded_tagged_keyed_properties_.EraseIf(
+      [&](const std::pair<ValueNode*, ValueNode*>& key, ValueNode* val) {
+        return should_remove(key.first) || should_remove(key.second) ||
+               should_remove(val);
+      });
+
+  auto erase_context_slots = [&](LoadedContextSlots& map) {
+    map.EraseIf([&](const LoadedContextSlotsKey& key, ValueNode* val) {
+      return should_remove(key.root) || should_remove(val);
+    });
+  };
+  erase_context_slots(loaded_context_constants_);
+  erase_context_slots(loaded_context_slots_);
 }
 
 void KnownNodeAspects::UpdateMayHaveAliasingContexts(
     compiler::JSHeapBroker* broker, LocalIsolate* local_isolate,
     ValueNode* context) {
   if (may_have_aliasing_contexts_ == ContextSlotLoadsAlias::kAlways) return;
+  auto [root, depth] = CanonicalizeContext(context);
+  UpdateMayHaveAliasingContexts(broker, local_isolate, root, depth);
+}
 
-  while (true) {
-    if (auto load_prev_ctxt = context->TryCast<LoadContextSlotNoCells>()) {
-      DCHECK_EQ(load_prev_ctxt->offset(),
-                Context::OffsetOfElementAt(Context::PREVIOUS_INDEX));
-      // Recurse until we find the root.
-      context = load_prev_ctxt->input(0).node();
-      continue;
-    }
-    break;
+void KnownNodeAspects::UpdateMayHaveAliasingContexts(
+    compiler::JSHeapBroker* broker, LocalIsolate* local_isolate,
+    ValueNode* context, int depth) {
+  if (may_have_aliasing_contexts_ == ContextSlotLoadsAlias::kAlways) return;
+  DCHECK(!context->IsAlias());
+  DCHECK(!context->Is<LoadContextSlotNoCells>());
+  DCHECK_GE(depth, 0);
+
+  if (depth > 0 && !context->Is<InitialValue>()) {
+    // Walking PREVIOUS_INDEX loads is only non-aliasing if rooted at the
+    // incoming context InitialValue, since any other root (such as an
+    // allocated context or a HeapConstant) can have its parent context
+    // represented directly by a distinct ValueNode in the graph.
+    may_have_aliasing_contexts_ = ContextSlotLoadsAlias::kAlways;
+    return;
   }
 
   switch (context->opcode()) {
     case Opcode::kInitialValue:
-      may_have_aliasing_contexts_ = ContextSlotLoadsAliasMerge(
-          may_have_aliasing_contexts_,
-          ContextSlotLoadsAlias::kOnlyLoadsRelativeToCurrentContext);
+      // In OSR, local registers also start as InitialValues and may hold outer
+      // contexts saved by PushContext, which can alias PREVIOUS_INDEX loads
+      // from the incoming context.
+      if (context->Cast<InitialValue>()->source() ==
+          interpreter::Register::current_context()) {
+        may_have_aliasing_contexts_ = ContextSlotLoadsAliasMerge(
+            may_have_aliasing_contexts_,
+            ContextSlotLoadsAlias::kOnlyLoadsRelativeToCurrentContext);
+      } else {
+        may_have_aliasing_contexts_ = ContextSlotLoadsAlias::kAlways;
+      }
       break;
     case Opcode::kHeapConstant:
       may_have_aliasing_contexts_ = ContextSlotLoadsAliasMerge(
@@ -635,7 +606,7 @@ void KnownNodeAspects::UpdateMayHaveAliasingContexts(
       DCHECK(NodeTypeIs(GetTypeUnchecked(broker, context), NodeType::kContext));
       break;
     case Opcode::kCreateFunctionContext:
-    case Opcode::kInlinedAllocation:
+    case Opcode::kAllocation:
       // These can be precisely tracked.
       DCHECK(NodeTypeIs(GetTypeUnchecked(broker, context), NodeType::kContext));
       break;
@@ -674,22 +645,22 @@ void KnownNodeAspects::ClearUnstableNodeAspectsForStoreMap(
     StoreMap* node, bool is_tracing_enabled) {
   if (!node->is_transitioning()) return;
 
-  if (NodeInfo* node_info = TryGetInfoFor(node->ValueInput().node())) {
-    if (node_info->possible_maps_are_known() && !node_info->maps_are_stale() &&
-        node_info->possible_maps().size() == 1) {
-      compiler::MapRef old_map = node_info->possible_maps().at(0);
-      auto MaybeAliases = [&](compiler::MapRef map) -> bool {
-        return map.equals(old_map);
-      };
-      // Mark aliasing maps as stale.
-      if (MarkMapsStaleIfAny(MaybeAliases)) {
-        if (V8_UNLIKELY(v8_flags.trace_maglev_kna && is_tracing_enabled)) {
-          std::cout << kRed << "[KNA] StoreMap: Invalidate alias "
-                    << Brief(*old_map.object()) << kReset << std::endl;
-        }
-      }
-      return;
-    }
+  if (MarkSingleMapAsStale(node->ValueInput().node(), is_tracing_enabled)) {
+    return;
+  }
+
+  // TODO(olivf): Only invalidate nodes with the same type.
+  OnSideEffect();
+  if (V8_UNLIKELY(v8_flags.trace_maglev_kna && is_tracing_enabled)) {
+    std::cout << kRed << "[KNA] StoreMap: Invalidate all unstable maps"
+              << kReset << std::endl;
+  }
+}
+
+void KnownNodeAspects::ClearUnstableNodeAspectsForMigration(
+    ValueNode* object, bool is_tracing_enabled) {
+  if (MarkSingleMapAsStale(object, is_tracing_enabled)) {
+    return;
   }
 
   // TODO(olivf): Only invalidate nodes with the same type.
@@ -722,15 +693,16 @@ void KnownNodeAspects::ClearUnstableNodeAspectsForElementsTransition(
   // A transitioning object's elements store may be reallocated; drop cached
   // elements for any node that may alias a source-mapped object (including
   // nodes whose map is unknown or already stale).
+  auto const_it =
+      std::as_const(loaded_properties_).find(PropertyKey::Elements());
+  if (const_it == loaded_properties_.end() || const_it->second.empty()) return;
   auto it = loaded_properties_.find(PropertyKey::Elements());
-  if (it == loaded_properties_.end()) return;
-  bool dropped_any =
-      std::erase_if(it->second, [&](const auto& entry) {
-        const NodeInfo* info = TryGetInfoWithFreshMaps(entry.first);
-        if (!info) return true;
-        const auto& maps = info->possible_maps();
-        return std::any_of(maps.begin(), maps.end(), MaybeAliases);
-      }) > 0;
+  bool dropped_any = it->second.EraseIf([&](ValueNode* obj, ValueNode* const&) {
+    const NodeInfo* info = TryGetInfoWithFreshMaps(obj);
+    if (!info) return true;
+    const auto& maps = info->possible_maps();
+    return std::any_of(maps.begin(), maps.end(), MaybeAliases);
+  }) > 0;
   if (dropped_any &&
       V8_UNLIKELY(v8_flags.trace_maglev_kna && is_tracing_enabled)) {
     std::cout << kRed << "[KNA] ElementsTransition: Drop aliased [Elements]"
@@ -763,26 +735,26 @@ void KnownNodeAspects::ClearUnstableNodeAspects(bool is_tracing_enabled) {
   may_have_aliasing_contexts_ = KnownNodeAspects::ContextSlotLoadsAlias::kNever;
 }
 
-KnownNodeAspects* KnownNodeAspects::CloneForLoopHeader(
-    bool optimistic, LoopEffects* loop_effects, Zone* zone) const {
-  return zone->New<KnownNodeAspects>(*this, optimistic, loop_effects, zone);
+KnownNodeAspects::Ptr KnownNodeAspects::CloneForLoopHeader(
+    bool optimistic, LoopEffects* loop_effects) const {
+  return pool_->New(*this, optimistic, loop_effects);
 }
 
 KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
                                    bool optimistic_initial_state,
-                                   LoopEffects* loop_effects, Zone* zone)
-    : loaded_constant_properties_(other.loaded_constant_properties_),
-      loaded_properties_(zone),
-      loaded_tagged_keyed_properties_(zone),
+                                   LoopEffects* loop_effects)
+    : pool_(other.pool_),
+      loaded_constant_properties_(other.loaded_constant_properties_),
+      loaded_properties_(&pool_->loaded_property_pool),
+      loaded_tagged_keyed_properties_(&pool_->tagged_keyed_pool),
       loaded_context_constants_(other.loaded_context_constants_),
-      loaded_context_slots_(zone),
-      available_expressions_(zone),
+      loaded_context_slots_(&pool_->context_slots_pool),
+      available_expressions_(&pool_->available_expressions_pool),
       side_effects_require_invalidation_(false),
       may_have_aliasing_contexts_(
           KnownNodeAspects::ContextSlotLoadsAlias::kNever),
       effect_epoch_(other.effect_epoch_),
-      node_infos_(zone),
-      virtual_objects_(other.virtual_objects_) {
+      node_infos_(&pool_->node_infos_pool) {
   if (!other.side_effects_require_invalidation_) {
     node_infos_ = other.node_infos_;
 #ifdef DEBUG
@@ -797,32 +769,28 @@ KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
     side_effects_require_invalidation_ =
         other.side_effects_require_invalidation_;
   } else {
-    for (const auto& it : other.node_infos_) {
-      node_infos_.emplace(it.first,
-                          NodeInfo::ClearUnstableMapsOnCopy{it.second});
-    }
+    node_infos_ = NodeInfos(other.node_infos_, [](ValueNode*, NodeInfo& info) {
+      info.OnSideEffect();
+    });
   }
   // LINT.IfChange(CloneForLoopHeader)
   if (optimistic_initial_state && !loop_effects->unstable_aspects_cleared) {
     // IMPORTANT: Whatever we clone here needs to be checked for consistency
     // in when we try to terminate the loop in `IsCompatibleWithLoopHeader`.
-    if (loop_effects->objects_written.empty() &&
-        loop_effects->keys_cleared.empty() &&
+    if (loop_effects->keys_cleared.empty() &&
         !loop_effects->elements_kind_transitioned) {
       loaded_properties_ = other.loaded_properties_;
     } else {
-      LoopInvariantPropertyFilter filter(loop_effects,
-                                         loop_effects->objects_written, this);
-      for (auto loaded_key : other.loaded_properties_) {
-        if (!filter.StartKey(loaded_key.first)) continue;
-        auto& props_for_key =
-            loaded_properties_.try_emplace(loaded_key.first, zone)
-                .first->second;
-        for (auto loaded_obj : loaded_key.second) {
-          if (!filter.ObjectInvariant(loaded_obj.first)) continue;
-          props_for_key.emplace(loaded_obj);
-        }
-      }
+      LoopInvariantPropertyFilter filter(loop_effects, this);
+      loaded_properties_ = other.loaded_properties_;
+      loaded_properties_.EraseIf(
+          [&](const PropertyKey& key, PropertyObjectMap& props_for_key) {
+            if (!filter.StartKey(key)) return true;
+            props_for_key.EraseIf([&](ValueNode* obj, ValueNode* val) {
+              return !filter.ObjectInvariant(obj);
+            });
+            return false;
+          });
     }
     if (loop_effects->context_slot_written.empty()) {
       loaded_context_slots_ = other.loaded_context_slots_;
@@ -831,8 +799,17 @@ KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
           loop_effects->context_slot_written);
       for (auto loaded : other.loaded_context_slots_) {
         if (!loaded.second) continue;
-        loaded.second = loaded.second->UnwrapIdentities();
-        if (!slot_written.Contains(loaded.first)) {
+        loaded.second = loaded.second->UnwrapAliases();
+        LoadedContextSlotsKey raw_key = loaded.first;
+        LoadedContextSlotsKey canonical_key =
+            CanonicalizeContextSlotKey(raw_key);
+        // Keep `slot_written.Contains(...)` monotonic on `raw_key`; also filter
+        // entries whose pre-alias root was demoted after insertion and whose
+        // canonical key was written by the loop.
+        bool written = slot_written.Contains(raw_key);
+        if (!written &&
+            !(canonical_key != raw_key &&
+              loop_effects->context_slot_written.count(canonical_key))) {
           loaded_context_slots_.emplace(loaded);
         }
       }
@@ -857,14 +834,11 @@ KnownNodeAspects::KnownNodeAspects(const KnownNodeAspects& other,
       available_expressions_.emplace(e);
     }
   }
-
-  virtual_objects_.Snapshot();
 }
 
 // LINT.IfChange(IsCompatibleWithLoopHeader)
 bool KnownNodeAspects::IsCompatibleWithLoopHeader(
     const KnownNodeAspects& loop_header) const {
-
   // Analysis state can change with loads.
   if (!loop_header.loaded_context_slots_.empty() &&
       loop_header.may_have_aliasing_contexts() !=
@@ -937,9 +911,11 @@ bool KnownNodeAspects::IsCompatibleWithLoopHeader(
     return false;
   }
 
-  if (!MaybeEmptyAspectIncludes(
-          loop_header.loaded_properties_, loaded_properties_,
-          [](auto a, auto b) { return AspectIncludes(a, b, SameValue); })) {
+  if (!MaybeEmptyAspectIncludes(loop_header.loaded_properties_,
+                                loaded_properties_,
+                                [](const auto& a, const auto& b) {
+                                  return AspectIncludes(a, b, SameValue);
+                                })) {
     if (V8_UNLIKELY(v8_flags.trace_maglev_loop_speeling)) {
       std::cout << "KNA after loop has incompatible loaded_properties\n";
     }
@@ -961,44 +937,58 @@ bool KnownNodeAspects::IsCompatibleWithLoopHeader(
 // LINT.ThenChange(:LoopInvariantFacts, :CloneForLoopHeader)
 
 SmallZoneVector<KnownNodeAspects::LoadedContextSlotsKey, 8>
-KnownNodeAspects::ClearAliasedContextSlotsFor(Graph* graph, ValueNode* context,
-                                              int offset, ValueNode* value) {
+KnownNodeAspects::ClearAliasedContextSlotsFor(Graph* graph,
+                                              LoadedContextSlotsKey key,
+                                              ValueNode* value) {
+  DCHECK(!key.root->IsAlias());
+  DCHECK(!key.root->Is<LoadContextSlotNoCells>());
+  DCHECK_GE(key.depth, 0);
+  DCHECK(!value->IsAlias());
   SmallZoneVector<LoadedContextSlotsKey, 8> aliased_slots_(graph->zone());
-  UpdateMayHaveAliasingContexts(graph->broker(),
-                                graph->broker()->local_isolate(), context);
+  UpdateMayHaveAliasingContexts(
+      graph->broker(), graph->broker()->local_isolate(), key.root, key.depth);
+  // Phi-keyed entries always force kAlways on insertion, so demoted loop-phi
+  // keys are guaranteed to reach this branch.
   if (may_have_aliasing_contexts() == ContextSlotLoadsAlias::kAlways) {
-    for (auto& cache : loaded_context_slots_) {
-      int cached_offset = std::get<int>(cache.first);
-      ValueNode* cached_context = std::get<ValueNode*>(cache.first);
-      if (cached_offset == offset && cached_context != context) {
-        if (graph->ContextMayAlias(cached_context, {}) &&
-            cache.second != value) {
-          if (V8_UNLIKELY(v8_flags.trace_maglev_kna)) {
-            std::cout << kRed << "[KNA] Clear context slot: "
-                      << PrintNodeLabel(std::get<ValueNode*>(cache.first))
-                      << "[" << offset << "] alias " << PrintNode(value)
-                      << kReset << std::endl;
+    loaded_context_slots_.MutateValues(
+        [&](const LoadedContextSlotsKey& cached_key, ValueNode*& cached_val) {
+          // Compare raw `cached_key` against canonical `key`: a stale pre-alias
+          // root (e.g. a demoted loop phi) is not overwritten by
+          // SetContextCachedValue, so treat it as aliasing and clear it here.
+          if (cached_key.offset == key.offset && cached_key != key &&
+              cached_val != value &&
+              (cached_key.depth > 0 ||
+               graph->ContextMayAlias(cached_key.root, {}) ||
+               CanonicalizeContextSlotKey(cached_key) == key)) {
+            if (V8_UNLIKELY(v8_flags.trace_maglev_kna)) {
+              std::cout << kRed << "[KNA] Clear context slot: "
+                        << PrintNodeLabel(cached_key.root);
+              if (cached_key.depth > 0) std::cout << "^" << cached_key.depth;
+              std::cout << "[" << key.offset << "] alias " << PrintNode(value)
+                        << kReset << std::endl;
+            }
+            cached_val = nullptr;
+            aliased_slots_.push_back(cached_key);
           }
-          cache.second = nullptr;
-          aliased_slots_.push_back(cache.first);
-        }
-      }
-    }
+        });
   }
   return aliased_slots_;
 }
 
-bool KnownNodeAspects::SetContextCachedValue(ValueNode* context, int offset,
+bool KnownNodeAspects::SetContextCachedValue(LoadedContextSlotsKey key,
                                              ValueNode* value,
                                              MaybeAssignedFlag assigned) {
-  value = value->UnwrapIdentities();
+  DCHECK(!key.root->IsAlias());
+  DCHECK(!key.root->Is<LoadContextSlotNoCells>());
+  DCHECK_GE(key.depth, 0);
+  DCHECK(!value->IsAlias());
   if (assigned == kNotAssigned) {
     if (auto* root_const = value->TryCast<RootConstant>()) {
 #ifdef V8_ENABLE_TDZ_HOLE
       DCHECK_NE(root_const->index(), RootIndex::kTheHoleValue);
 #endif
       if (root_const->index() == RootIndex::kTdzHoleValue) {
-        loaded_context_constants_.erase({context, offset});
+        loaded_context_constants_.erase(key);
         return false;
       }
     }
@@ -1006,7 +996,7 @@ bool KnownNodeAspects::SetContextCachedValue(ValueNode* context, int offset,
   auto& target_map = (assigned == kMaybeAssigned) ? loaded_context_slots_
                                                   : loaded_context_constants_;
 
-  auto [it, inserted] = target_map.insert({{context, offset}, value});
+  auto [it, inserted] = target_map.insert({key, value});
 
   if (!inserted) {
     it->second = value;
@@ -1019,11 +1009,12 @@ bool KnownNodeAspects::SetContextCachedValue(ValueNode* context, int offset,
 KnownNodeAspects::ContextStoreResult KnownNodeAspects::RecordContextSlotStore(
     Graph* graph, ValueNode* context, int offset, ValueNode* value,
     MaybeAssignedFlag assigned) {
+  LoadedContextSlotsKey key = CanonicalizeContextSlotKey(context, offset);
+  value = value->UnwrapAliases();
   SmallZoneVector<LoadedContextSlotsKey, 8> aliased_slots =
-      ClearAliasedContextSlotsFor(graph, context, offset, value);
+      ClearAliasedContextSlotsFor(graph, key, value);
 
-  bool inserted_or_updated =
-      SetContextCachedValue(context, offset, value, assigned);
+  bool inserted_or_updated = SetContextCachedValue(key, value, assigned);
 
   if (!inserted_or_updated) {
     return {ContextStoreResult::kNone, std::move(aliased_slots)};
@@ -1031,8 +1022,30 @@ KnownNodeAspects::ContextStoreResult KnownNodeAspects::RecordContextSlotStore(
   return {ContextStoreResult::kSetNewValue, std::move(aliased_slots)};
 }
 
+bool KnownNodeAspects::MarkSingleMapAsStale(ValueNode* node,
+                                            bool is_tracing_enabled) {
+  if (const NodeInfo* node_info = TryGetInfoFor(node)) {
+    if (node_info->possible_maps_are_known() && !node_info->maps_are_stale() &&
+        node_info->possible_maps().size() == 1) {
+      compiler::MapRef old_map = node_info->possible_maps().at(0);
+      auto MaybeAliases = [&](compiler::MapRef map) -> bool {
+        return map.equals(old_map);
+      };
+      // Mark aliasing maps as stale.
+      if (MarkMapsStaleIfAny(MaybeAliases)) {
+        if (V8_UNLIKELY(v8_flags.trace_maglev_kna && is_tracing_enabled)) {
+          std::cout << kRed << "[KNA]: MarkSingleMapAsStale: Invalidate alias "
+                    << Brief(*old_map.object()) << kReset << std::endl;
+        }
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 #ifdef DEBUG
-bool IsStringRootIndex(RootIndex index) {
+V8_EXPORT_PRIVATE bool IsStringRootIndex(RootIndex index) {
   if (index > RootIndex::kLastReadOnlyRoot) return false;
   ReadOnlyRoots roots = GetReadOnlyRoots();
   Tagged<Object> obj = roots.object_at(index);
@@ -1111,9 +1124,10 @@ void KnownNodeAspects::Print(std::ostream& os) const {
     os << kBold << label << ":" << kReset << "\n";
     for (const auto& [key, object] : slots) {
       if (!object) continue;
-      os << "  - " << kGreen << PrintNodeLabel(std::get<ValueNode*>(key))
-         << kReset << "@" << std::get<int>(key) << " => " << kGreen
-         << PrintNodeLabel(object) << kReset << "\n";
+      os << "  - " << kGreen << PrintNodeLabel(key.root) << kReset;
+      if (key.depth > 0) os << "^" << key.depth;
+      os << "@" << key.offset << " => " << kGreen << PrintNodeLabel(object)
+         << kReset << "\n";
     }
   };
 
@@ -1128,11 +1142,42 @@ void KnownNodeAspects::Print(std::ostream& os) const {
          << " (epoch: " << expr.effect_epoch << ")\n";
     }
   }
+}
 
-  if (!virtual_objects_.is_empty()) {
-    os << kBold << "Virtual Objects:" << kReset << "\n";
-    virtual_objects_.Print(os, "  ");
+NodeBase* KnownNodeAspects::FindCandidateExpression(
+    uint32_t hash, Opcode op, bool needs_epoch_check,
+    base::Vector<ValueNode* const> inputs) {
+  auto it = std::as_const(available_expressions_).find(hash);
+  if (it == available_expressions_.end()) return nullptr;
+
+  NodeBase* candidate = it->second.node;
+  if (candidate->Is<Identity>()) {
+    // This expression was removed from the graph. Do not reuse it.
+    available_expressions_.erase(hash);
+    return nullptr;
   }
+
+  const bool sanity_check =
+      candidate->opcode() == op &&
+      static_cast<size_t>(candidate->input_count()) == inputs.size();
+  DCHECK_IMPLIES(sanity_check,
+                 (StaticPropertiesForOpcode(op) & candidate->properties()) ==
+                     candidate->properties());
+  const bool epoch_check =
+      !needs_epoch_check || effect_epoch_ <= it->second.effect_epoch;
+  if (!epoch_check) {
+    available_expressions_.erase(hash);
+    return nullptr;
+  }
+  if (!sanity_check) return nullptr;
+
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (inputs[i]->UnwrapAliases() !=
+        candidate->input(static_cast<int>(i)).node()->UnwrapAliases()) {
+      return nullptr;
+    }
+  }
+  return candidate;
 }
 
 std::ostream& operator<<(std::ostream& os, const KnownNodeAspects& aspects) {

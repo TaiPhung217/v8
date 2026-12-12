@@ -34,7 +34,6 @@ These bugs are currently treated differently from regular security bugs.
 Specifically, the following properties are different from regular security bugs:
 
 - **Severity**: S2
-- **[Security_Impact-None][hl-impact-none]**
 - **[v8-sandbox][hl-sandbox]**
 
 Note that further mitigating factors may additionally apply.
@@ -110,14 +109,23 @@ Fields: **Type=Bug**, **[Security_Impact-None][hl-impact-none]**
 
 V8 relies on `nullptr` dereferences to deterministically crash.
 
-### Bogus `DCHECK`s or reliable `CHECK` crashers
+### Reliable `CHECK` crashers
 
 Fields: **Type=Bug**, **[Security_Impact-None][hl-impact-none]**
 
-Rationale: These issues are not considered security vulnerabilities because the crashes either cannot happen in production builds (e.g., `DCHECK` failures, which are compiled out) or they result in a safe, deterministic crash (e.g., `CHECK` failures).
-Invalid ("bogus") `DCHECK`s should still be fixed or removed.
+Rationale: Unconditional `CHECK` failures (as well as `UNREACHABLE()` and `SBXCHECK`) result in a safe, deterministic crash in production builds before unsafe execution can proceed.
 
-Note: `CHECK`s must not be behind special builds or phases, such as `--verify-*`.
+Note: This only applies to `CHECK`s that are active in production builds.
+`CHECK`s behind verification flags or special builds (such as `--verify-heap` or `OBJECT_PRINT`) often indicate prior memory or heap corruption and must be investigated as potential vulnerabilities.
+
+### `DCHECK` failures
+
+Fields: **Type=Vulnerability**, **Security_Impact-{[Head][hl-impact-head], [Beta][hl-impact-beta], [Stable][hl-impact-stable], [Extended][hl-impact-extended]}**
+
+Rationale: Unlike `CHECK`s, `DCHECK`s are compiled out in production builds and execution continues past the asserted condition, which can corrupt state or memory if subsequent code relies on the invariant.
+
+Note: Benign `DCHECK`s that are mitigated by subsequent code, overzealous conditions, or simply wrong conditions/invariants result in lowering to **Type=Bug** and **[Security_Impact-None][hl-impact-none]**.
+For [sandbox bypasses](#sandbox-bypasses), where in-sandbox memory is intentionally corrupted, `DCHECK` failures are expected and ignored unless continuing past the `DCHECK` in a release build leads to write access outside of the sandbox.
 
 ### Leaking _Hole_ values into JavaScript
 
@@ -143,15 +151,17 @@ To make this clear, V8 will automatically remove any calls to unsupported functi
 V8 uses snapshots that are deserialized at startup.
 These snapshots are fully trusted and outside of the attacker model, see the Chrome Security FAQ regarding [physically local attacks](https://chromium.googlesource.com/chromium/src/+/HEAD/docs/security/faq.md#why-arent-physically_local-attacks-in-chromes-threat-model).
 
-### Bugs reproducing only with `--enable-inspector`
+### V8 Inspector and debugger issues (`inspector-test`)
 
-Fields: **[component=Platform>DevTools][c-devtools]**, **Type=Bug**, **[Security_Impact-None][hl-impact-none]**
+Fields: **[component=Platform>DevTools][c-devtools]**, **Status=New** (unassigned)
 
-In addition, assignee should be one of the [OWNERS](../../src/inspector/OWNERS).
+Issues that only reproduce with the inspector or debugger (`inspector-test` or Chrome DevTools/CDP) are owned by the DevTools team, even if the crash occurs outside `src/inspector/` or `src/debug/`.
+Keep or reset the status to **New** without assigning an individual so the report is not missed in triage.
+If the bug also reproduces without the debugger (e.g., in `d8`), route it to the relevant [Blink>JavaScript][c-javascript] subcomponent instead.
+See [V8 Inspector Security](../../src/inspector/SECURITY.md) for validity, threat model, and severity guidelines.
 
-Rationale: `--enable-inspector` does not accurately represent the production behavior of DevTools.
-`inspector-test` should be used for valid reproductions.
-For more details see [security documentation](../../src/inspector/SECURITY.md).
+Note: `d8 --enable-inspector` was removed in [573042262](https://crbug.com/573042262).
+Reports that rely on `--enable-inspector` are invalid (WontFix, Infeasible) and must be reproduced using `inspector-test` (or Chrome) instead.
 
 ### Sandbox: Reliance on libc++ hardening
 

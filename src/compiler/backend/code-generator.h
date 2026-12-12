@@ -8,6 +8,8 @@
 #include <memory>
 #include <optional>
 
+#include "src/base/small-vector.h"
+#include "src/base/unique-array.h"
 #include "src/codegen/macro-assembler.h"
 #include "src/codegen/optimized-compilation-info.h"
 #include "src/codegen/safepoint-table.h"
@@ -92,15 +94,20 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   // produce the actual code object. If an error occurs during either phase,
   // FinalizeCode returns an empty MaybeHandle.
   void AssembleCode();  // Does not need to run on main thread.
+  void PrepareCodeOnBackground(LocalIsolate* local_isolate);
+  bool has_background_code() const { return !code_.is_null(); }
+  base::Vector<const IndirectHandle<Map>> retained_maps() const {
+    return base::VectorOf(retained_maps_);
+  }
   MaybeHandle<Code> FinalizeCode();
 
 #if V8_ENABLE_WEBASSEMBLY
-  base::OwnedVector<uint8_t> GenerateWasmDeoptimizationData();
-  base::OwnedVector<uint8_t> GenerateWasmEffectHandlers();
+  base::UniqueArray<uint8_t> GenerateWasmDeoptimizationData();
+  base::UniqueArray<wasm::EffectHandlerEntry> GenerateWasmEffectHandlers();
 #endif
 
-  base::OwnedVector<uint8_t> GetSourcePositionTable();
-  base::OwnedVector<uint8_t> GetTrappingInstructionsData();
+  base::UniqueArray<uint8_t> GetSourcePositionTable();
+  base::UniqueArray<uint8_t> GetTrappingInstructionsData();
 
   InstructionSequence* instructions() const { return instructions_; }
   FrameAccessState* frame_access_state() const { return frame_access_state_; }
@@ -119,10 +126,10 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   void AssembleSourcePosition(Instruction* instr);
   void AssembleSourcePosition(SourcePosition source_position);
 
-  // Record a safepoint with the given pointer map. When pc_offset is 0, then
-  // the current pc is used to define the safepoint. Otherwise the provided
-  // pc_offset is used.
-  void RecordSafepoint(ReferenceMap* references, int pc_offset = 0);
+  // Record a safepoint with the instruction's tagged spill slots. When
+  // pc_offset is 0, then the current pc is used to define the safepoint.
+  // Otherwise the provided pc_offset is used.
+  void RecordSafepoint(const Instruction* instr, int pc_offset = 0);
   // In special cases (such as stack checks before initializing the frame),
   // tagged slots are not yet initialized and hence not safe to visit, so any
   // safepoints should not include them.
@@ -191,6 +198,11 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   CodeGenResult AssembleInstruction(int instruction_index,
                                     const InstructionBlock* block);
   void AssembleGaps(Instruction* instr);
+
+  // Returns true if {instr}, a compare, is the first code of a block whose
+  // only predecessor ends by branching on the same compare, so that the flags
+  // already hold its result and the compare can be skipped.
+  bool FlagsAlreadySet(Instruction* instr);
 
   // Compute branch info from given instruction. Returns a valid rpo number
   // if the branch is redundant, the returned rpo number point to the target
@@ -371,7 +383,9 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
 
   void RecordCallPosition(Instruction* instr);
   void RecordDeoptInfo(Instruction* instr, int pc_offset);
-  Handle<DeoptimizationData> GenerateDeoptimizationData();
+  Handle<DeoptimizationData> GenerateDeoptimizationData(
+      LocalIsolate* local_isolate);
+  MaybeHandle<Code> BuildCodeObject(LocalIsolate* local_isolate);
   int DefineProtectedDeoptimizationLiteral(
       IndirectHandle<TrustedObject> object);
   int DefineDeoptimizationLiteral(DeoptimizationLiteral literal);
@@ -496,6 +510,8 @@ class V8_EXPORT_PRIVATE CodeGenerator final : public GapResolver::Assembler {
   TurbolizerCodeOffsetsInfo offsets_info_;
   ZoneVector<TurbolizerInstructionStartInfo> instr_starts_;
   MoveCycleState move_cycle_;
+  MaybeIndirectHandle<Code> code_;
+  base::SmallVector<IndirectHandle<Map>, 8> retained_maps_;
 
   const char* debug_name_ = nullptr;
 };

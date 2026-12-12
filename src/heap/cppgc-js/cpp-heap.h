@@ -110,8 +110,9 @@ class V8_EXPORT_PRIVATE CppHeap final
 
   CppHeap(v8::Platform*,
           const std::vector<std::unique_ptr<cppgc::CustomSpaceBase>>&,
-          cppgc::Heap::MarkingType, cppgc::Heap::SweepingType,
-          std::optional<cppgc::StackStartMarker>);
+          cppgc::Heap::StackSupport, cppgc::Heap::MarkingType,
+          cppgc::Heap::SweepingType, std::optional<cppgc::StackStartMarker>,
+          cppgc::AllocationSampler* = nullptr);
   ~CppHeap() final;
 
   CppHeap(const CppHeap&) = delete;
@@ -210,6 +211,9 @@ class V8_EXPORT_PRIVATE CppHeap final
   // Testing-only APIs.
   void EnableDetachedGarbageCollectionsForTesting();
   void CollectGarbageForTesting(CollectionType, StackState);
+  // Collects the objects that only the detached isolate kept alive. For heaps
+  // released via `v8::Isolate::SetReleaseCppHeapCallbackForTesting()`.
+  void CollectGarbageOnReleaseForTesting();
   void UpdateGCCapabilitiesFromFlagsForTesting();
   // Only meaningful for a heap attached to an isolate: CompactAndSweep()
   // requires atomic sweeping when there is no isolate.
@@ -219,6 +223,8 @@ class V8_EXPORT_PRIVATE CppHeap final
   }
 
   bool CurrentThreadIsHeapThread() const final;
+
+  bool TracingInitialized() const { return collection_type_.has_value(); }
 
  private:
   void UpdateGCCapabilitiesFromFlags();
@@ -239,8 +245,6 @@ class V8_EXPORT_PRIVATE CppHeap final
 
   MarkingType SelectMarkingType() const;
   SweepingType SelectSweepingType() const;
-
-  bool TracingInitialized() const { return collection_type_.has_value(); }
 
   bool IsGCAllowed() const override;
   bool IsDetachedGCAllowed() const;

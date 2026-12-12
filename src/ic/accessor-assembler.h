@@ -40,7 +40,6 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
                                    FieldKind field_kind, int field_index);
   void GenerateLoadICConstantFromPrototypeBaseline();
   void GenerateLoadICStringLengthBaseline();
-  void GenerateLoadICConstantFromStringPrototypeBaseline();
   void GenerateLoadICGenericBaseline();
   void GenerateLoadICTrampoline_Megamorphic();
   void GenerateLoadSuperIC();
@@ -58,9 +57,9 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
   void GenerateStoreICTrampoline();
   void GenerateStoreICTrampoline_Megamorphic();
   void GenerateStoreICBaseline();
-  void GenerateDefineNamedOwnIC();
-  void GenerateDefineNamedOwnICTrampoline();
-  void GenerateDefineNamedOwnICBaseline();
+  void GenerateDefineNamedOwnIC(bool in_literal);
+  void GenerateDefineNamedOwnICTrampoline(bool in_literal);
+  void GenerateDefineNamedOwnICBaseline(bool in_literal);
   void GenerateStoreGlobalIC();
   void GenerateStoreGlobalICTrampoline();
   void GenerateStoreGlobalICBaseline();
@@ -314,6 +313,8 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
     // TODO(v8:12548): rename to kDefineKeyedOwnInLiteral
     kDefault,
     kDefineNamedOwn,
+    // Initializing store inside a literal; does not invalidate constness.
+    kDefineNamedOwnInLiteral,
     kDefineKeyedOwn,
   };
 
@@ -355,14 +356,23 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
     bool receiver_is_null() const { return !receiver_; }
     bool flags_is_null() const { return !flags_.has_value(); }
 
+    StoreICMode mode() const { return mode_; }
+
     bool IsDefineNamedOwn() const {
       return mode_ == StoreICMode::kDefineNamedOwn;
+    }
+    bool IsDefineNamedOwnInLiteral() const {
+      return mode_ == StoreICMode::kDefineNamedOwnInLiteral;
+    }
+    bool IsAnyDefineNamedOwn() const {
+      return IsDefineNamedOwn() || IsDefineNamedOwnInLiteral();
     }
     bool IsDefineKeyedOwn() const {
       return mode_ == StoreICMode::kDefineKeyedOwn;
     }
     bool IsAnyDefineOwn() const {
-      return IsDefineNamedOwn() || IsDefineKeyedOwn();
+      return IsDefineNamedOwn() || IsDefineNamedOwnInLiteral() ||
+             IsDefineKeyedOwn();
     }
 
     StubCache* stub_cache(Isolate* isolate) const {
@@ -433,7 +443,7 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
                                              StoreTransitionMapFlags flags);
 
   // Updates flags on |dict| if |name| is an interesting property.
-  void UpdateMayHaveInterestingProperty(TNode<PropertyDictionary> dict,
+  void UpdateMayHaveInterestingProperty(TNode<NameDictionary> dict,
                                         TNode<Name> name);
 
   void JumpIfDataProperty(TNode<Uint32T> details, Label* writable,
@@ -449,13 +459,6 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
                                          TNode<Uint32T> details,
                                          TNode<Object> value, Label* slow,
                                          bool do_transitioning_store);
-
-  void StoreJSSharedStructField(TNode<Context> context,
-                                TNode<HeapObject> shared_struct,
-                                TNode<Map> shared_struct_map,
-                                TNode<DescriptorArray> descriptors,
-                                TNode<IntPtrT> descriptor_name_index,
-                                TNode<Uint32T> details, TNode<Object> value);
 
   TNode<BoolT> IsPropertyDetailsConst(TNode<Uint32T> details);
 
@@ -533,13 +536,6 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
                           TNode<Map> lookup_start_object_map, TNode<Name> name,
                           TNode<Object> vector, TNode<TaggedIndex> slot,
                           Label* miss, ExitPoint* exit_point);
-
-  void TryMegaDOMCase(TNode<Context> caller_context,
-                      TNode<Object> lookup_start_object,
-                      TNode<Map> lookup_start_object_map,
-                      TVariable<MaybeObject>* var_handler, TNode<Object> vector,
-                      TNode<TaggedIndex> slot, Label* miss,
-                      ExitPoint* exit_point);
 
   void TryEnumeratedKeyedLoad(const LoadICParameters* p,
                               TNode<Map> lookup_start_object_map,
@@ -644,14 +640,12 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
                                  ElementSupport support_elements);
   void HandleStoreICSmiHandlerCase(TNode<Word32T> handler_word,
                                    TNode<JSObject> holder, TNode<Object> value,
-                                   Label* miss);
-  void HandleStoreICSmiHandlerJSSharedStructFieldCase(
-      TNode<Context> context, TNode<Word32T> handler_word,
-      TNode<JSObject> holder, TNode<Object> value);
+                                   StoreICMode mode, Label* miss);
   void HandleStoreFieldAndReturn(TNode<Word32T> handler_word,
                                  TNode<JSObject> holder, TNode<Object> value,
                                  std::optional<TNode<Float64T>> double_value,
-                                 Representation representation, Label* miss);
+                                 Representation representation,
+                                 StoreICMode mode, Label* miss);
 
   TNode<MaybeObject> CheckPrototypeValidityCell(
       TNode<Object> maybe_validity_cell, Label* miss);
@@ -680,7 +674,7 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
 
   using OnCodeHandler = std::function<void(TNode<Code> code_handler)>;
   using OnFoundOnLookupStartObject = std::function<void(
-      TNode<PropertyDictionary> properties, TNode<IntPtrT> name_index)>;
+      TNode<NameDictionary> properties, TNode<IntPtrT> name_index)>;
 
   template <typename ICHandler, typename ICParameters>
   TNode<Object> HandleProtoHandler(
@@ -692,7 +686,7 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
   void CheckHeapObjectTypeMatchesDescriptor(TNode<Word32T> handler_word,
                                             TNode<JSObject> holder,
                                             TNode<Object> value,
-                                            Label* bailout);
+                                            StoreICMode mode, Label* bailout);
   // Double fields store double values in a mutable box, where stores are
   // writes into this box rather than HeapNumber assignment.
   void CheckDescriptorConsidersNumbersMutable(TNode<Word32T> handler_word,
@@ -723,7 +717,11 @@ class V8_EXPORT_PRIVATE AccessorAssembler : public CodeStubAssembler {
   // including stub cache header.
   enum StubCacheTable : int;
 
-  TNode<IntPtrT> StubCachePrimaryOffset(TNode<Name> name, TNode<Map> map);
+  // {map} can also be a validity cell, see GenerateKeyedHasIC_Megamorphic.
+  TNode<IntPtrT> StubCachePrimaryOffset(TNode<Name> name,
+                                        TNode<HeapObject> map);
+  TNode<IntPtrT> StubCachePrimaryOffset(TNode<Name> name, TNode<HeapObject> map,
+                                        int table_bits);
   TNode<IntPtrT> StubCacheSecondaryOffset(TNode<Name> name, TNode<Map> map);
 
   void TryProbeStubCacheTable(StubCache* stub_cache, StubCacheTable table_id,

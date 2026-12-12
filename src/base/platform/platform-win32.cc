@@ -708,8 +708,7 @@ void OS::VPrintError(const char* format, va_list args) {
   VPrintHelper(stderr, format, args);
 }
 
-
-int OS::SNPrintF(char* str, int length, const char* format, ...) {
+int OS::SNPrintF(char* str, size_t length, const char* format, ...) {
   va_list args;
   va_start(args, format);
   int result = VSNPrintF(str, length, format, args);
@@ -717,12 +716,11 @@ int OS::SNPrintF(char* str, int length, const char* format, ...) {
   return result;
 }
 
-
-int OS::VSNPrintF(char* str, int length, const char* format, va_list args) {
+int OS::VSNPrintF(char* str, size_t length, const char* format, va_list args) {
   int n = _vsnprintf_s(str, length, _TRUNCATE, format, args);
   // Make sure to zero-terminate the string if the output was
   // truncated or if there was an error.
-  if (n < 0 || n >= length) {
+  if (n < 0 || static_cast<size_t>(n) >= length) {
     if (length > 0)
       str[length - 1] = '\0';
     return -1;
@@ -731,17 +729,14 @@ int OS::VSNPrintF(char* str, int length, const char* format, va_list args) {
   }
 }
 
-
-void OS::StrNCpy(char* dest, int length, const char* src, size_t n) {
+void OS::StrNCpy(char* dest, size_t length, const char* src, size_t n) {
   // Use _TRUNCATE or strncpy_s crashes (by design) if buffer is too small.
-  size_t buffer_size = static_cast<size_t>(length);
-  if (n + 1 > buffer_size)  // count for trailing '\0'
+  if (n + 1 > length)  // count for trailing '\0'
     n = _TRUNCATE;
   int result = strncpy_s(dest, length, src, n);
   USE(result);
   DCHECK(result == 0 || (n == _TRUNCATE && result == STRUNCATE));
 }
-
 
 #undef _TRUNCATE
 #undef STRUNCATE
@@ -1312,7 +1307,11 @@ class Win32MemoryMappedFile final : public OS::MemoryMappedFile {
 
 // static
 OS::MemoryMappedFile* OS::MemoryMappedFile::open(const char* name,
-                                                 FileMode mode) {
+                                                 FileMode mode,
+                                                 std::optional<void*> hint) {
+  // The mapping address cannot be chosen here: MapViewOfFile does not take a
+  // base address.
+  USE(hint);
   // Open a physical file.
   DWORD access = GENERIC_READ;
   if (mode == FileMode::kReadWrite) {
@@ -1746,6 +1745,7 @@ static const HANDLE kNoThread = INVALID_HANDLE_VALUE;
 // object. It is important that this function has __stdcall calling
 // convention.
 static unsigned int __stdcall ThreadEntry(void* arg) {
+  Stack::SetCurrentThreadStackStart();
   Thread* thread = reinterpret_cast<Thread*>(arg);
   thread->NotifyStartedAndDispatch();
   return 0;
@@ -1756,7 +1756,7 @@ class Thread::PlatformData {
  public:
   explicit PlatformData(HANDLE thread) : thread_(thread) {}
   HANDLE thread_;
-  unsigned thread_id_;
+  unsigned thread_id_ = 0;
 };
 
 
@@ -1789,12 +1789,15 @@ Thread::~Thread() {
 bool Thread::Start() {
   uintptr_t result = _beginthreadex(nullptr, static_cast<unsigned>(stack_size_),
                                     ThreadEntry, this, 0, &data_->thread_id_);
-  data_->thread_ = reinterpret_cast<HANDLE>(result);
+  if (result != 0) {
+    data_->thread_ = reinterpret_cast<HANDLE>(result);
+  }
   return result != 0;
 }
 
 // Wait for thread to terminate.
 void Thread::Join() {
+  DCHECK_NE(data_->thread_, kNoThread);
   if (data_->thread_id_ != GetCurrentThreadId()) {
     WaitForSingleObject(data_->thread_, INFINITE);
   }
@@ -1865,43 +1868,37 @@ std::optional<OS::MemoryRange> OS::GetFirstFreeMemoryRangeWithin(
 }
 
 // static
-Stack::StackSlot Stack::ObtainCurrentThreadStackStart() {
-#if defined(V8_TARGET_ARCH_X64)
-  return reinterpret_cast<void*>(
-      reinterpret_cast<NT_TIB64*>(NtCurrentTeb())->StackBase);
-#elif defined(V8_TARGET_ARCH_32_BIT)
-  return reinterpret_cast<void*>(
-      reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
-#elif defined(V8_TARGET_ARCH_ARM64)
-  // Windows 8 and later, see
-  // https://docs.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentthreadstacklimits
-  ULONG_PTR lowLimit, highLimit;
-  ::GetCurrentThreadStackLimits(&lowLimit, &highLimit);
-  return reinterpret_cast<void*>(highLimit);
-#else
-#error Unsupported ObtainCurrentThreadStackStart.
-#endif
-}
-
-// static
 Stack::StackSlot Stack::GetCommittedStackLimit() {
-#if defined(V8_TARGET_ARCH_X64)
+#if defined(V8_TARGET_ARCH_X64) || defined(V8_TARGET_ARCH_ARM64)
   return reinterpret_cast<void*>(
       reinterpret_cast<NT_TIB64*>(NtCurrentTeb())->StackLimit);
 #elif defined(V8_TARGET_ARCH_32_BIT)
   return reinterpret_cast<void*>(
       reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackLimit);
-#elif defined(V8_TARGET_ARCH_ARM64)
-  ULONG_PTR lowLimit, highLimit;
-  ::GetCurrentThreadStackLimits(&lowLimit, &highLimit);
-  return reinterpret_cast<void*>(lowLimit);
 #else
 #error Unsupported GetCommittedStackLimit.
 #endif
 }
 
 // static
-Stack::StackSlot Stack::ObtainCurrentThreadStackReservedLimit() {
+Stack::StackBounds Stack::ObtainCurrentThreadStackBounds() {
+  void* start;
+#if defined(V8_TARGET_ARCH_X64)
+  start = reinterpret_cast<void*>(
+      reinterpret_cast<NT_TIB64*>(NtCurrentTeb())->StackBase);
+#elif defined(V8_TARGET_ARCH_32_BIT)
+  start = reinterpret_cast<void*>(
+      reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+#elif defined(V8_TARGET_ARCH_ARM64)
+  // Windows 8 and later, see
+  // https://docs.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentthreadstacklimits
+  ULONG_PTR lowLimit, highLimit;
+  ::GetCurrentThreadStackLimits(&lowLimit, &highLimit);
+  start = reinterpret_cast<void*>(highLimit);
+#else
+#error Unsupported ObtainCurrentThreadStackBounds.
+#endif
+
   // On Windows, "StackLimit" (see function above) is the limit of the stack
   // pages committed so far and grows dynamically. The absolute limit of the
   // reserved stack memory is called "DeallocationStack". It does not have an
@@ -1915,8 +1912,9 @@ Stack::StackSlot Stack::ObtainCurrentThreadStackReservedLimit() {
 #else
   constexpr unsigned kDeallocationStackOffset = 0xe0c;
 #endif
-  return *reinterpret_cast<void**>(reinterpret_cast<char*>(NtCurrentTeb()) +
-                                   kDeallocationStackOffset);
+  void* reserved_limit = *reinterpret_cast<void**>(
+      reinterpret_cast<char*>(NtCurrentTeb()) + kDeallocationStackOffset);
+  return {start, reserved_limit};
 }
 
 // static

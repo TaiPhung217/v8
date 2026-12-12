@@ -38,6 +38,7 @@
 #include "src/objects/map-word-inl.h"
 #include "src/objects/object-predicates-inl.h"
 #include "src/objects/slots-inl.h"
+#include "src/objects/string.h"
 #include "src/objects/templates.h"
 #include "src/objects/visitors-inl.h"
 #include "src/roots/static-roots.h"
@@ -55,7 +56,6 @@ Tagged<T> ForwardingAddress(Tagged<T> heap_obj) {
   if (map_word.IsForwardingAddress()) {
     return Cast<T>(map_word.ToForwardingAddress(heap_obj));
   } else if (Heap::InFromPage(heap_obj)) {
-    DCHECK(!v8_flags.minor_ms);
     return Tagged<T>();
   } else {
     return heap_obj;
@@ -65,7 +65,7 @@ Tagged<T> ForwardingAddress(Tagged<T> heap_obj) {
 Isolate* Heap::isolate() const { return Isolate::FromHeap(this); }
 
 bool Heap::IsMainThread() const {
-  return isolate()->thread_id() == ThreadId::Current();
+  return isolate()->thread_id() == base::ThreadId::Current();
 }
 
 uint64_t Heap::external_memory() const {
@@ -74,10 +74,12 @@ uint64_t Heap::external_memory() const {
 
 RootsTable& Heap::roots_table() { return isolate()->roots_table(); }
 
-#define ROOT_ACCESSOR(Type, name, CamelName)                     \
-  Tagged<Type> Heap::name() {                                    \
-    return TrustedCast<Type>(                                    \
-        Tagged<Object>(roots_table()[RootIndex::k##CamelName])); \
+#define ROOT_ACCESSOR(Type, name, CamelName)                    \
+  Tagged<Type> Heap::name() {                                   \
+    Tagged<Object> obj =                                        \
+        Tagged<Object>(roots_table()[RootIndex::k##CamelName]); \
+    DCHECK_WITH_SANDBOX_ACCESS(NullOrIs<Type>(obj));            \
+    return UncheckedCast<Type>(obj);                            \
   }
 
 MUTABLE_ROOT_LIST(ROOT_ACCESSOR)
@@ -140,6 +142,13 @@ void Heap::SetFunctionsMarkedForManualOptimization(Tagged<Object> hash_table) {
       hash_table.ptr();
 }
 
+void Heap::SetFunctionsMarkedForDisabledEagerInlining(
+    Tagged<Object> hash_table) {
+  DCHECK(IsObjectHashTable(hash_table) || IsUndefined(hash_table));
+  roots_table()[RootIndex::kFunctionsMarkedForDisabledEagerInlining] =
+      hash_table.ptr();
+}
+
 void Heap::SetSmiStringCache(Tagged<SmiStringCache> cache) {
   set_smi_string_cache(cache);
 }
@@ -167,7 +176,8 @@ void Heap::SetWasmCanonicalRtts(Tagged<WeakFixedArray> rtts) {
 void Heap::SetWasmSharedCanonicalRtts(Tagged<WeakFixedArray> rtts) {
   set_wasm_shared_canonical_rtts(rtts);
 }
-void Heap::SetJSToWasmWrappers(Tagged<WeakFixedArray> js_to_wasm_wrappers) {
+void Heap::SetJSToWasmWrappers(
+    Tagged<ProtectedWeakFixedArray> js_to_wasm_wrappers) {
   set_js_to_wasm_wrappers(js_to_wasm_wrappers);
 }
 #endif  // V8_ENABLE_WEBASSEMBLY
@@ -222,22 +232,13 @@ void Heap::RegisterExternalString(Tagged<String> string) {
   external_string_table_.AddString(string);
 }
 
-void Heap::FinalizeExternalString(Tagged<String> string) {
-  DCHECK(IsExternalString(string));
-  Tagged<ExternalString> ext_string = Cast<ExternalString>(string);
-  ext_string->DisposeResource(isolate());
-}
-
 Address Heap::NewSpaceTop() {
-  return new_space_ || v8_flags.sticky_mark_bits
-             ? allocator()->new_space_allocator()->top()
-             : kNullAddress;
+  return new_space_ ? allocator()->new_space_allocator()->top() : kNullAddress;
 }
 
 Address Heap::NewSpaceLimit() {
-  return new_space_ || v8_flags.sticky_mark_bits
-             ? allocator()->new_space_allocator()->limit()
-             : kNullAddress;
+  return new_space_ ? allocator()->new_space_allocator()->limit()
+                    : kNullAddress;
 }
 
 // static
@@ -275,8 +276,7 @@ bool Heap::InToPage(Tagged<HeapObject> heap_object) {
 }
 
 bool Heap::InOldSpace(Tagged<Object> object) {
-  return old_space_->Contains(object) &&
-         (!v8_flags.sticky_mark_bits || !HeapLayout::InYoungGeneration(object));
+  return old_space_->Contains(object);
 }
 
 // static
@@ -294,9 +294,9 @@ Heap* Heap::FromWritableHeapObject(Tagged<HeapObject> obj) {
   return heap;
 }
 
-void Heap::CopyBlock(Address dst, Address src, size_t byte_size) {
-  DCHECK(IsAligned(byte_size, kTaggedSize));
-  CopyTagged(dst, src, byte_size / kTaggedSize);
+void Heap::CopyBlock(Address dst, Address src, SafeHeapObjectSize byte_size) {
+  DCHECK(IsAligned(byte_size.value(), kTaggedSize));
+  CopyTagged(dst, src, byte_size.value() / kTaggedSize);
 }
 
 bool Heap::IsPendingAllocationInternal(Tagged<HeapObject> object) {
@@ -312,7 +312,7 @@ bool Heap::IsPendingAllocation(Tagged<HeapObject> object) {
   bool result = IsPendingAllocationInternal(object);
   if (v8_flags.trace_pending_allocations && result) {
     StdoutStream{} << "Pending allocation: " << std::hex << "0x" << object.ptr()
-                   << "\n";
+                   << std::dec << "\n";
   }
   return result;
 }
@@ -336,7 +336,7 @@ void Heap::ExternalStringTable::AddString(Tagged<String> string) {
   DCHECK(!HeapLayout::InYoungGeneration(string));
 
   old_strings_.push_back(string);
-  bytes_ += string->length();
+  bytes_ += Cast<ExternalString>(string)->ExternalPayloadSize();
 }
 
 Tagged<Boolean> Heap::ToBoolean(bool condition) {
@@ -369,19 +369,6 @@ AlwaysAllocateScope::~AlwaysAllocateScope() {
 
 AlwaysAllocateScopeForTesting::AlwaysAllocateScopeForTesting(Heap* heap)
     : scope_(heap) {}
-
-PagedNewSpace* Heap::paged_new_space() const {
-  return PagedNewSpace::From(new_space());
-}
-
-SemiSpaceNewSpace* Heap::semi_space_new_space() const {
-  return SemiSpaceNewSpace::From(new_space());
-}
-
-StickySpace* Heap::sticky_space() const {
-  DCHECK(v8_flags.sticky_mark_bits);
-  return StickySpace::From(old_space());
-}
 
 IgnoreLocalGCRequests::IgnoreLocalGCRequests(Heap* heap) : heap_(heap) {
   heap_->ignore_local_gc_requests_depth_++;

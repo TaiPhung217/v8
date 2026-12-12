@@ -32,108 +32,24 @@ class LoopMergePointInterpreterFrameState;
 class MergePointInterpreterFrameState;
 struct LoopEffects;
 
-// Bundles a static ScopeInfoRef with the distance (in Context::previous() hops)
-// from this scope to MaglevCompilationInfo::specialization_context().
-// - If specialization_context_distance() has a value, walking outward that many
-//   steps reaches the specialization context.
-// - If specialization_context_distance() is std::nullopt (stored compactly as
-//   kNoDistance to keep sizeof(ContextScopeInfo) == 16), either there is no
-//   specialization context, this scope is inside an inlined compilation unit,
-//   or we have walked outward past the specialization context.
-class ContextScopeInfo {
- public:
-  ContextScopeInfo() = default;
-  ContextScopeInfo(std::nullopt_t) {}  // NOLINT(runtime/explicit)
-  ContextScopeInfo(compiler::OptionalScopeInfoRef scope_info,
-                   std::optional<size_t> specialization_context_distance =
-                       std::nullopt)  // NOLINT(runtime/explicit)
-      : scope_info_(scope_info),
-        specialization_context_distance_(
-            scope_info.has_value()
-                ? specialization_context_distance.value_or(kNoDistance)
-                : kNoDistance) {}
-
-  bool has_value() const { return scope_info_.has_value(); }
-  compiler::ScopeInfoRef value() const { return scope_info_.value(); }
-  operator compiler::ScopeInfoRef() const { return value(); }
-  compiler::OptionalScopeInfoRef scope_info() const { return scope_info_; }
-
-  bool HasOuterScopeInfo() const { return scope_info_->HasOuterScopeInfo(); }
-  bool HasContextExtensionSlot() const {
-    return scope_info_->HasContextExtensionSlot();
-  }
-  ScopeType scope_type() const { return scope_info_->scope_type(); }
-
-  std::optional<size_t> specialization_context_distance() const {
-    if (!has_value() || specialization_context_distance_ == kNoDistance) {
-      return std::nullopt;
-    }
-    return specialization_context_distance_;
-  }
-
-  V8_NODISCARD ContextScopeInfo Push(compiler::ScopeInfoRef inner_scope) const {
-    std::optional<size_t> inner_dist;
-    if (specialization_context_distance_ != kNoDistance) {
-      inner_dist = specialization_context_distance_ + 1;
-    }
-    return ContextScopeInfo(inner_scope, inner_dist);
-  }
-
-  V8_NODISCARD ContextScopeInfo
-  OuterScopeInfo(compiler::JSHeapBroker* broker) const {
-    DCHECK(has_value());
-    DCHECK(HasOuterScopeInfo());
-    std::optional<size_t> outer_dist;
-    if (specialization_context_distance_ != kNoDistance &&
-        specialization_context_distance_ > 0) {
-      outer_dist = specialization_context_distance_ - 1;
-    }
-    return ContextScopeInfo(scope_info_->OuterScopeInfo(broker), outer_dist);
-  }
-
-  bool operator==(const ContextScopeInfo& other) const {
-    DCHECK_IMPLIES(scope_info_.equals(other.scope_info_),
-                   specialization_context_distance_ ==
-                       other.specialization_context_distance_);
-    return scope_info_.equals(other.scope_info_);
-  }
-
-  friend std::ostream& operator<<(std::ostream& os,
-                                  const ContextScopeInfo& info) {
-    if (info.has_value()) {
-      return os << info.value();
-    }
-    return os << "<empty>";
-  }
-
- private:
-  static constexpr size_t kNoDistance = std::numeric_limits<size_t>::max();
-
-  compiler::OptionalScopeInfoRef scope_info_;
-  size_t specialization_context_distance_ = kNoDistance;
-};
-
 class InterpreterFrameState {
  public:
   InterpreterFrameState(const MaglevCompilationUnit& info,
-                        KnownNodeAspects* known_node_aspects)
-      : frame_(info), known_node_aspects_(known_node_aspects) {
+                        KnownNodeAspects::Ptr known_node_aspects)
+      : frame_(info), known_node_aspects_(std::move(known_node_aspects)) {
     frame_[interpreter::Register::virtual_accumulator()] = nullptr;
   }
 
-  explicit InterpreterFrameState(const MaglevCompilationUnit& info)
-      : InterpreterFrameState(
-            info, info.zone()->New<KnownNodeAspects>(info.zone())) {}
-
   void CopyFrom(const MaglevCompilationUnit& info,
                 MergePointInterpreterFrameState& state,
-                bool preserve_known_node_aspects = false, Zone* zone = nullptr);
+                bool preserve_known_node_aspects = false);
 
   void set_accumulator(ValueNode* value) {
     // Conversions should be stored in known_node_aspects/NodeInfo.
     frame_[interpreter::Register::virtual_accumulator()] = value->Unwrap();
   }
   ValueNode* accumulator() const {
+    DCHECK_NOT_NULL(frame_[interpreter::Register::virtual_accumulator()]);
     DCHECK(
         !frame_[interpreter::Register::virtual_accumulator()]->is_conversion());
     return frame_[interpreter::Register::virtual_accumulator()];
@@ -154,35 +70,30 @@ class InterpreterFrameState {
                        reg == interpreter::Register::function_closure() ||
                        reg == interpreter::Register::virtual_accumulator() ||
                        reg.ToParameterIndex() >= 0);
+    DCHECK_NOT_NULL(frame_[reg]);
     DCHECK(!frame_[reg]->is_conversion());
     return frame_[reg];
   }
 
   const RegisterFrameArray<ValueNode*>& frame() const { return frame_; }
 
-  KnownNodeAspects* known_node_aspects() { return known_node_aspects_; }
+  KnownNodeAspects* known_node_aspects() { return known_node_aspects_.get(); }
   const KnownNodeAspects* known_node_aspects() const {
-    return known_node_aspects_;
+    return known_node_aspects_.get();
   }
 
-  void set_known_node_aspects(KnownNodeAspects* known_node_aspects) {
+  void set_known_node_aspects(KnownNodeAspects::Ptr known_node_aspects) {
     DCHECK_NOT_NULL(known_node_aspects);
-    known_node_aspects_ = known_node_aspects;
+    known_node_aspects_ = std::move(known_node_aspects);
   }
 
-  void clear_known_node_aspects() { known_node_aspects_ = nullptr; }
-
-  void add_object(VirtualObject* vobject) {
-    known_node_aspects_->virtual_objects().Add(vobject);
-  }
-  const VirtualObjectList& virtual_objects() const {
-    DCHECK_NOT_NULL(known_node_aspects_);
-    return known_node_aspects_->virtual_objects();
+  KnownNodeAspects::Ptr TakeKnownNodeAspects() {
+    return std::move(known_node_aspects_);
   }
 
  private:
   RegisterFrameArray<ValueNode*> frame_;
-  KnownNodeAspects* known_node_aspects_;
+  KnownNodeAspects::Ptr known_node_aspects_;
 };
 
 class CompactInterpreterFrameState {
@@ -347,7 +258,7 @@ class MergePointRegisterState {
   template <typename Function>
   void ForEachGeneralRegister(Function&& f) {
     RegisterState* current_value = &values_[0];
-    for (Register reg : MaglevAssembler::GetAllocatableRegisters()) {
+    for (Register reg : AllocatableRegisters<Register>::kRegisters) {
       f(reg, *current_value);
       ++current_value;
     }
@@ -357,7 +268,7 @@ class MergePointRegisterState {
   void ForEachDoubleRegister(Function&& f) {
     RegisterState* current_value = &double_values_[0];
     for (DoubleRegister reg :
-         MaglevAssembler::GetAllocatableDoubleRegisters()) {
+         AllocatableRegisters<DoubleRegister>::kRegisters) {
       f(reg, *current_value);
       ++current_value;
     }
@@ -442,11 +353,7 @@ class MergePointInterpreterFrameState {
     DCHECK_LE(predecessors_so_far_, predecessor_count_);
   }
 
-  void clear_is_loop() {
-    bitfield_ =
-        kBasicBlockTypeBits::update(bitfield_, BasicBlockType::kDefault);
-    bitfield_ = kIsResumableLoopBit::update(bitfield_, false);
-  }
+  inline void clear_is_loop();
 
   // Merges a dead loop framestate (e.g. one where the block containing the
   // JumpLoop has been early terminated with a deopt).
@@ -468,27 +375,37 @@ class MergePointInterpreterFrameState {
     clear_is_loop();
   }
 
-  void RemovePredecessorAt(int predecessor_id);
+  V8_EXPORT_PRIVATE void RemovePredecessorAt(int predecessor_id);
 
   // Returns and clears the known node aspects on this state. Expects to only
   // ever be called once, when starting a basic block with this state.
-  KnownNodeAspects* TakeKnownNodeAspects() {
+  KnownNodeAspects::Ptr TakeKnownNodeAspects() {
     DCHECK_NOT_NULL(known_node_aspects_);
-    return std::exchange(known_node_aspects_, nullptr);
+    return std::move(known_node_aspects_);
   }
 
-  KnownNodeAspects* CloneKnownNodeAspects(Zone* zone) {
-    return known_node_aspects_->Clone(zone);
+  KnownNodeAspects::Ptr CloneKnownNodeAspects() {
+    return known_node_aspects_->Clone();
   }
 
-  void ClearKnownNodeAspects() { known_node_aspects_ = nullptr; }
+  void ClearKnownNodeAspects() { known_node_aspects_.reset(); }
 
   void MergeNodeAspects(Zone* zone,
                         const KnownNodeAspects& known_node_aspects) {
     if (!known_node_aspects_) {
-      known_node_aspects_ = known_node_aspects.Clone(zone);
+      known_node_aspects_ = known_node_aspects.Clone();
     } else {
       known_node_aspects_->Merge(known_node_aspects, zone);
+    }
+  }
+
+  void MergeNodeAspects(Zone* zone, KnownNodeAspects::Ptr known_node_aspects) {
+    DCHECK_NOT_NULL(known_node_aspects);
+    if (!known_node_aspects_) {
+      known_node_aspects_ = std::move(known_node_aspects);
+    } else {
+      DCHECK_NE(known_node_aspects.get(), known_node_aspects_.get());
+      known_node_aspects_->Merge(*known_node_aspects, zone);
     }
   }
 
@@ -534,9 +451,6 @@ class MergePointInterpreterFrameState {
     predecessors_[i] = val;
   }
 
-  void PrintVirtualObjects(const MaglevCompilationInfo* info,
-                           VirtualObjectList from_ifs);
-
   bool is_loop() const {
     return basic_block_type() == BasicBlockType::kLoopHeader;
   }
@@ -550,8 +464,6 @@ class MergePointInterpreterFrameState {
     return basic_block_type() == BasicBlockType::kExceptionHandlerStart ||
            basic_block_type() == BasicBlockType::kUnusedExceptionHandlerStart;
   }
-
-  bool is_inline() const { return kIsInline::decode(bitfield_); }
 
   bool is_unmerged_loop() const {
     // If this is a loop and not all predecessors are set, then the loop isn't
@@ -594,7 +506,6 @@ class MergePointInterpreterFrameState {
   using kBasicBlockTypeBits = base::BitField<BasicBlockType, 0, 2>;
   using kIsResumableLoopBit = kBasicBlockTypeBits::Next<bool, 1>;
   using kIsLoopWithPeeledIterationBit = kIsResumableLoopBit::Next<bool, 1>;
-  using kIsInline = kIsLoopWithPeeledIterationBit::Next<bool, 1>;
 
   // For each non-Phi value in the frame state, store its alternative
   // representations to avoid re-converting on Phi creation.
@@ -648,20 +559,7 @@ class MergePointInterpreterFrameState {
                         Alternatives::List* per_predecessor_alternatives,
                         bool optimistic_loop_phis = false);
 
-  void ReducePhiPredecessorCount(unsigned num);
-
-  void MergeVirtualObjects(Graph* graph, bool is_tracing,
-                           const MaglevCompilationUnit& compilation_unit,
-                           const KnownNodeAspects& unmerged_aspects);
-
-  void MergeVirtualObject(Graph* graph, bool is_tracing,
-                          const VirtualObjectList unmerged_vos,
-                          const KnownNodeAspects& unmerged_aspects,
-                          VirtualObject* merged, VirtualObject* unmerged);
-
-  std::optional<ValueNode*> MergeVirtualObjectValue(
-      Graph* graph, const KnownNodeAspects& unmerged_aspects, ValueNode* merged,
-      ValueNode* unmerged);
+  V8_EXPORT_PRIVATE void ReducePhiPredecessorCount(unsigned num);
 
   ValueNode* NewLoopPhi(Zone* zone, interpreter::Register reg);
 
@@ -687,7 +585,7 @@ class MergePointInterpreterFrameState {
   Phi::List phis_;
   CompactInterpreterFrameState frame_state_;
 
-  KnownNodeAspects* known_node_aspects_ = nullptr;
+  KnownNodeAspects::Ptr known_node_aspects_ = nullptr;
   ContextScopeInfo context_scope_info_;
 
   union {
@@ -716,26 +614,36 @@ class LoopMergePointInterpreterFrameState final
   void MergeLoop(Graph* graph, bool is_tracing,
                  MaglevCompilationUnit& compilation_unit,
                  InterpreterFrameState& loop_end_state,
-                 BasicBlock* loop_end_block, DeoptFrame* backedge_deopt_frame);
+                 BasicBlock* loop_end_block);
   // Merges a frame-state that might not be mergable, in which case we need to
   // re-compile the loop again. Calls FinishBlock only if the merge succeeded.
   bool TryMergeLoop(compiler::JSHeapBroker* broker, Graph* graph,
                     bool is_tracing, MaglevCompilationUnit& compilation_unit,
                     InterpreterFrameState& loop_end_state,
-                    const std::function<BasicBlock*()>& FinishBlock,
-                    DeoptFrame* backedge_deopt_frame);
+                    const std::function<BasicBlock*()>& FinishBlock);
 
   void set_loop_effects(LoopEffects* loop_effects) {
+    DCHECK_NULL(loop_effects_);
     loop_effects_ = loop_effects;
   }
   const LoopEffects* loop_effects() const { return loop_effects_; }
 
-  DeoptFrame* backedge_deopt_frame() const { return backedge_deopt_frame_; }
+  void InitializeLoopEffectEpoch(const KnownNodeAspects& aspects) {
+    loop_header_effect_epoch_ = aspects.effect_epoch_;
+  }
+  bool loop_has_effects() const {
+    return loop_header_effect_epoch_ ==
+               KnownNodeAspects::kEffectEpochOverflow ||
+           loop_header_effect_epoch_ !=
+               backedge_known_node_aspects()->effect_epoch_;
+  }
 
   KnownNodeAspects* backedge_known_node_aspects() const {
     DCHECK_NOT_NULL(backedge_known_node_aspects_);
-    return backedge_known_node_aspects_;
+    return backedge_known_node_aspects_.get();
   }
+
+  void ClearBackedgeKnownNodeAspects() { backedge_known_node_aspects_.reset(); }
 
  private:
   template <typename T, typename... Args>
@@ -752,10 +660,8 @@ class LoopMergePointInterpreterFrameState final
 
   const LoopEffects* loop_effects_ = nullptr;
   // The KNA from the backedge (end of the loop).
-  KnownNodeAspects* backedge_known_node_aspects_ = nullptr;
-  // The deopt frame for the backedge, in case we want to insert a deopting
-  // conversion during phi untagging. It is set when visiting the JumpLoop.
-  DeoptFrame* backedge_deopt_frame_ = nullptr;
+  KnownNodeAspects::Ptr backedge_known_node_aspects_ = nullptr;
+  uint32_t loop_header_effect_epoch_ = KnownNodeAspects::kEffectEpochOverflow;
 };
 
 inline LoopMergePointInterpreterFrameState*
@@ -768,6 +674,15 @@ inline const LoopMergePointInterpreterFrameState*
 MergePointInterpreterFrameState::AsLoopHeader() const {
   DCHECK(is_loop());
   return static_cast<const LoopMergePointInterpreterFrameState*>(this);
+}
+
+inline void MergePointInterpreterFrameState::clear_is_loop() {
+  if (is_loop()) {
+    AsLoopHeader()->ClearBackedgeKnownNodeAspects();
+    ClearKnownNodeAspects();
+  }
+  bitfield_ = kBasicBlockTypeBits::update(bitfield_, BasicBlockType::kDefault);
+  bitfield_ = kIsResumableLoopBit::update(bitfield_, false);
 }
 
 #if V8_HOST_ARCH_64_BIT
@@ -784,7 +699,6 @@ struct LoopEffects {
         loop_header(loop_header),
 #endif
         context_slot_written(zone),
-        objects_written(zone),
         keys_cleared(zone),
         allocations(zone) {
   }
@@ -792,16 +706,15 @@ struct LoopEffects {
   int loop_header;
 #endif
   ZoneSet<KnownNodeAspects::LoadedContextSlotsKey> context_slot_written;
-  ZoneSet<ValueNode*> objects_written;
   ZoneSet<PropertyKey> keys_cleared;
-  ZoneSet<InlinedAllocation*> allocations;
+  ZoneSet<Allocation*> allocations;
   bool unstable_aspects_cleared = false;
   bool elements_kind_transitioned = false;
   bool may_have_aliasing_contexts = false;
   bool WritesContextSlotOffset(int offset) const {
     return std::any_of(
         context_slot_written.begin(), context_slot_written.end(),
-        [offset](const auto& key) { return std::get<int>(key) == offset; });
+        [offset](const auto& key) { return key.offset == offset; });
   }
   void Merge(const LoopEffects* other) {
     if (!unstable_aspects_cleared) {
@@ -815,8 +728,6 @@ struct LoopEffects {
     }
     context_slot_written.insert(other->context_slot_written.begin(),
                                 other->context_slot_written.end());
-    objects_written.insert(other->objects_written.begin(),
-                           other->objects_written.end());
     keys_cleared.insert(other->keys_cleared.begin(), other->keys_cleared.end());
     allocations.insert(other->allocations.begin(), other->allocations.end());
   }

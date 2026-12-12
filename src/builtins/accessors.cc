@@ -31,8 +31,7 @@ namespace internal {
 
 DirectHandle<AccessorInfo> Accessors::MakeAccessor(
     Isolate* isolate, DirectHandle<Name> name_for_cpu_profiler,
-    AccessorNameGetterCallback getter,
-    AccessorNameBooleanSetterCallback setter) {
+    AccessorNameGetterCallback getter, AccessorNameSetterCallback setter) {
   Factory* factory = isolate->factory();
   name_for_cpu_profiler = factory->InternalizeName(name_for_cpu_profiler);
   DirectHandle<AccessorInfo> info = factory->NewAccessorInfo();
@@ -209,10 +208,8 @@ void Accessors::ArrayLengthSetter(
   }
 
   if (JSArray::SetLength(isolate, array, length).IsNothing()) {
-    // TODO(victorgomes): AccessorNameBooleanSetterCallback does not handle
-    // exceptions.
-    FATAL("Fatal JavaScript invalid array length %u", length);
-    UNREACHABLE();
+    DCHECK(isolate->has_exception());
+    return;
   }
 
   uint32_t actual_new_len = 0;
@@ -426,17 +423,6 @@ Handle<JSObject> ArgumentsFromDeoptInfo(JavaScriptFrame* frame,
   return arguments;
 }
 
-int FindFunctionInFrame(JavaScriptFrame* frame,
-                        DirectHandle<JSFunction> function) {
-  FrameSummaries summaries = frame->Summarize();
-  for (int i = summaries.size(); i != 0; i--) {
-    if (*summaries.frames[i - 1].AsJavaScript().function() == *function) {
-      return static_cast<int>(i) - 1;
-    }
-  }
-  return -1;
-}
-
 Handle<JSObject> GetFrameArguments(Isolate* isolate,
                                    JavaScriptStackFrameIterator* it,
                                    int function_index) {
@@ -459,7 +445,7 @@ Handle<JSObject> GetFrameArguments(Isolate* isolate,
   DirectHandle<FixedArray> array = isolate->factory()->NewFixedArray(length);
 
   // Copy the parameters to the arguments object.
-  DCHECK_EQ(array->ulength().value(), length);
+  DCHECK_EQ(array->length().value(), length);
   for (uint32_t i = 0; i < length; i++) {
     Tagged<Object> value = frame->GetParameter(i);
     if (IsTheHole(value)) {
@@ -480,8 +466,8 @@ Handle<JSObject> GetFrameArguments(Isolate* isolate,
         ArgumentsFromDeoptInfo(frame, function_index);
     DirectHandle<FixedArray> elements_from_deopt_info(
         Cast<FixedArray>(arguments_from_deopt_info->elements()), isolate);
-    uint32_t common_length =
-        std::min(length, elements_from_deopt_info->ulength().value());
+    const uint32_t common_length =
+        std::min(length, elements_from_deopt_info->length().value());
     for (uint32_t i = 0; i < common_length; i++) {
       array->set(i, elements_from_deopt_info->get(i));
     }
@@ -506,54 +492,43 @@ Handle<JSObject> Accessors::FunctionGetArguments(JavaScriptFrame* frame,
   UNREACHABLE();  // Requested frame not found.
 }
 
-// static
-DirectHandle<Object> Accessors::GetLegacyFunctionArguments(
-    Isolate* isolate, DirectHandle<JSFunction> function) {
-  DirectHandle<Object> result = isolate->factory()->null_value();
-  if (!function->shared()->native()) {
-    // Find the top invocation of the function by traversing frames.
-    for (JavaScriptStackFrameIterator it(isolate); !it.done(); it.Advance()) {
-      JavaScriptFrame* frame = it.frame();
-      int function_index = FindFunctionInFrame(frame, function);
-      if (function_index >= 0) {
-        result = GetFrameArguments(isolate, &it, function_index);
-        break;
-      }
-    }
-  }
-  return result;
-}
-
-#ifdef V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
-
-void Accessors::FunctionArgumentsGetter(
-    v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  i::Isolate* isolate = reinterpret_cast<i::Isolate*>(info.GetIsolate());
-  RCS_SCOPE(isolate, RuntimeCallCounterId::kFunctionArgumentsGetter);
-  isolate->CountUsage(v8::Isolate::kFunctionPrototypeArguments);
-  HandleScope scope(isolate);
-  auto function = Cast<JSFunction>(Utils::OpenDirectHandle(*info.Holder()));
-  DirectHandle<Object> result = GetLegacyFunctionArguments(isolate, function);
-  info.GetReturnValue().Set(Utils::ToLocal(result));
-}
-
-DirectHandle<AccessorInfo> Accessors::MakeFunctionArgumentsInfo(
-    Isolate* isolate) {
-  return MakeAccessor(isolate, isolate->factory()->arguments_string(),
-                      &FunctionArgumentsGetter, nullptr);
-}
-
-#endif  // V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
-
-//
-// Accessors::FunctionCaller
-//
-
 static inline bool AllowAccessToFunction(Tagged<Context> current_context,
                                          Tagged<JSFunction> function) {
   return current_context->native_context()->HasSameSecurityTokenAs(
       function->context()->native_context());
 }
+
+// static
+DirectHandle<Object> Accessors::GetLegacyFunctionArguments(
+    Isolate* isolate, DirectHandle<JSFunction> function) {
+  DirectHandle<Object> null_value = isolate->factory()->null_value();
+  // Don't return arguments from another security context.
+  if (!AllowAccessToFunction(isolate->context(), *function)) return null_value;
+  if (!function->shared()->native()) {
+    // Find the top invocation of the function by traversing frames.
+    for (JavaScriptStackFrameIterator it(isolate); !it.done(); it.Advance()) {
+      JavaScriptFrame* frame = it.frame();
+      FrameSummaries summaries = frame->Summarize();
+      for (int i = summaries.size() - 1; i >= 0; i--) {
+        if (!summaries.frames[i].IsJavaScript()) continue;
+        DirectHandle<JSFunction> frame_function =
+            summaries.frames[i].AsJavaScript().function();
+        // Don't cross origins boundary we are not allowed to access.
+        if (!AllowAccessToFunction(isolate->context(), *frame_function)) {
+          return null_value;
+        }
+        if (*frame_function == *function) {
+          return GetFrameArguments(isolate, &it, summaries.GetJSFrameIndex(i));
+        }
+      }
+    }
+  }
+  return null_value;
+}
+
+//
+// Accessors::FunctionCaller
+//
 
 class FrameFunctionIterator {
  public:
@@ -590,14 +565,15 @@ class FrameFunctionIterator {
   // the value to JavaScript. Make sure to store the materialized value and
   // trigger a deoptimization of the underlying frame.
   DirectHandle<JSFunction> MaterializeFunction() {
-    if (inlined_frame_index_ == 0) return function_;
+    int jsframe_index = summaries_.GetJSFrameIndex(inlined_frame_index_);
+    if (jsframe_index == 0) return function_;
 
     JavaScriptFrame* frame = frame_iterator_.frame();
     TranslatedState translated_values(frame);
     translated_values.Prepare(frame->fp());
 
     TranslatedFrame* translated_frame =
-        translated_values.GetFrameFromJSFrameIndex(inlined_frame_index_);
+        translated_values.GetFrameFromJSFrameIndex(jsframe_index);
     TranslatedFrame::iterator iter = translated_frame->begin();
 
     // First value is the function.
@@ -624,10 +600,13 @@ class FrameFunctionIterator {
       }
 
       --inlined_frame_index_;
+      if (!summaries_.frames[inlined_frame_index_].IsJavaScript()) continue;
       DirectHandle<JSFunction> next_function =
           summaries_.frames[inlined_frame_index_].AsJavaScript().function();
-      // Skip functions from other origins.
-      if (!AllowAccessToFunction(isolate_->context(), *next_function)) continue;
+      // Don't cross origins boundary we are not allowed to access.
+      if (!AllowAccessToFunction(isolate_->context(), *next_function)) {
+        return {};
+      }
       return next_function;
     }
   }
@@ -686,7 +665,7 @@ MaybeDirectHandle<JSFunction> FindCaller(Isolate* isolate,
   if (is_strict(caller->shared()->language_mode())) {
     return {};
   }
-  // Don't return caller from another security context.
+  // Don't cross origins boundary we are not allowed to access.
   if (!AllowAccessToFunction(isolate->context(), *caller)) {
     return {};
   }
@@ -710,27 +689,6 @@ DirectHandle<Object> Accessors::GetLegacyFunctionCaller(
   }
   return result;
 }
-
-#ifdef V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
-
-void Accessors::FunctionCallerGetter(
-    v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  i::Isolate* isolate = reinterpret_cast<i::Isolate*>(info.GetIsolate());
-  RCS_SCOPE(isolate, RuntimeCallCounterId::kFunctionCallerGetter);
-  isolate->CountUsage(v8::Isolate::kFunctionPrototypeCaller);
-  HandleScope scope(isolate);
-  DirectHandle<JSFunction> function =
-      Cast<JSFunction>(Utils::OpenDirectHandle(*info.Holder()));
-  DirectHandle<Object> result = GetLegacyFunctionCaller(isolate, function);
-  info.GetReturnValue().Set(Utils::ToLocal(result));
-}
-
-DirectHandle<AccessorInfo> Accessors::MakeFunctionCallerInfo(Isolate* isolate) {
-  return MakeAccessor(isolate, isolate->factory()->caller_string(),
-                      &FunctionCallerGetter, nullptr);
-}
-
-#endif  // V8_FUNCTION_ARGUMENTS_CALLER_ARE_OWN_PROPS
 
 //
 // Accessors::BoundFunctionLength
@@ -875,10 +833,20 @@ void Accessors::ValueUnavailableGetter(
       Utils::OpenDirectHandle(*name)));
 }
 
+void Accessors::ValueUnavailableSetter(
+    v8::Local<v8::Name> name, v8::Local<v8::Value> val,
+    const v8::PropertyCallbackInfo<v8::Boolean>& info) {
+  Isolate* isolate = reinterpret_cast<Isolate*>(info.GetIsolate());
+  HandleScope scope(isolate);
+  isolate->Throw(*isolate->factory()->NewReferenceError(
+      MessageTemplate::kAccessedUnavailableVariable,
+      Utils::OpenDirectHandle(*name)));
+}
+
 DirectHandle<AccessorInfo> Accessors::MakeValueUnavailableInfo(
     Isolate* isolate) {
   return MakeAccessor(isolate, isolate->factory()->empty_string(),
-                      &ValueUnavailableGetter, &ReconfigureToDataProperty);
+                      &ValueUnavailableGetter, &ValueUnavailableSetter);
 }
 
 //

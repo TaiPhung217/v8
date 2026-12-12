@@ -9,6 +9,7 @@
 #include <span>
 
 #include "include/cppgc/allocation.h"
+#include "include/cppgc/macros.h"
 #include "include/v8-container.h"
 #include "include/v8-context.h"
 #include "include/v8-cppgc.h"
@@ -47,37 +48,56 @@ String16 consoleContextToString(
          String16::fromInteger(consoleContext.id());
 }
 
+}  // namespace
+
 class ConsoleHelper {
+  CPPGC_STACK_ALLOCATED();
+
  public:
   ConsoleHelper(const v8::debug::ConsoleCallArguments& info,
                 const v8::debug::ConsoleContext& consoleContext,
-                V8InspectorImpl* inspector)
-      : m_info(info),
-        m_consoleContext(consoleContext),
-        m_inspector(inspector) {}
+                V8Console* console)
+      : m_info(info), m_consoleContext(consoleContext), m_console(console) {}
 
   ConsoleHelper(const ConsoleHelper&) = delete;
   ConsoleHelper& operator=(const ConsoleHelper&) = delete;
 
-  v8::Isolate* isolate() const { return m_inspector->isolate(); }
+  v8::Isolate* isolate() const { return m_info.GetIsolate(); }
   v8::Local<v8::Context> context() const {
     return isolate()->GetCurrentContext();
   }
   int contextId() const { return InspectedContext::contextId(context()); }
-  int groupId() const { return m_inspector->contextGroupId(contextId()); }
+  int groupId() const {
+    V8InspectorImpl* inspector = m_console->m_inspector;
+    return inspector ? inspector->contextGroupId(contextId()) : 0;
+  }
 
   std::shared_ptr<InjectedScript> injectedScript(int sessionId) {
-    m_inspectedContext = m_inspector->getContext(groupId(), contextId());
+    int contextGroupId = groupId();
+    if (!contextGroupId) return nullptr;
+    m_inspectedContext =
+        m_console->m_inspector->getContext(contextGroupId, contextId());
     if (!m_inspectedContext) return nullptr;
     return m_inspectedContext->getInjectedScript(sessionId);
   }
 
   V8InspectorSessionImpl* session(int sessionId) {
-    return m_inspector->sessionById(groupId(), sessionId);
+    int contextGroupId = groupId();
+    if (!contextGroupId) return nullptr;
+    return m_console->m_inspector->sessionById(contextGroupId, sessionId);
   }
 
+  // Returns the console message storage for the current context group, or
+  // nullptr if the current context is not (or no longer) associated with any
+  // context group. The latter can happen for example when user JavaScript
+  // (i.e. a `toString()` method on a label argument) causes the embedder to
+  // destroy the current context or the inspector. In that case we must not
+  // create a storage for the (invalid) context group 0, since that would never
+  // be cleaned up.
   V8ConsoleMessageStorage* consoleMessageStorage() {
-    return m_inspector->ensureConsoleMessageStorage(groupId());
+    int contextGroupId = groupId();
+    if (!contextGroupId) return nullptr;
+    return m_console->m_inspector->ensureConsoleMessageStorage(contextGroupId);
   }
 
   void reportCall(ConsoleAPIType type) {
@@ -113,7 +133,9 @@ class ConsoleHelper {
 
   void reportCall(ConsoleAPIType type,
                   std::span<const v8::Local<v8::Value>> arguments) {
-    if (!groupId()) return;
+    int contextGroupId = groupId();
+    if (!contextGroupId) return;
+    V8InspectorImpl* inspector = m_console->m_inspector;
     // Depending on the type of the console message, we capture only parts of
     // the stack trace, or no stack trace at all.
     std::unique_ptr<V8StackTraceImpl> stackTrace;
@@ -122,7 +144,7 @@ class ConsoleHelper {
         // The purpose of `console.trace()` is to output a stack trace to the
         // developer tools console, therefore we should always strive to
         // capture a full stack trace, even before any debugger is attached.
-        stackTrace = m_inspector->debugger()->captureStackTrace(true);
+        stackTrace = inspector->debugger()->captureStackTrace(true);
         break;
 
       case ConsoleAPIType::kTimeEnd:
@@ -135,27 +157,29 @@ class ConsoleHelper {
         // current call depth, which would skew the results.
         //
         // See https://crbug.com/41433391 for more information.
-        stackTrace = V8StackTraceImpl::capture(m_inspector->debugger(), 1);
+        stackTrace = V8StackTraceImpl::capture(inspector->debugger(), 1);
         break;
 
       default:
         // All other APIs get a full stack trace only when the debugger is
         // attached, otherwise record only the top frame.
-        stackTrace = m_inspector->debugger()->captureStackTrace(false);
+        stackTrace = inspector->debugger()->captureStackTrace(false);
         break;
     }
     std::unique_ptr<V8ConsoleMessage> message =
         V8ConsoleMessage::createForConsoleAPI(
-            context(), contextId(), groupId(), m_inspector,
-            m_inspector->client()->currentTimeMS(), type, arguments,
+            context(), contextId(), contextGroupId, inspector,
+            inspector->client()->currentTimeMS(), type, arguments,
             consoleContextToString(isolate(), m_consoleContext),
             std::move(stackTrace));
-    consoleMessageStorage()->addMessage(std::move(message));
+    if (V8ConsoleMessageStorage* storage = consoleMessageStorage()) {
+      storage->addMessage(std::move(message));
+    }
   }
 
   void reportDeprecatedCall(const char* id, const String16& message) {
-    if (!consoleMessageStorage()->shouldReportDeprecationMessage(contextId(),
-                                                                 id)) {
+    V8ConsoleMessageStorage* storage = consoleMessageStorage();
+    if (!storage || !storage->shouldReportDeprecationMessage(contextId(), id)) {
       return;
     }
     auto arguments =
@@ -166,19 +190,19 @@ class ConsoleHelper {
   bool firstArgToBoolean(bool defaultValue) {
     if (m_info.Length() < 1) return defaultValue;
     if (m_info[0]->IsBoolean()) return m_info[0].As<v8::Boolean>()->Value();
-    return m_info[0]->BooleanValue(m_inspector->isolate());
+    return m_info[0]->BooleanValue(isolate());
   }
 
-  v8::Local<v8::String> firstArgToString() {
+  // Returns the first argument converted to a string, or "default" if the
+  // first argument is missing or undefined. Returns an empty MaybeLocal if
+  // the conversion throws an exception or terminates execution.
+  v8::MaybeLocal<v8::String> firstArgToString() {
     if (V8_LIKELY(m_info.Length() > 0)) {
       v8::Local<v8::Value> arg = m_info[0];
       if (V8_LIKELY(arg->IsString())) {
         return arg.As<v8::String>();
       }
-      v8::Local<v8::String> label;
-      if (!arg->IsUndefined() && arg->ToString(context()).ToLocal(&label)) {
-        return label;
-      }
+      if (!arg->IsUndefined()) return arg->ToString(context());
     }
     return toV8StringInternalized(isolate(), "default");
   }
@@ -202,19 +226,24 @@ class ConsoleHelper {
   }
 
   void forEachSession(std::function<void(V8InspectorSessionImpl*)> callback) {
-    m_inspector->forEachSession(groupId(), std::move(callback));
+    if (int contextGroupId = groupId()) {
+      m_console->m_inspector->forEachSession(contextGroupId,
+                                             std::move(callback));
+    }
   }
 
  private:
   const v8::debug::ConsoleCallArguments& m_info;
   const v8::debug::ConsoleContext& m_consoleContext;
-  V8InspectorImpl* m_inspector;
+  V8Console* m_console;
   std::shared_ptr<InspectedContext> m_inspectedContext;
 };
 
+namespace {
+
 void createBoundFunctionProperty(
     v8::Local<v8::Context> context, v8::Local<v8::Object> console,
-    v8::Local<v8::Value> data, const char* name, v8::FunctionCallback callback,
+    v8::Local<v8::Data> data, const char* name, v8::FunctionCallback callback,
     v8::SideEffectType side_effect_type = v8::SideEffectType::kHasSideEffect) {
   v8::Local<v8::String> funcName =
       toV8StringInternalized(v8::Isolate::GetCurrent(), name);
@@ -237,63 +266,56 @@ V8Console::V8Console(V8InspectorImpl* inspector) : m_inspector(inspector) {}
 void V8Console::Debug(const v8::debug::ConsoleCallArguments& info,
                       const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Debug");
-  ConsoleHelper(info, consoleContext, m_inspector)
-      .reportCall(ConsoleAPIType::kDebug);
+  ConsoleHelper(info, consoleContext, this).reportCall(ConsoleAPIType::kDebug);
 }
 
 void V8Console::Error(const v8::debug::ConsoleCallArguments& info,
                       const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Error");
-  ConsoleHelper(info, consoleContext, m_inspector)
-      .reportCall(ConsoleAPIType::kError);
+  ConsoleHelper(info, consoleContext, this).reportCall(ConsoleAPIType::kError);
 }
 
 void V8Console::Info(const v8::debug::ConsoleCallArguments& info,
                      const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Info");
-  ConsoleHelper(info, consoleContext, m_inspector)
-      .reportCall(ConsoleAPIType::kInfo);
+  ConsoleHelper(info, consoleContext, this).reportCall(ConsoleAPIType::kInfo);
 }
 
 void V8Console::Log(const v8::debug::ConsoleCallArguments& info,
                     const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Log");
-  ConsoleHelper(info, consoleContext, m_inspector)
-      .reportCall(ConsoleAPIType::kLog);
+  ConsoleHelper(info, consoleContext, this).reportCall(ConsoleAPIType::kLog);
 }
 
 void V8Console::Warn(const v8::debug::ConsoleCallArguments& info,
                      const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Warn");
-  ConsoleHelper(info, consoleContext, m_inspector)
+  ConsoleHelper(info, consoleContext, this)
       .reportCall(ConsoleAPIType::kWarning);
 }
 
 void V8Console::Dir(const v8::debug::ConsoleCallArguments& info,
                     const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Dir");
-  ConsoleHelper(info, consoleContext, m_inspector)
-      .reportCall(ConsoleAPIType::kDir);
+  ConsoleHelper(info, consoleContext, this).reportCall(ConsoleAPIType::kDir);
 }
 
 void V8Console::DirXml(const v8::debug::ConsoleCallArguments& info,
                        const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::DirXml");
-  ConsoleHelper(info, consoleContext, m_inspector)
-      .reportCall(ConsoleAPIType::kDirXML);
+  ConsoleHelper(info, consoleContext, this).reportCall(ConsoleAPIType::kDirXML);
 }
 
 void V8Console::Table(const v8::debug::ConsoleCallArguments& info,
                       const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Table");
-  ConsoleHelper(info, consoleContext, m_inspector)
-      .reportCall(ConsoleAPIType::kTable);
+  ConsoleHelper(info, consoleContext, this).reportCall(ConsoleAPIType::kTable);
 }
 
 void V8Console::Trace(const v8::debug::ConsoleCallArguments& info,
                       const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Trace");
-  ConsoleHelper(info, consoleContext, m_inspector)
+  ConsoleHelper(info, consoleContext, this)
       .reportCallWithDefaultArgument(ConsoleAPIType::kTrace,
                                      String16("console.trace"));
 }
@@ -301,7 +323,7 @@ void V8Console::Trace(const v8::debug::ConsoleCallArguments& info,
 void V8Console::Group(const v8::debug::ConsoleCallArguments& info,
                       const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Group");
-  ConsoleHelper(info, consoleContext, m_inspector)
+  ConsoleHelper(info, consoleContext, this)
       .reportCallWithDefaultArgument(ConsoleAPIType::kStartGroup,
                                      String16("console.group"));
 }
@@ -311,7 +333,7 @@ void V8Console::GroupCollapsed(
     const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"),
               "V8Console::GroupCollapsed");
-  ConsoleHelper(info, consoleContext, m_inspector)
+  ConsoleHelper(info, consoleContext, this)
       .reportCallWithDefaultArgument(ConsoleAPIType::kStartGroupCollapsed,
                                      String16("console.groupCollapsed"));
 }
@@ -319,7 +341,7 @@ void V8Console::GroupCollapsed(
 void V8Console::GroupEnd(const v8::debug::ConsoleCallArguments& info,
                          const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::GroupEnd");
-  ConsoleHelper(info, consoleContext, m_inspector)
+  ConsoleHelper(info, consoleContext, this)
       .reportCallWithDefaultArgument(ConsoleAPIType::kEndGroup,
                                      String16("console.groupEnd"));
 }
@@ -327,9 +349,10 @@ void V8Console::GroupEnd(const v8::debug::ConsoleCallArguments& info,
 void V8Console::Clear(const v8::debug::ConsoleCallArguments& info,
                       const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Clear");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  if (!helper.groupId()) return;
-  m_inspector->client()->consoleClear(helper.groupId());
+  ConsoleHelper helper(info, consoleContext, this);
+  int groupId = helper.groupId();
+  if (!groupId) return;
+  m_inspector->client()->consoleClear(groupId);
   helper.reportCallWithDefaultArgument(ConsoleAPIType::kClear,
                                        String16("console.clear"));
 }
@@ -338,13 +361,21 @@ void V8Console::Count(const v8::debug::ConsoleCallArguments& info,
                       const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("v8.inspector"),
                     "V8Console::Count");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  String16 label =
-      toProtocolString(m_inspector->isolate(), helper.firstArgToString());
-  int count = helper.consoleMessageStorage()->count(helper.contextId(),
-                                                    consoleContext.id(), label);
-  helper.reportCallWithArgument(ConsoleAPIType::kCount,
-                                label + ": " + String16::fromInteger(count));
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> v8Label;
+  if (!helper.firstArgToString().ToLocal(&v8Label)) {
+    TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.inspector"));
+    return;
+  }
+  String16 label = toProtocolString(helper.isolate(), v8Label);
+  // Converting the label to a string above can run arbitrary JavaScript,
+  // which might destroy the current context or the inspector.
+  int count = 0;
+  if (V8ConsoleMessageStorage* storage = helper.consoleMessageStorage()) {
+    count = storage->count(helper.contextId(), consoleContext.id(), label);
+    helper.reportCallWithArgument(ConsoleAPIType::kCount,
+                                  label + ": " + String16::fromInteger(count));
+  }
   TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "label",
                   label.utf8().c_str(), "count", count);
 }
@@ -353,11 +384,18 @@ void V8Console::CountReset(const v8::debug::ConsoleCallArguments& info,
                            const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("v8.inspector"),
                     "V8Console::CountReset");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  String16 label =
-      toProtocolString(m_inspector->isolate(), helper.firstArgToString());
-  if (!helper.consoleMessageStorage()->countReset(helper.contextId(),
-                                                  consoleContext.id(), label)) {
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> v8Label;
+  if (!helper.firstArgToString().ToLocal(&v8Label)) {
+    TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.inspector"));
+    return;
+  }
+  String16 label = toProtocolString(helper.isolate(), v8Label);
+  // Converting the label to a string above can run arbitrary JavaScript,
+  // which might destroy the current context or the inspector.
+  V8ConsoleMessageStorage* storage = helper.consoleMessageStorage();
+  if (storage &&
+      !storage->countReset(helper.contextId(), consoleContext.id(), label)) {
     helper.reportCallWithArgument(ConsoleAPIType::kWarning,
                                   "Count for '" + label + "' does not exist");
   }
@@ -368,26 +406,32 @@ void V8Console::CountReset(const v8::debug::ConsoleCallArguments& info,
 void V8Console::Assert(const v8::debug::ConsoleCallArguments& info,
                        const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Assert");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
+  ConsoleHelper helper(info, consoleContext, this);
   DCHECK(!helper.firstArgToBoolean(false));
 
-  v8::Isolate* isolate = m_inspector->isolate();
+  v8::Isolate* isolate = helper.isolate();
   v8::LocalVector<v8::Value> arguments(isolate);
   for (int i = 1; i < info.Length(); ++i) arguments.push_back(info[i]);
   if (info.Length() < 2) {
     arguments.push_back(toV8String(isolate, String16("console.assert")));
   }
   helper.reportCall(ConsoleAPIType::kAssert, arguments);
-  m_inspector->debugger()->breakProgramOnAssert(helper.groupId());
+  int groupId = helper.groupId();
+  if (!groupId || isolate->IsExecutionTerminating()) return;
+  m_inspector->debugger()->breakProgramOnAssert(groupId);
 }
 
 void V8Console::Profile(const v8::debug::ConsoleCallArguments& info,
                         const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("v8.inspector"),
                     "V8Console::Profile");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  String16 title =
-      toProtocolString(m_inspector->isolate(), helper.firstArgToString());
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> v8Title;
+  if (!helper.firstArgToString().ToLocal(&v8Title)) {
+    TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.inspector"));
+    return;
+  }
+  String16 title = toProtocolString(helper.isolate(), v8Title);
   helper.forEachSession([&title](V8InspectorSessionImpl* session) {
     if (session->profilerAgent()) {
       session->profilerAgent()->consoleProfile(title);
@@ -401,9 +445,13 @@ void V8Console::ProfileEnd(const v8::debug::ConsoleCallArguments& info,
                            const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("v8.inspector"),
                     "V8Console::ProfileEnd");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  String16 title =
-      toProtocolString(m_inspector->isolate(), helper.firstArgToString());
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> v8Title;
+  if (!helper.firstArgToString().ToLocal(&v8Title)) {
+    TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.inspector"));
+    return;
+  }
+  String16 title = toProtocolString(helper.isolate(), v8Title);
   helper.forEachSession([&title](V8InspectorSessionImpl* session) {
     if (session->profilerAgent()) {
       session->profilerAgent()->consoleProfileEnd(title);
@@ -416,27 +464,36 @@ void V8Console::ProfileEnd(const v8::debug::ConsoleCallArguments& info,
 void V8Console::Time(const v8::debug::ConsoleCallArguments& info,
                      const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::Time");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  v8::Local<v8::String> label = helper.firstArgToString();
-  String16 protocolLabel = toProtocolString(m_inspector->isolate(), label);
-  if (!helper.consoleMessageStorage()->time(
-          helper.contextId(), consoleContext.id(), protocolLabel)) {
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> label;
+  if (!helper.firstArgToString().ToLocal(&label)) return;
+  String16 protocolLabel = toProtocolString(helper.isolate(), label);
+  // Converting the label to a string above can run arbitrary JavaScript,
+  // which might destroy the current context or the inspector.
+  V8ConsoleMessageStorage* storage = helper.consoleMessageStorage();
+  if (!storage) return;
+  if (!storage->time(helper.contextId(), consoleContext.id(), protocolLabel)) {
     helper.reportCallWithArgument(
         ConsoleAPIType::kWarning,
         "Timer '" + protocolLabel + "' already exists");
     return;
   }
-  m_inspector->client()->consoleTime(m_inspector->isolate(), label);
+  m_inspector->client()->consoleTime(helper.isolate(), label);
 }
 
 void V8Console::TimeLog(const v8::debug::ConsoleCallArguments& info,
                         const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::TimeLog");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  v8::Local<v8::String> label = helper.firstArgToString();
-  String16 protocolLabel = toProtocolString(m_inspector->isolate(), label);
-  std::optional<double> elapsed = helper.consoleMessageStorage()->timeLog(
-      helper.contextId(), consoleContext.id(), protocolLabel);
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> label;
+  if (!helper.firstArgToString().ToLocal(&label)) return;
+  String16 protocolLabel = toProtocolString(helper.isolate(), label);
+  // Converting the label to a string above can run arbitrary JavaScript,
+  // which might destroy the current context or the inspector.
+  V8ConsoleMessageStorage* storage = helper.consoleMessageStorage();
+  if (!storage) return;
+  std::optional<double> elapsed =
+      storage->timeLog(helper.contextId(), consoleContext.id(), protocolLabel);
   if (!elapsed.has_value()) {
     helper.reportCallWithArgument(
         ConsoleAPIType::kWarning,
@@ -451,18 +508,23 @@ void V8Console::TimeLog(const v8::debug::ConsoleCallArguments& info,
 void V8Console::TimeEnd(const v8::debug::ConsoleCallArguments& info,
                         const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"), "V8Console::TimeEnd");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  v8::Local<v8::String> label = helper.firstArgToString();
-  String16 protocolLabel = toProtocolString(m_inspector->isolate(), label);
-  std::optional<double> elapsed = helper.consoleMessageStorage()->timeEnd(
-      helper.contextId(), consoleContext.id(), protocolLabel);
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> label;
+  if (!helper.firstArgToString().ToLocal(&label)) return;
+  String16 protocolLabel = toProtocolString(helper.isolate(), label);
+  // Converting the label to a string above can run arbitrary JavaScript,
+  // which might destroy the current context or the inspector.
+  V8ConsoleMessageStorage* storage = helper.consoleMessageStorage();
+  if (!storage) return;
+  std::optional<double> elapsed =
+      storage->timeEnd(helper.contextId(), consoleContext.id(), protocolLabel);
   if (!elapsed.has_value()) {
     helper.reportCallWithArgument(
         ConsoleAPIType::kWarning,
         "Timer '" + protocolLabel + "' does not exist");
     return;
   }
-  m_inspector->client()->consoleTimeEnd(m_inspector->isolate(), label);
+  m_inspector->client()->consoleTimeEnd(helper.isolate(), label);
   String16 message =
       protocolLabel + ": " + String16::fromDouble(elapsed.value()) + " ms";
   helper.reportCallWithArgument(ConsoleAPIType::kTimeEnd, message);
@@ -472,10 +534,11 @@ void V8Console::TimeStamp(const v8::debug::ConsoleCallArguments& info,
                           const v8::debug::ConsoleContext& consoleContext) {
   TRACE_EVENT(TRACE_DISABLED_BY_DEFAULT("v8.inspector"),
               "V8Console::TimeStamp");
-  ConsoleHelper helper(info, consoleContext, m_inspector);
-  v8::Local<v8::String> label = helper.firstArgToString();
+  ConsoleHelper helper(info, consoleContext, this);
+  v8::Local<v8::String> label;
+  if (!helper.firstArgToString().ToLocal(&label) || !m_inspector) return;
 
-  v8::Isolate* isolate = m_inspector->isolate();
+  v8::Isolate* isolate = helper.isolate();
   v8::LocalVector<v8::Value> args(isolate);
   args.reserve(info.Length());
   for (int i = 0; i < info.Length(); i++) {
@@ -532,26 +595,6 @@ void V8Console::createTask(const v8::FunctionCallbackInfo<v8::Value>& info) {
   info.GetReturnValue().Set(task);
 }
 
-v8::Local<v8::Object> V8Console::wrapConsole(v8::Local<v8::Context> context) {
-  v8::Isolate* isolate = m_inspector->isolate();
-  if (!m_consoleWrapper.IsEmpty() && context == m_consoleContext) {
-    return m_consoleWrapper.Get(isolate);
-  }
-  if (m_consoleTemplate.IsEmpty()) {
-    v8::Local<v8::FunctionTemplate> consTemplate =
-        v8::FunctionTemplate::New(isolate);
-    m_consoleTemplate.Reset(isolate, consTemplate->InstanceTemplate());
-  }
-  v8::Local<v8::Object> consoleWrapper =
-      m_consoleTemplate.Get(isolate)->NewInstance(context).ToLocalChecked();
-  v8::Object::Wrap<kPointerTag>(isolate, consoleWrapper, this);
-  m_consoleWrapper.Reset(isolate, consoleWrapper);
-  m_consoleWrapper.SetWeak();
-  m_consoleContext.Reset(isolate, context);
-  m_consoleContext.SetWeak();
-  return consoleWrapper;
-}
-
 v8::Local<v8::ObjectTemplate> V8Console::taskTemplate() {
   v8::Isolate* isolate = m_inspector->isolate();
   if (!m_taskTemplate.IsEmpty()) {
@@ -563,9 +606,8 @@ v8::Local<v8::ObjectTemplate> V8Console::taskTemplate() {
   v8::Local<v8::ObjectTemplate> taskTemplate = consTemplate->InstanceTemplate();
   v8::Local<v8::Signature> signature =
       v8::Signature::New(isolate, consTemplate);
-  v8::Local<v8::FunctionTemplate> funcTemplate =
-      v8::FunctionTemplate::New(isolate, &TaskInfo::runTask,
-                                v8::Local<v8::Value>(), signature);
+  v8::Local<v8::FunctionTemplate> funcTemplate = v8::FunctionTemplate::New(
+      isolate, &TaskInfo::runTask, v8::Local<v8::Value>(), signature);
   taskTemplate->Set(isolate, "run", funcTemplate);
 
   m_taskTemplate.Reset(isolate, taskTemplate);
@@ -630,14 +672,18 @@ void TaskInfo::runTask(const v8::FunctionCallbackInfo<v8::Value>& info) {
       info.GetReturnValue().Set(result);
     }
   }
-  console->m_inspector->asyncTaskFinished(taskInfo->Id());
+  if (console->m_inspector) {
+    console->m_inspector->asyncTaskFinished(taskInfo->Id());
+  }
+}
+
+void V8Console::CommandLineAPIData::Trace(cppgc::Visitor* visitor) const {
+  visitor->Trace(m_console);
 }
 
 void V8Console::Trace(cppgc::Visitor* visitor) const {
   visitor->Trace(m_taskTemplate);
-  visitor->Trace(m_consoleTemplate);
   v8::debug::ConsoleDelegate::Trace(visitor);
-  v8::Object::Wrappable::Trace(visitor);
 }
 
 void V8Console::keysCallback(const v8::FunctionCallbackInfo<v8::Value>& info,
@@ -646,7 +692,7 @@ void V8Console::keysCallback(const v8::FunctionCallbackInfo<v8::Value>& info,
   info.GetReturnValue().Set(v8::Array::New(isolate));
 
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   v8::Local<v8::Object> obj;
   if (!helper.firstArgAsObject().ToLocal(&obj)) return;
   v8::Local<v8::Array> names;
@@ -662,7 +708,7 @@ void V8Console::valuesCallback(const v8::FunctionCallbackInfo<v8::Value>& info,
   info.GetReturnValue().Set(v8::Array::New(isolate));
 
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   v8::Local<v8::Object> obj;
   if (!helper.firstArgAsObject().ToLocal(&obj)) return;
   v8::Local<v8::Array> names;
@@ -671,10 +717,10 @@ void V8Console::valuesCallback(const v8::FunctionCallbackInfo<v8::Value>& info,
   v8::Local<v8::Array> values = v8::Array::New(isolate, names->Length());
   for (uint32_t i = 0; i < names->Length(); ++i) {
     v8::Local<v8::Value> key;
-    if (!names->Get(context, i).ToLocal(&key)) continue;
+    if (!names->Get(context, i).ToLocal(&key)) return;
     v8::Local<v8::Value> value;
-    if (!obj->Get(context, key).ToLocal(&value)) continue;
-    createDataProperty(context, values, i, value);
+    if (!obj->Get(context, key).ToLocal(&value)) return;
+    if (createDataProperty(context, values, i, value).IsNothing()) return;
   }
   info.GetReturnValue().Set(values);
 }
@@ -697,7 +743,7 @@ static void setFunctionBreakpoint(ConsoleHelper& helper, int sessionId,
 void V8Console::debugFunctionCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info, int sessionId) {
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   v8::Local<v8::Function> function;
   v8::Local<v8::String> condition;
   if (!helper.firstArgAsFunction().ToLocal(&function)) return;
@@ -712,7 +758,7 @@ void V8Console::debugFunctionCallback(
 void V8Console::undebugFunctionCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info, int sessionId) {
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   v8::Local<v8::Function> function;
   if (!helper.firstArgAsFunction().ToLocal(&function)) return;
   setFunctionBreakpoint(helper, sessionId, function,
@@ -723,7 +769,7 @@ void V8Console::undebugFunctionCallback(
 void V8Console::monitorFunctionCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info, int sessionId) {
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   v8::Local<v8::Function> function;
   if (!helper.firstArgAsFunction().ToLocal(&function)) return;
   v8::Local<v8::Value> name = function->GetName();
@@ -752,7 +798,7 @@ void V8Console::monitorFunctionCallback(
 void V8Console::unmonitorFunctionCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info, int sessionId) {
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   v8::Local<v8::Function> function;
   if (!helper.firstArgAsFunction().ToLocal(&function)) return;
   setFunctionBreakpoint(helper, sessionId, function,
@@ -763,7 +809,7 @@ void V8Console::unmonitorFunctionCallback(
 void V8Console::lastEvaluationResultCallback(
     const v8::FunctionCallbackInfo<v8::Value>& info, int sessionId) {
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   std::shared_ptr<InjectedScript> injectedScript =
       helper.injectedScript(sessionId);
   if (!injectedScript) return;
@@ -772,12 +818,12 @@ void V8Console::lastEvaluationResultCallback(
 
 static void inspectImpl(const v8::FunctionCallbackInfo<v8::Value>& info,
                         v8::Local<v8::Value> value, int sessionId,
-                        InspectRequest request, V8InspectorImpl* inspector,
+                        InspectRequest request, V8Console* console,
                         bool omitFocus = false) {
   if (request == kRegular) info.GetReturnValue().Set(value);
 
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), console);
   std::shared_ptr<InjectedScript> injectedScript =
       helper.injectedScript(sessionId);
   if (!injectedScript) return;
@@ -811,19 +857,21 @@ void V8Console::inspectCallback(const v8::FunctionCallbackInfo<v8::Value>& info,
     v8::Local<v8::Context> context = isolate->GetCurrentContext();
     v8::Local<v8::Object> options = info[1].As<v8::Object>();
     v8::Local<v8::Value> focusValue;
-    if (options->Get(context, toV8StringInternalized(isolate, "focus"))
-            .ToLocal(&focusValue) &&
-        focusValue->IsFalse()) {
+    if (!options->Get(context, toV8StringInternalized(isolate, "focus"))
+             .ToLocal(&focusValue)) {
+      return;
+    }
+    if (focusValue->IsFalse()) {
       omitFocus = true;
     }
   }
-  inspectImpl(info, info[0], sessionId, kRegular, m_inspector, omitFocus);
+  inspectImpl(info, info[0], sessionId, kRegular, this, omitFocus);
 }
 
 void V8Console::copyCallback(const v8::FunctionCallbackInfo<v8::Value>& info,
                              int sessionId) {
   if (info.Length() < 1) return;
-  inspectImpl(info, info[0], sessionId, kCopyToClipboard, m_inspector);
+  inspectImpl(info, info[0], sessionId, kCopyToClipboard, this);
 }
 
 void V8Console::queryObjectsCallback(
@@ -846,14 +894,14 @@ void V8Console::queryObjectsCallback(
       return;
     }
   }
-  inspectImpl(info, arg, sessionId, kQueryObjects, m_inspector);
+  inspectImpl(info, arg, sessionId, kQueryObjects, this);
 }
 
 void V8Console::inspectedObject(const v8::FunctionCallbackInfo<v8::Value>& info,
                                 int sessionId, unsigned num) {
   DCHECK_GT(V8InspectorSessionImpl::kInspectedObjectBufferSize, num);
   v8::debug::ConsoleCallArguments args(info);
-  ConsoleHelper helper(args, v8::debug::ConsoleContext(), m_inspector);
+  ConsoleHelper helper(args, v8::debug::ConsoleContext(), this);
   if (V8InspectorSessionImpl* session = helper.session(sessionId)) {
     V8InspectorSession::Inspectable* object = session->inspectedObject(num);
     v8::Isolate* isolate = info.GetIsolate();
@@ -868,7 +916,8 @@ void V8Console::inspectedObject(const v8::FunctionCallbackInfo<v8::Value>& info,
 void V8Console::installMemoryGetter(v8::Local<v8::Context> context,
                                     v8::Local<v8::Object> console) {
   v8::Isolate* isolate = v8::Isolate::GetCurrent();
-  v8::Local<v8::Object> data = wrapConsole(context);
+  v8::Local<v8::Data> data =
+      v8::CppHeapExternal::New<V8Console>(isolate, this, kPointerTag);
   console->SetAccessorProperty(
       toV8StringInternalized(isolate, "memory"),
       v8::Function::New(
@@ -884,7 +933,9 @@ void V8Console::installMemoryGetter(v8::Local<v8::Context> context,
 
 void V8Console::installAsyncStackTaggingAPI(v8::Local<v8::Context> context,
                                             v8::Local<v8::Object> console) {
-  v8::Local<v8::Object> data = wrapConsole(context);
+  v8::Isolate* isolate = v8::Isolate::GetCurrent();
+  v8::Local<v8::Data> data =
+      v8::CppHeapExternal::New<V8Console>(isolate, this, kPointerTag);
 
   v8::MicrotasksScope microtasksScope(context,
                                       v8::MicrotasksScope::kDoNotRunMicrotasks);
@@ -905,23 +956,27 @@ v8::Local<v8::Object> V8Console::createCommandLineAPI(
   DCHECK(success);
   USE(success);
 
-  v8::Local<v8::Array> data = v8::Array::New(isolate, 2);
-  data->CreateDataProperty(context, 0, wrapConsole(context)).Check();
-  data->CreateDataProperty(context, 1, v8::Integer::New(isolate, sessionId))
-      .Check();
+  v8::Local<v8::Data> consoleData =
+      v8::CppHeapExternal::New<V8Console>(isolate, this, kPointerTag);
 
-  createBoundFunctionProperty(context, commandLineAPI, data, "dir",
+  createBoundFunctionProperty(context, commandLineAPI, consoleData, "dir",
                               &V8Console::call<&V8Console::Dir>);
-  createBoundFunctionProperty(context, commandLineAPI, data, "dirxml",
+  createBoundFunctionProperty(context, commandLineAPI, consoleData, "dirxml",
                               &V8Console::call<&V8Console::DirXml>);
-  createBoundFunctionProperty(context, commandLineAPI, data, "profile",
+  createBoundFunctionProperty(context, commandLineAPI, consoleData, "profile",
                               &V8Console::call<&V8Console::Profile>);
-  createBoundFunctionProperty(context, commandLineAPI, data, "profileEnd",
+  createBoundFunctionProperty(context, commandLineAPI, consoleData,
+                              "profileEnd",
                               &V8Console::call<&V8Console::ProfileEnd>);
-  createBoundFunctionProperty(context, commandLineAPI, data, "clear",
+  createBoundFunctionProperty(context, commandLineAPI, consoleData, "clear",
                               &V8Console::call<&V8Console::Clear>);
-  createBoundFunctionProperty(context, commandLineAPI, data, "table",
+  createBoundFunctionProperty(context, commandLineAPI, consoleData, "table",
                               &V8Console::call<&V8Console::Table>);
+
+  auto* sessionData = cppgc::MakeGarbageCollected<CommandLineAPIData>(
+      isolate->GetCppHeap()->GetAllocationHandle(), this, sessionId);
+  v8::Local<v8::Data> data = v8::CppHeapExternal::New<CommandLineAPIData>(
+      isolate, sessionData, CommandLineAPIData::kPointerTag);
 
   createBoundFunctionProperty(context, commandLineAPI, data, "keys",
                               &V8Console::call<&V8Console::keysCallback>,
@@ -980,17 +1035,24 @@ static bool isCommandLineAPIGetter(const String16& name) {
          ((name[1] >= '0' && name[1] <= '4') || name[1] == '_');
 }
 
+void V8Console::CommandLineAPIScope::Data::Trace(
+    cppgc::Visitor* visitor) const {
+  visitor->Trace(m_commandLineAPI);
+  visitor->Trace(m_installedMethods);
+}
+
 void V8Console::CommandLineAPIScope::accessorGetterCallback(
     v8::Local<v8::Name> name, const v8::PropertyCallbackInfo<v8::Value>& info) {
-  v8::Local<v8::Context> context = info.GetIsolate()->GetCurrentContext();
-  v8::Local<v8::Array> data = info.DataV2().As<v8::Value>().As<v8::Array>();
-  v8::Local<v8::Value> data0;
-  if (!data->Get(context, kCommandLineAPIIndex).ToLocal(&data0) ||
-      !data0->IsObject()) {
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  Data* data = info.Data().As<v8::CppHeapExternal>()->Value<Data>(
+      isolate, {Data::kPointerTag, Data::kPointerTag});
+  CHECK_NOT_NULL(data);
+  v8::Local<v8::Object> commandLineAPI = data->commandLineAPI(isolate);
+  if (commandLineAPI.IsEmpty()) {
     USE(info.Holder()->Delete(context, name).FromMaybe(false));
     return;
   }
-  v8::Local<v8::Object> commandLineAPI = data0.As<v8::Object>();
 
   v8::Local<v8::Value> value;
   if (!commandLineAPI->Get(context, name).ToLocal(&value)) return;
@@ -1012,13 +1074,12 @@ void V8Console::CommandLineAPIScope::accessorGetterCallback(
 void V8Console::CommandLineAPIScope::accessorSetterCallback(
     v8::Local<v8::Name> name, v8::Local<v8::Value> value,
     const v8::PropertyCallbackInfo<v8::Boolean>& info) {
-  v8::Local<v8::Context> context = info.GetIsolate()->GetCurrentContext();
-  v8::Local<v8::Array> data = info.DataV2().As<v8::Value>().As<v8::Array>();
-  v8::Local<v8::Value> data0;
-  if (!data->Get(context, kCommandLineAPIIndex).ToLocal(&data0) ||
-      !data0->IsObject()) {
-    return;
-  }
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  Data* data = info.Data().As<v8::CppHeapExternal>()->Value<Data>(
+      isolate, {Data::kPointerTag, Data::kPointerTag});
+  CHECK_NOT_NULL(data);
+  if (data->commandLineAPI(isolate).IsEmpty()) return;
 
   if (!info.Holder()->Delete(context, name).FromMaybe(false)) return;
   if (!info.Holder()
@@ -1027,11 +1088,11 @@ void V8Console::CommandLineAPIScope::accessorSetterCallback(
     return;
   }
 
-  for (uint32_t i = kFirstInstalledMethodIndex; i < data->Length(); ++i) {
-    v8::Local<v8::Value> methodName;
-    if (!data->Get(context, i).ToLocal(&methodName)) continue;
+  v8::Local<v8::PrimitiveArray> methods = data->installedMethods(isolate);
+  for (int i = 0; i < methods->Length(); ++i) {
+    v8::Local<v8::Primitive> methodName = methods->Get(isolate, i);
     if (!name->StrictEquals(methodName)) continue;
-    data->Set(context, i, v8::Undefined(info.GetIsolate())).Check();
+    methods->Set(isolate, i, v8::Undefined(isolate));
     break;
   }
 }
@@ -1077,20 +1138,27 @@ V8Console::CommandLineAPIScope::CommandLineAPIScope(
     v8::Local<v8::Object> global)
     : m_isolate(v8::Isolate::GetCurrent()),
       m_context(m_isolate, context),
-      m_data(m_isolate, v8::Array::New(isolate(), kHeaderLength)),
-      m_global(m_isolate, global) {
+      m_global(m_isolate, global),
+      m_data(cppgc::MakeGarbageCollected<Data>(
+          m_isolate->GetCppHeap()->GetAllocationHandle(), m_isolate,
+          commandLineAPI)) {
   v8::MicrotasksScope microtasksScope(context,
                                       v8::MicrotasksScope::kDoNotRunMicrotasks);
   v8::Local<v8::Array> names;
   if (!commandLineAPI->GetOwnPropertyNames(context).ToLocal(&names)) return;
-  data()
-      ->CreateDataProperty(context, kCommandLineAPIIndex, commandLineAPI)
-      .Check();
+  v8::Local<v8::PrimitiveArray> installedMethods =
+      v8::PrimitiveArray::New(m_isolate, names->Length());
+  m_data->setInstalledMethods(m_isolate, installedMethods);
+  v8::Local<v8::Data> externalData = v8::CppHeapExternal::New<Data>(
+      m_isolate, m_data.Get(), Data::kPointerTag);
 
   for (uint32_t i = 0; i < names->Length(); ++i) {
     v8::Local<v8::Value> name;
     if (!names->Get(context, i).ToLocal(&name) || !name->IsName()) continue;
-    if (global->Has(context, name).FromMaybe(true)) continue;
+    if (global->HasRealNamedProperty(context, name.As<v8::Name>())
+            .FromMaybe(true)) {
+      continue;
+    }
 
     const v8::SideEffectType get_accessor_side_effect_type =
         IsUnsafeCommandLineAPIFn(context, commandLineAPI, name.As<v8::Name>(),
@@ -1101,30 +1169,30 @@ V8Console::CommandLineAPIScope::CommandLineAPIScope(
              ->SetNativeDataProperty(
                  context, name.As<v8::Name>(),
                  CommandLineAPIScope::accessorGetterCallback,
-                 CommandLineAPIScope::accessorSetterCallback, data(),
+                 CommandLineAPIScope::accessorSetterCallback, externalData,
                  v8::DontEnum, get_accessor_side_effect_type)
              .FromMaybe(false)) {
       continue;
     }
-    data()->CreateDataProperty(context, data()->Length(), name).Check();
+    installedMethods->Set(m_isolate, i, name.As<v8::Name>());
   }
 }
 
 V8Console::CommandLineAPIScope::~CommandLineAPIScope() {
+  m_data->clearCommandLineAPI();
   if (m_isolate->IsExecutionTerminating()) return;
   v8::MicrotasksScope microtasksScope(context(),
                                       v8::MicrotasksScope::kDoNotRunMicrotasks);
-  data()
-      ->CreateDataProperty(context(), kCommandLineAPIIndex, v8::Null(isolate()))
-      .Check();
-  for (uint32_t i = kFirstInstalledMethodIndex; i < data()->Length(); ++i) {
-    v8::Local<v8::Value> name;
-    if (data()->Get(context(), i).ToLocal(&name) && name->IsString()) {
+  v8::Local<v8::PrimitiveArray> names = m_data->installedMethods(m_isolate);
+  if (names.IsEmpty()) return;
+  for (int i = 0; i < names->Length(); ++i) {
+    v8::Local<v8::Primitive> name = names->Get(m_isolate, i);
+    if (name->IsName()) {
       v8::Local<v8::Value> descriptor;
-      bool success =
-          global()
-              ->GetOwnPropertyDescriptor(context(), name.As<v8::String>())
-              .ToLocal(&descriptor);
+      bool success = global()
+                         ->GetOwnPropertyDescriptor(context(),
+                                                    name.As<v8::Name>())
+                         .ToLocal(&descriptor);
       USE(success);
     }
   }

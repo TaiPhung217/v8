@@ -4,6 +4,7 @@
 
 #include "src/strings/string-stream.h"
 
+#include <array>
 #include <memory>
 
 #include "src/base/vector.h"
@@ -87,20 +88,19 @@ static bool IsControlChar(char c) {
   }
 }
 
-void StringStream::Add(base::Vector<const char> format,
-                       base::Vector<FmtElm> elms) {
+void StringStream::Add(std::string_view format, std::span<const FmtElm> elms) {
   // If we already ran out of space then return immediately.
   if (full()) return;
-  int offset = 0;
-  int elm = 0;
+  size_t offset = 0;
+  size_t elm = 0;
   while (offset < format.length()) {
-    if (format[offset] != '%' || elm == elms.length()) {
+    if (format[offset] != '%' || elm == elms.size()) {
       Put(format[offset]);
       offset++;
       continue;
     }
     // Read this formatting directive into a temporary buffer
-    base::EmbeddedVector<char, 24> temp;
+    std::array<char, 24> temp;
     int format_length = 0;
     // Skip over the whole control character sequence until the
     // format element type
@@ -154,9 +154,9 @@ void StringStream::Add(base::Vector<const char> format,
       case 'c':
       case 'X': {
         int value = current.data_.u_int_;
-        base::EmbeddedVector<char, 24> formatted;
-        int length = SNPrintF(formatted, temp.begin(), value);
-        Add(base::Vector<const char>(formatted.begin(), length));
+        std::array<char, 24> formatted;
+        int length = base::SNPrintF(formatted, temp.data(), value);
+        Add(std::string_view(formatted.data(), length));
         break;
       }
       case 'f':
@@ -170,17 +170,17 @@ void StringStream::Add(base::Vector<const char> format,
         } else if (std::isnan(value)) {
           Add("nan");
         } else {
-          base::EmbeddedVector<char, 28> formatted;
-          SNPrintF(formatted, temp.begin(), value);
-          Add(formatted.begin());
+          std::array<char, 28> formatted;
+          base::SNPrintF(formatted, temp.data(), value);
+          Add(formatted.data());
         }
         break;
       }
       case 'p': {
         void* value = current.data_.u_pointer_;
-        base::EmbeddedVector<char, 20> formatted;
-        SNPrintF(formatted, temp.begin(), value);
-        Add(formatted.begin());
+        std::array<char, 20> formatted;
+        base::SNPrintF(formatted, temp.data(), value);
+        Add(formatted.data());
         break;
       }
       default:
@@ -250,7 +250,7 @@ void StringStream::OutputToFile(FILE* out) {
 
 DirectHandle<String> StringStream::ToString(Isolate* isolate) {
   return isolate->factory()
-      ->NewStringFromUtf8(base::Vector<const char>(buffer_, length_))
+      ->NewStringFromUtf8(std::string_view(buffer_, length_))
       .ToHandleChecked();
 }
 
@@ -345,7 +345,7 @@ void StringStream::PrintFixedArray(Tagged<FixedArray> array, uint32_t limit) {
 }
 
 void StringStream::PrintByteArray(Tagged<ByteArray> byte_array) {
-  uint32_t limit = byte_array->ulength().value();
+  const uint32_t limit = byte_array->length().value();
   for (uint32_t i = 0; i < 10 && i < limit; i++) {
     uint8_t b = byte_array->get(i);
     Add("             %d: %3d 0x%02x", i, b, b);
@@ -386,7 +386,7 @@ void StringStream::PrintMentionedObjectCache(Isolate* isolate) {
         Tagged<JSArray> array = Cast<JSArray>(printee);
         if (array->HasObjectElements()) {
           uint32_t limit =
-              Cast<FixedArray>(array->elements())->ulength().value();
+              Cast<FixedArray>(array->elements())->length().value();
           uint32_t length = static_cast<uint32_t>(
               Object::NumberValue(Cast<JSArray>(array)->length()));
           if (length < limit) limit = length;
@@ -396,7 +396,7 @@ void StringStream::PrintMentionedObjectCache(Isolate* isolate) {
     } else if (IsByteArray(printee)) {
       PrintByteArray(Cast<ByteArray>(printee));
     } else if (IsFixedArray(printee)) {
-      uint32_t limit = Cast<FixedArray>(printee)->ulength().value();
+      const uint32_t limit = Cast<FixedArray>(printee)->length().value();
       PrintFixedArray(Cast<FixedArray>(printee), limit);
     }
   }
@@ -424,8 +424,12 @@ void StringStream::PrintPrototype(Isolate* isolate, Tagged<JSFunction> fun,
 #ifdef V8_ENABLE_TDZ_HOLE
   DCHECK(!IsTheHole(receiver));
 #endif
+  // Receiver can be `tdz_hole` in derived/builtin constructors before `super`,
+  // or `arguments_marker` when printing the stack during deopt materialization
+  // of an escape-analyzed receiver.
   if (IsNullOrUndefined(receiver) || IsTdzHole(receiver) ||
-      IsJSProxy(receiver) || IsWasmObject(receiver)) {
+      IsArgumentsMarker(receiver) || IsJSProxy(receiver) ||
+      IsWasmObject(receiver)) {
     print_name = true;
   } else if (!isolate->context().is_null()) {
     if (!IsJSObject(receiver)) {

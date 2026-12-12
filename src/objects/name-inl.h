@@ -16,7 +16,6 @@
 #include "src/objects/map.h"
 #include "src/objects/oddball-predicates-inl.h"
 #include "src/objects/primitive-heap-object.h"
-#include "src/objects/string-forwarding-table.h"
 #include "src/objects/string.h"
 
 // Has to be the last include (doesn't have include guards):
@@ -25,49 +24,44 @@
 namespace v8 {
 namespace internal {
 
-
-Tagged<PrimitiveHeapObject> Symbol::description() const {
+Tagged<UnionOf<String, Undefined>> Symbol::description() const {
   return description_.load();
 }
-void Symbol::set_description(Tagged<PrimitiveHeapObject> value,
+void Symbol::set_description(Tagged<UnionOf<String, Undefined>> value,
                              WriteBarrierMode mode) {
   SLOW_DCHECK(IsString(value) || IsUndefined(value));
   description_.store(this, value, mode);
 }
 
 BIT_FIELD_ACCESSORS(Symbol, flags, is_well_known_symbol,
-                    Symbol::IsWellKnownSymbolBit)
+                    Symbol::Flags::IsWellKnownSymbolBit)
 BIT_FIELD_ACCESSORS(Symbol, flags, is_in_public_symbol_table,
-                    Symbol::IsInPublicSymbolTableBit)
+                    Symbol::Flags::IsInPublicSymbolTableBit)
 BIT_FIELD_ACCESSORS(Symbol, flags, is_interesting_symbol,
-                    Symbol::IsInterestingSymbolBit)
+                    Symbol::Flags::IsInterestingSymbolBit)
 
 bool Symbol::is_any_private() const {
-  return Symbol::PrivateSymbolKindBits::decode(flags()) !=
-         PrivateSymbolKind::kPublic;
+  return private_symbol_kind() != PrivateSymbolKind::kPublic;
 }
 
 void Symbol::set_private_symbol_kind(PrivateSymbolKind kind) {
-  set_flags(Symbol::PrivateSymbolKindBits::update(flags(), kind));
+  set_flags(flags().with_private_symbol_kind(kind));
 }
 
 bool Symbol::is_private_internal() const {
-  return Symbol::PrivateSymbolKindBits::decode(flags()) ==
-         PrivateSymbolKind::kInternal;
+  return private_symbol_kind() == PrivateSymbolKind::kInternal;
 }
 
 bool Symbol::is_private_brand() const {
-  return Symbol::PrivateSymbolKindBits::decode(flags()) ==
-         PrivateSymbolKind::kBrand;
+  return private_symbol_kind() == PrivateSymbolKind::kBrand;
 }
 
 PrivateSymbolKind Symbol::private_symbol_kind() const {
-  return Symbol::PrivateSymbolKindBits::decode(flags());
+  return flags().private_symbol_kind();
 }
 
 bool Symbol::is_any_private_name() const {
-  return Symbol::PrivateSymbolKindBits::decode(flags()) >=
-         PrivateSymbolKind::kFieldName;
+  return private_symbol_kind() >= PrivateSymbolKind::kFieldName;
 }
 
 bool IsPublicSymbol(Tagged<Object> obj) {
@@ -118,89 +112,34 @@ bool Name::IsHashFieldComputed(uint32_t raw_hash_field) {
 
 // static
 bool Name::IsHash(uint32_t raw_hash_field) {
-  return HashFieldTypeBits::decode(raw_hash_field) == HashFieldType::kHash;
+  return Hash::HashFieldTypeBits::decode(raw_hash_field) ==
+         HashFieldType::kHash;
 }
 
 // static
 bool Name::IsIntegerIndex(uint32_t raw_hash_field) {
-  return HashFieldTypeBits::decode(raw_hash_field) ==
+  return Hash::HashFieldTypeBits::decode(raw_hash_field) ==
          HashFieldType::kIntegerIndex;
 }
 
 // static
-bool Name::IsForwardingIndex(uint32_t raw_hash_field) {
-  return HashFieldTypeBits::decode(raw_hash_field) ==
-         HashFieldType::kForwardingIndex;
-}
-
-// static
-bool Name::IsInternalizedForwardingIndex(uint32_t raw_hash_field) {
-  return HashFieldTypeBits::decode(raw_hash_field) ==
-             HashFieldType::kForwardingIndex &&
-         IsInternalizedForwardingIndexBit::decode(raw_hash_field);
-}
-
-// static
-bool Name::IsExternalForwardingIndex(uint32_t raw_hash_field) {
-  return HashFieldTypeBits::decode(raw_hash_field) ==
-             HashFieldType::kForwardingIndex &&
-         IsExternalForwardingIndexBit::decode(raw_hash_field);
-}
-
-// static
 uint32_t Name::CreateHashFieldValue(uint32_t hash, HashFieldType type) {
-  DCHECK_NE(type, HashFieldType::kForwardingIndex);
-  return HashBits::encode(hash & HashBits::kMax) |
-         HashFieldTypeBits::encode(type);
-}
-// static
-uint32_t Name::CreateInternalizedForwardingIndex(uint32_t index) {
-  return ForwardingIndexValueBits::encode(index) |
-         IsExternalForwardingIndexBit::encode(false) |
-         IsInternalizedForwardingIndexBit::encode(true) |
-         HashFieldTypeBits::encode(HashFieldType::kForwardingIndex);
-}
-
-// static
-uint32_t Name::CreateExternalForwardingIndex(uint32_t index) {
-  return ForwardingIndexValueBits::encode(index) |
-         IsExternalForwardingIndexBit::encode(true) |
-         IsInternalizedForwardingIndexBit::encode(false) |
-         HashFieldTypeBits::encode(HashFieldType::kForwardingIndex);
+  DCHECK_NE(type, HashFieldType::kEmpty);
+  return Hash::HashBits::encode(hash & Hash::HashBits::kMax) |
+         Hash::HashFieldTypeBits::encode(type);
 }
 
 bool Name::HasHashCode() const {
   uint32_t field = raw_hash_field();
-  return IsHashFieldComputed(field) || IsForwardingIndex(field);
-}
-bool Name::HasForwardingIndex(AcquireLoadTag) const {
-  return IsForwardingIndex(raw_hash_field(kAcquireLoad));
-}
-bool Name::HasInternalizedForwardingIndex(AcquireLoadTag) const {
-  return IsInternalizedForwardingIndex(raw_hash_field(kAcquireLoad));
-}
-bool Name::HasExternalForwardingIndex(AcquireLoadTag) const {
-  return IsExternalForwardingIndex(raw_hash_field(kAcquireLoad));
-}
-
-uint32_t Name::GetRawHashFromForwardingTable(uint32_t raw_hash) const {
-  DCHECK(IsForwardingIndex(raw_hash));
-  // TODO(pthier): Add parameter for isolate so we don't need to calculate it.
-  Isolate* isolate = Isolate::Current();
-  const int index = ForwardingIndexValueBits::decode(raw_hash);
-  return isolate->string_forwarding_table()->GetRawHash(isolate, index);
+  return IsHashFieldComputed(field);
 }
 
 uint32_t Name::EnsureRawHash() { return EnsureRawHash(nullptr); }
 
-uint32_t Name::EnsureRawHash(bool* out_one_byte_content) {
+uint32_t Name::EnsureRawHash(std::optional<bool>* out_one_byte_content) {
   // Fast case: has hash code already been computed?
-  uint32_t field = raw_hash_field(kAcquireLoad);
+  uint32_t field = raw_hash_field();
   if (IsHashFieldComputed(field)) return field;
-  // The computed hash might be stored in the forwarding table.
-  if (V8_UNLIKELY(IsForwardingIndex(field))) {
-    return GetRawHashFromForwardingTable(field);
-  }
   // Slow case: compute hash code and set it. Has to be a string.
   return Cast<String>(this)->ComputeAndSetRawHash(out_one_byte_content);
 }
@@ -208,47 +147,28 @@ uint32_t Name::EnsureRawHash(bool* out_one_byte_content) {
 uint32_t Name::EnsureRawHash(
     const SharedStringAccessGuardIfNeeded& access_guard) {
   // Fast case: has hash code already been computed?
-  uint32_t field = raw_hash_field(kAcquireLoad);
+  uint32_t field = raw_hash_field();
   if (IsHashFieldComputed(field)) return field;
-  // The computed hash might be stored in the forwarding table.
-  if (V8_UNLIKELY(IsForwardingIndex(field))) {
-    return GetRawHashFromForwardingTable(field);
-  }
   // Slow case: compute hash code and set it. Has to be a string.
   return Cast<String>(this)->ComputeAndSetRawHash(access_guard);
 }
 
-uint32_t Name::RawHash() {
-  uint32_t field = raw_hash_field(kAcquireLoad);
-  if (V8_UNLIKELY(IsForwardingIndex(field))) {
-    return GetRawHashFromForwardingTable(field);
-  }
-  return field;
-}
-
-uint32_t Name::EnsureHash() { return HashBits::decode(EnsureRawHash()); }
+uint32_t Name::EnsureHash() { return Hash::HashBits::decode(EnsureRawHash()); }
 
 uint32_t Name::EnsureHash(const SharedStringAccessGuardIfNeeded& access_guard) {
-  return HashBits::decode(EnsureRawHash(access_guard));
+  return Hash::HashBits::decode(EnsureRawHash(access_guard));
 }
 
 uint32_t Name::hash() const {
-  uint32_t field = raw_hash_field(kAcquireLoad);
-  if (V8_UNLIKELY(!IsHashFieldComputed(field))) {
-    DCHECK(IsForwardingIndex(field));
-    return HashBits::decode(GetRawHashFromForwardingTable(field));
-  }
-  return HashBits::decode(field);
+  uint32_t field = raw_hash_field();
+  DCHECK(IsHashFieldComputed(field));
+  return Hash::HashBits::decode(field);
 }
 
 bool Name::TryGetHash(uint32_t* hash) const {
-  uint32_t field = raw_hash_field(kAcquireLoad);
+  uint32_t field = raw_hash_field();
   if (IsHashFieldComputed(field)) {
-    *hash = HashBits::decode(field);
-    return true;
-  }
-  if (V8_UNLIKELY(IsForwardingIndex(field))) {
-    *hash = HashBits::decode(GetRawHashFromForwardingTable(field));
+    *hash = Hash::HashBits::decode(field);
     return true;
   }
   return false;

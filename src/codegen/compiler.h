@@ -7,6 +7,8 @@
 
 #include <forward_list>
 #include <memory>
+#include <optional>
+#include <span>
 
 #include "src/ast/ast-value-factory.h"
 #include "src/base/platform/elapsed-timer.h"
@@ -24,6 +26,7 @@
 #include "src/objects/debug-objects.h"
 #include "src/parsing/parse-info.h"
 #include "src/parsing/pending-compilation-error-handler.h"
+#include "src/parsing/scanner.h"  // For Scanner::DebugMagicCommentLocations.
 #include "src/snapshot/code-serializer.h"
 #include "src/utils/allocation.h"
 #include "src/zone/zone.h"
@@ -166,12 +169,17 @@ class V8_EXPORT_PRIVATE Compiler : public AllStatic {
                       ParseRestriction restriction, int parameters_end_pos,
                       int eval_position,
                       ParsingWhileDebugging parsing_while_debugging =
-                          ParsingWhileDebugging::kNo);
+                          ParsingWhileDebugging::kNo,
+                      bool private_name_lookup_skips_outer_class = false);
 
   // Create a function that results from wrapping |source| in a function,
-  // with |arguments| being a list of parameters for that function.
+  // with |script_details.wrapped_arguments| being a list of parameters for that
+  // function and |context_extensions| being a list of objects to wrap the
+  // function's |context| in WithContexts (from outermost to innermost).
   V8_WARN_UNUSED_RESULT static MaybeDirectHandle<JSFunction> GetWrappedFunction(
-      Isolate* isolate, Handle<String> source, DirectHandle<Context> context,
+      Isolate* isolate, Handle<String> source,
+      DirectHandle<NativeContext> context,
+      base::Vector<const DirectHandle<JSReceiver>> context_extensions,
       const ScriptDetails& script_details, AlignedCachedData* cached_data,
       v8::ScriptCompiler::CompileOptions compile_options,
       v8::ScriptCompiler::NoCacheReason no_cache_reason);
@@ -182,13 +190,40 @@ class V8_EXPORT_PRIVATE Compiler : public AllStatic {
                         Handle<i::Object> source, int parameters_end_pos,
                         bool is_code_like);
 
-  // Decompose GetFunctionFromString into two functions, to allow callers to
-  // deal separately with a case of object not handled by the embedder.
-  V8_WARN_UNUSED_RESULT static std::pair<MaybeDirectHandle<String>, bool>
-  ValidateDynamicCompilationSource(Isolate* isolate,
-                                   DirectHandle<NativeContext> context,
-                                   Handle<i::Object> source_object,
-                                   bool is_code_like = false);
+  // Runs the embedder's ModifyCodeGenerationFromStrings callback on {source}.
+  // Returns whether code generation is allowed. When allowed, {source} holds
+  // the source to use.
+  V8_WARN_UNUSED_RESULT static Maybe<bool> ModifyCodeGenerationFromStrings(
+      Isolate* isolate, DirectHandle<NativeContext> context,
+      Handle<i::Object>* source, bool is_code_like);
+
+  struct ValidatedCompilationSource {
+    // Compiled source string when allowed, null if blocked or unhandled.
+    MaybeDirectHandle<String> source;
+    // True when the input was not a String and not handled by the embedder.
+    bool unhandled_object = false;
+  };
+
+  // Spec-aligned helpers corresponding to HostGetCodeForEval and
+  // HostEnsureCanCompileStrings.
+  V8_WARN_UNUSED_RESULT static MaybeDirectHandle<UnionOf<String, Undefined>>
+  GetCodeForEval(Isolate* isolate, DirectHandle<NativeContext> context,
+                 DirectHandle<JSReceiver> argument);
+
+  V8_WARN_UNUSED_RESULT static bool EnsureCanCompileStrings(
+      Isolate* isolate, DirectHandle<NativeContext> callee_context,
+      std::span<const DirectHandle<String>> parameter_strings,
+      DirectHandle<String> body_string, DirectHandle<String> code_string,
+      v8::CodeCompilationType compilation_type,
+      std::span<const DirectHandle<Object>> parameter_args,
+      DirectHandle<Object> body_arg);
+
+  V8_WARN_UNUSED_RESULT static std::optional<ValidatedCompilationSource>
+  ValidateDynamicCompilationSourceForEval(
+      Isolate* isolate, DirectHandle<NativeContext> callee_context,
+      Handle<i::Object> source_object,
+      v8::CodeCompilationType compilation_type);
+
   V8_WARN_UNUSED_RESULT static MaybeDirectHandle<JSFunction>
   GetFunctionFromValidatedString(Isolate* isolate,
                                  DirectHandle<NativeContext> context,
@@ -432,6 +467,12 @@ class OptimizedCompilationJob : public CompilationJob {
     return timer_.Elapsed();
   }
 
+  using RetainedMaps = base::SmallVector<IndirectHandle<Map>, 8>;
+
+  static RetainedMaps CollectRetainedMaps(
+      DirectHandle<Code> code,
+      std::unique_ptr<CanonicalHandlesMap> canonical_handles);
+
  protected:
   // Overridden by the actual implementation.
   virtual Status PrepareJobImpl(Isolate* isolate) = 0;
@@ -440,12 +481,9 @@ class OptimizedCompilationJob : public CompilationJob {
   virtual Status FinalizeJobImpl(Isolate* isolate) = 0;
 
   // Register weak object to optimized code dependencies.
-  GlobalHandleVector<Map> CollectRetainedMaps(Isolate* isolate,
-                                              DirectHandle<Code> code);
-  void RegisterWeakObjectsInOptimizedCode(Isolate* isolate,
-                                          DirectHandle<NativeContext> context,
-                                          DirectHandle<Code> code,
-                                          GlobalHandleVector<Map> maps);
+  void RegisterWeakObjectsInOptimizedCode(
+      Isolate* isolate, DirectHandle<NativeContext> context,
+      DirectHandle<Code> code, base::Vector<const IndirectHandle<Map>> maps);
 
   base::TimeDelta time_taken_to_prepare_;
   base::TimeDelta time_taken_to_execute_;
@@ -649,6 +687,9 @@ class V8_EXPORT_PRIVATE BackgroundCompileTask {
   DeferredFinalizationJobDataList jobs_to_retry_finalization_on_main_thread_;
   base::SmallVector<v8::Isolate::UseCounterFeature, 8> use_counts_;
   int total_preparse_skipped_ = 0;
+  // The source is not available on the background thread, so the debug magic
+  // comment values are created from these locations when finalizing.
+  Scanner::DebugMagicCommentLocations debug_magic_comment_locations_;
 
   // Single function data for top-level function compilation.
   MaybeIndirectHandle<SharedFunctionInfo> input_shared_info_;
@@ -719,7 +760,7 @@ class V8_EXPORT_PRIVATE BackgroundDeserializeTask {
  private:
   Isolate* isolate_for_local_isolate_;
   AlignedCachedData cached_data_;
-  CodeSerializer::OffThreadDeserializeData off_thread_data_;
+  OffThreadDeserializeData off_thread_data_;
   BackgroundMergeTask background_merge_task_;
   TimedHistogram* timer_;
   int64_t background_time_in_microseconds_ = 0;

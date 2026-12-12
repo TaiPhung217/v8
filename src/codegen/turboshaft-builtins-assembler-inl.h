@@ -434,12 +434,10 @@ class FeedbackCollectorReducer : public Next {
   using OperationStorageSlot = compiler::turboshaft::OperationStorageSlot;
 
   V<None> REDUCE(Return)(V<Word32> pop_count,
-                         base::Vector<const OpIndex> return_values,
-                         bool spill_caller_frame_slots) {
+                         base::Vector<const OpIndex> return_values) {
     // Store feedback first, before we return from the function.
     UpdateFeedback();
-    return Next::ReduceReturn(pop_count, return_values,
-                              spill_caller_frame_slots);
+    return Next::ReduceReturn(pop_count, return_values);
   }
 
  private:
@@ -533,8 +531,7 @@ class BuiltinsReducer : public Next {
     __ Bind(__ NewBlock());
     // Eagerly emit all parameters such that they are guaranteed to be in the
     // entry block (assembler will cache them).
-    const compiler::CallDescriptor* desc =
-        __ data() -> builtin_call_descriptor();
+    const compiler::CallDescriptor* desc = __ data()->builtin_call_descriptor();
     for (int i = 0; i < static_cast<int>(desc->ParameterCount()); ++i) {
       __ Parameter(i, RegisterRepresentation::FromMachineType(
                           desc->GetParameterType(i)));
@@ -542,6 +539,10 @@ class BuiltinsReducer : public Next {
     // TODO(nicohartmann): CSA tracks some debug information here.
     // Emit stack check.
     if (Builtins::KindOf(builtin_id) == Builtins::TFJ_TSA) {
+      // JS trampolines require loading the dynamic JS parameter count before
+      // the stack check (see CodeStubAssembler::EmitBuiltinProlog) and are not
+      // currently supported in TSA.
+      DCHECK(!Builtins::IsJSTrampoline(builtin_id));
       __ PerformStackCheck(__ JSContextParameter());
     }
   }
@@ -1045,8 +1046,7 @@ class BuiltinsReducer : public Next {
   }
 
   V<String> StringConstant(const char* str) {
-    Handle<String> internalized_string =
-        factory()->InternalizeString(base::OneByteVector(str));
+    Handle<String> internalized_string = factory()->InternalizeString(str);
     __ CanonicalizeEmbeddedBuiltinsConstantIfNeeded(internalized_string);
     return V<String>::Cast(__ HeapConstantNoHole(internalized_string));
   }
@@ -1220,7 +1220,7 @@ class BuiltinsReducer : public Next {
 
  private:
   compiler::turboshaft::OperationMatcher matcher_{__ data()->graph()};
-  Isolate* isolate() { return __ data() -> isolate(); }
+  Isolate* isolate() { return __ data()->isolate(); }
   Factory* factory() { return isolate()->factory(); }
 };
 

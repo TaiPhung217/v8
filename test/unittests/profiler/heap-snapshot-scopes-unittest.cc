@@ -285,8 +285,8 @@ class HeapSnapshotScopesTest : public TestWithContext {
       EXPECT_EQ(curr_scope->scope_id, ctx_scope_id);
 
       if (curr_scope->variables.empty()) {
-        // Context variable emission was disabled for this scope (e.g., class
-        // scope or a scope containing/enclosing direct eval).
+        // Context variable emission was disabled for this scope (e.g., script
+        // scope, class scope, or a scope containing/enclosing direct eval).
       } else {
         int local_count = scope_info->ContextLocalCount();
         EXPECT_EQ(curr_scope->variables.size(),
@@ -506,20 +506,15 @@ TEST_F(HeapSnapshotScopesTest, GlobalVariables) {
   TakeHeapSnapshot();
   const SnapshotSourceScopeData* inner = GetScopeForClosure(*inner_fn);
 
-  // Script scope contains lexical variables (let and const) in context vars.
+  // Script scope contains global lexical variables (let and const) that can be
+  // accessed across different scripts, for which uses are not tracked.
+  // Therefore, context variables are omitted for script scopes to disable dead
+  // context analysis.
   const SnapshotSourceScopeData* script_scope = inner->parent;
   ASSERT_NE(nullptr, script_scope);
   EXPECT_EQ(0, script_scope->depth);
   EXPECT_EQ(nullptr, script_scope->parent);
-  EXPECT_NE(nullptr, script_scope->FindVariable("scriptConst"));
-  // Global var is on the global object, not in script context.
-  EXPECT_EQ(nullptr, script_scope->FindVariable("scriptVar"));
-
-  const VariableDefinition* let_var = script_scope->FindVariable("scriptLet");
-  const VariableDefinition* const_var =
-      script_scope->FindVariable("scriptConst");
-  AssertUses(let_var, {inner});
-  AssertUses(const_var, {inner});
+  EXPECT_TRUE(script_scope->variables.empty());
   CheckContextSlots(inner_fn);
 }
 
@@ -1228,6 +1223,45 @@ TEST_F(HeapSnapshotScopesTest, WithStatement) {
   AssertUses(outer_captured, {inner_scope});
 
   CheckContextSlots(inner_fn);
+}
+
+TEST_F(HeapSnapshotScopesTest, ConsStringScriptSource) {
+  Factory* factory = i_isolate()->factory();
+  for (bool two_byte : {false, true}) {
+    const char* part1 = "function outer() {\n  let outerCaptured = '";
+    const char* part2 = two_byte
+                            ? "\xe2\x98\x83';\n  return function inner() {\n"
+                              "    return outerCaptured;\n  };\n}\nouter();\n"
+                            : "ok';\n  return function inner() {\n"
+                              "    return outerCaptured;\n  };\n}\nouter();\n";
+    std::string full_source = std::string(part1) + part2;
+    DirectHandle<JSFunction> inner_fn = RunJSForClosure(full_source.c_str());
+
+    DirectHandle<Script> script(Cast<Script>(inner_fn->shared()->script()),
+                                i_isolate());
+    DirectHandle<String> first = factory->NewStringFromAsciiChecked(part1);
+    DirectHandle<String> second =
+        factory->NewStringFromUtf8(part2).ToHandleChecked();
+    DirectHandle<String> cons_source =
+        factory->NewConsString(first, second).ToHandleChecked();
+    ASSERT_FALSE(cons_source->IsFlat());
+    ASSERT_EQ(two_byte, !cons_source->IsOneByteRepresentation());
+    script->set_source(*cons_source);
+
+    TakeHeapSnapshot();
+
+    // Reparsing for snapshot scopes must not flatten the ConsString on-heap.
+    EXPECT_FALSE(cons_source->IsFlat());
+
+    const SnapshotSourceScopeData* inner_scope = GetScopeForClosure(*inner_fn);
+    ASSERT_NE(nullptr, inner_scope);
+    const SnapshotSourceScopeData* outer_scope = inner_scope->parent;
+    ASSERT_NE(nullptr, outer_scope);
+    const VariableDefinition* outer_captured =
+        outer_scope->FindVariable("outerCaptured");
+    ASSERT_NE(nullptr, outer_captured);
+    AssertUses(outer_captured, {inner_scope});
+  }
 }
 
 }  // namespace v8::internal

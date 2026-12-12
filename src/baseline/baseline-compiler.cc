@@ -5,6 +5,8 @@
 #include "src/baseline/baseline-compiler.h"
 
 #include <algorithm>
+#include <bit>
+#include <limits>
 #include <optional>
 #include <type_traits>
 
@@ -207,6 +209,10 @@ struct ArgumentSettingHelper<Descriptor, ArgIndex, true, Arg, Args...> {
     static_assert(ArgIndex < Descriptor::GetRegisterParameterCount());
     Register target = Descriptor::GetRegisterParameter(ArgIndex);
     CheckSettingDoesntClobber(target, args...);
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+    // A later argument may still read the cache.
+    DCHECK(!masm->RegCacheUses(target));
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
     masm->Move(target, arg);
     ArgumentSettingHelper<Descriptor, ArgIndex + 1,
                           (ArgIndex + 1 <
@@ -225,7 +231,11 @@ struct ArgumentSettingHelper<Descriptor, ArgIndex, true,
     for (int i = 0; ArgIndex + i < Descriptor::GetRegisterParameterCount();
          ++i) {
       Register target = Descriptor::GetRegisterParameter(ArgIndex + i);
-      masm->Move(target, masm->RegisterFrameOperand(list[i]));
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+      DCHECK(!masm->RegCacheUses(target));
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
+      // Cache-aware overload.
+      masm->Move(target, list[i]);
     }
   }
 };
@@ -311,16 +321,21 @@ BaselineCompiler::BaselineCompiler(
       allow_sparkplug_plus_(v8_flags.sparkplug_plus &&
                             local_isolate->is_short_builtin_calls_enabled()),
       labels_(zone_.AllocateArray<Label>(bytecode_->length())),
-      label_tags_(2 * bytecode_->length(), &zone_) {
+      label_tags_(kLabelTagsPerOffset * bytecode_->length(), &zone_) {
   // Empirically determined expected size of the offset table at the 95th %ile,
   // based on the size of the bytecode, to be:
   //
   //   16 + (bytecode size) / 4
   bytecode_offset_table_builder_.Reserve(
-      base::bits::RoundUpToPowerOfTwo(16 + bytecode_->Size() / 4));
+      std::bit_ceil<size_t>(16 + bytecode_->Size() / 4));
 }
 
 void BaselineCompiler::GenerateCode() {
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+  if (v8_flags.sparkplug_reg_cache) {
+    reg_cache_pool_ = detail::ChooseRegCachePool();
+  }
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
   {
     RCS_BASELINE_SCOPE(PreVisit);
     // Mark exception handlers as valid indirect jump targets. This is required
@@ -334,6 +349,7 @@ void BaselineCompiler::GenerateCode() {
     }
     iterator_.Reset();
   }
+  SelectRegCacheSlots();
 
   // No code generated yet.
   DCHECK_EQ(__ pc_offset(), 0);
@@ -530,8 +546,324 @@ void BaselineCompiler::AddPosition() {
   bytecode_offset_table_builder_.AddPosition(__ pc_offset());
 }
 
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+namespace {
+// True if the Sparkplug visitor for `bc` neither calls nor Binds, so copies
+// survive it. VisitSingleBytecode DCHECKs this; keep the list explicit rather
+// than derived from Ignition's side-effect ranges.
+bool IsRegCacheTransparent(interpreter::Bytecode bc) {
+  switch (bc) {
+#define SHORT_STAR_CASE(Name, ...) case interpreter::Bytecode::k##Name:
+    SHORT_STAR_BYTECODE_LIST(SHORT_STAR_CASE)
+#undef SHORT_STAR_CASE
+    case interpreter::Bytecode::kLdar:
+    case interpreter::Bytecode::kStar:
+    case interpreter::Bytecode::kMov:
+    case interpreter::Bytecode::kLdaZero:
+    case interpreter::Bytecode::kLdaSmi:
+    case interpreter::Bytecode::kLdaUndefined:
+    case interpreter::Bytecode::kLdaNull:
+    case interpreter::Bytecode::kLdaTheHole:
+    case interpreter::Bytecode::kLdaTdzHole:
+    case interpreter::Bytecode::kLdaTrue:
+    case interpreter::Bytecode::kLdaFalse:
+    case interpreter::Bytecode::kLdaConstant:
+    case interpreter::Bytecode::kLdaContextSlotNoCell:
+    case interpreter::Bytecode::kLdaImmutableContextSlot:
+    case interpreter::Bytecode::kLdaCurrentContextSlotNoCell:
+    case interpreter::Bytecode::kLdaImmutableCurrentContextSlot:
+    case interpreter::Bytecode::kPushContext:
+    case interpreter::Bytecode::kPopContext:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Which operands of a bytecode are register inputs / outputs, one bit per
+// operand index. Built at compile time from BYTECODE_LIST so the scan can skip
+// the (mostly non-register) operands without decoding their types.
+struct RegisterOperandMask {
+  uint8_t inputs = 0;
+  uint8_t outputs = 0;
+};
+
+constexpr bool IsRegisterInput(interpreter::OperandType type) {
+  switch (type) {
+#define CASE(Name, _) case interpreter::OperandType::k##Name:
+    REGISTER_INPUT_OPERAND_TYPE_LIST(CASE)
+    CASE(RegInOut, _)
+#undef CASE
+    return true;
+    default:
+      return false;
+  }
+}
+
+constexpr bool IsRegisterOutput(interpreter::OperandType type) {
+  switch (type) {
+#define CASE(Name, _) case interpreter::OperandType::k##Name:
+    REGISTER_OUTPUT_OPERAND_TYPE_LIST(CASE)
+    CASE(RegInOut, _)
+#undef CASE
+    return true;
+    default:
+      return false;
+  }
+}
+
+template <interpreter::OperandType... kTypes>
+constexpr RegisterOperandMask RegisterOperandMaskOf() {
+  constexpr int kCount = sizeof...(kTypes);
+  static_assert(kCount <= interpreter::Bytecodes::kMaxOperands);
+  // kNone keeps the array non-empty for operand-less bytecodes.
+  constexpr interpreter::OperandType kList[] = {
+      kTypes..., interpreter::OperandType::kNone};
+  RegisterOperandMask mask;
+  for (int i = 0; i < kCount; ++i) {
+    if (IsRegisterInput(kList[i])) mask.inputs |= 1 << i;
+    if (IsRegisterOutput(kList[i])) mask.outputs |= 1 << i;
+  }
+  return mask;
+}
+
+// BYTECODE_LIST spells operand types unqualified.
+using interpreter::OperandType;
+
+constexpr RegisterOperandMask kRegisterOperandMasks[] = {
+#define MASK(Name, ImplicitUse, ...) RegisterOperandMaskOf<__VA_ARGS__>(),
+    BYTECODE_LIST(MASK, MASK)
+#undef MASK
+};
+static_assert(arraysize(kRegisterOperandMasks) ==
+              interpreter::Bytecodes::kBytecodeCount);
+
+// True if operand `operand_index` of `bc` is read from its stack slot directly.
+bool OperandBypassesRegCacheReadPath(interpreter::Bytecode bc,
+                                     int operand_index) {
+  switch (bc) {
+    case interpreter::Bytecode::kTestReferenceEqual:
+      return operand_index == 0;
+    case interpreter::Bytecode::kJumpIfForInDone:
+    case interpreter::Bytecode::kJumpIfForInDoneConstant:
+      return operand_index == 2;
+    case interpreter::Bytecode::kForInStep:
+      return operand_index == 0;
+    case interpreter::Bytecode::kSuspendGenerator:
+      return operand_index == 1;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
+namespace reg_cache {
+
+RegisterIndexSpace::RegisterIndexSpace(Handle<BytecodeArray> bytecode)
+    : lo_(std::min({interpreter::Register::FromParameterIndex(
+                        std::max(0, bytecode->parameter_count() - 1))
+                        .index(),
+                    interpreter::Register::function_closure().index(),
+                    interpreter::Register::current_context().index(),
+                    interpreter::Register::bytecode_array().index(),
+                    interpreter::Register::bytecode_offset().index(),
+                    interpreter::Register::feedback_vector().index(),
+                    interpreter::Register::argument_count().index()})),
+      hi_(bytecode->register_count()) {}
+
+WindowAllocator::WindowAllocator(const RegisterIndexSpace& space, int pool_size,
+                                 RegCacheSlotRemaps* remaps, Zone* zone)
+    : space_(space),
+      pool_size_(pool_size),
+      remaps_(remaps),
+      open_(space.size(), OpenEvent{-1, 0, 0, -1, -1}, zone),
+      open_regs_(zone),
+      live_ranges_(zone) {}
+
+void WindowAllocator::Open(int reg_index, int offset, int bc_index) {
+  const int dense = space_.Dense(reg_index);
+  DCHECK_LT(open_[dense].hits, 0);
+  open_[dense] =
+      OpenEvent{0, offset, bc_index, -1, static_cast<int>(open_regs_.size())};
+  open_regs_.push_back(dense);
+}
+
+void WindowAllocator::Hit(int reg_index, int bc_index) {
+  const int dense = space_.Dense(reg_index);
+  if (open_[dense].hits < 0) return;
+  OpenEvent& ev = open_[dense];
+  ev.last_hit_bc_index = bc_index;
+  ev.hits++;
+}
+
+void WindowAllocator::Settle(int reg_index) {
+  const int dense = space_.Dense(reg_index);
+  if (open_[dense].hits < 0) return;
+  RecordLiveRange(open_[dense], reg_index);
+  open_[dense].hits = -1;
+  // Swap-remove in O(1).
+  const int pos = open_[dense].open_regs_pos;
+  DCHECK_EQ(open_regs_[pos], dense);
+  const int last = open_regs_.back();
+  open_regs_[pos] = last;
+  open_[last].open_regs_pos = pos;
+  open_regs_.pop_back();
+}
+
+void WindowAllocator::FlushWindow() {
+  if (!open_regs_.empty()) {
+    // Order is irrelevant: Allocate() sorts by (open_bc, reg_index).
+    for (int dense : open_regs_)
+      RecordLiveRange(open_[dense], space_.Sparse(dense));
+    for (int dense : open_regs_) open_[dense].hits = -1;
+    open_regs_.clear();
+  }
+  Allocate();
+  live_ranges_.clear();
+}
+
+void WindowAllocator::RecordLiveRange(const OpenEvent& ev, int reg_index) {
+  if (ev.hits < 1) return;
+  live_ranges_.push_back(LiveRange{ev.open_bc_index, ev.last_hit_bc_index,
+                                   static_cast<uint32_t>(ev.open_offset),
+                                   reg_index});
+}
+
+// Greedy interval scheduling. A slot frees strictly after its occupant's last
+// read; a register keeps the slot it already owns.
+void WindowAllocator::Allocate() {
+  if (live_ranges_.empty()) return;
+  if (live_ranges_.size() > 1) {
+    std::sort(live_ranges_.begin(), live_ranges_.end(),
+              [](const LiveRange& a, const LiveRange& b) {
+                return a.open_bc != b.open_bc ? a.open_bc < b.open_bc
+                                              : a.reg_index < b.reg_index;
+              });
+  }
+  int slot_free_at[BaselineAssembler::kMaxRegCacheRegs];
+  interpreter::Register slot_reg[BaselineAssembler::kMaxRegCacheRegs];
+  for (int p = 0; p < pool_size_; ++p) {
+    slot_free_at[p] = std::numeric_limits<int>::min();
+    slot_reg[p] = interpreter::Register::invalid_value();
+  }
+  for (const LiveRange& range : live_ranges_) {
+    const interpreter::Register reg(range.reg_index);
+    int chosen = -1;
+    for (int p = 0; p < pool_size_; ++p) {
+      if (slot_reg[p] == reg) {
+        // Equal when one bytecode reads, then rewrites, the register.
+        DCHECK_LE(slot_free_at[p], range.open_bc);
+        chosen = p;
+        break;
+      }
+    }
+    if (chosen < 0) {
+      for (int p = 0; p < pool_size_; ++p) {
+        if (slot_free_at[p] < range.open_bc) {
+          chosen = p;
+          break;
+        }
+      }
+    }
+    if (chosen < 0) continue;  // Pool exhausted.
+    slot_free_at[chosen] = range.last_hit_bc;
+    slot_reg[chosen] = reg;
+    remaps_->push_back(RegCacheSlotRemap{range.open_offset,
+                                         static_cast<uint8_t>(chosen), reg});
+  }
+}
+
+void ScanRegCacheWindows(Handle<BytecodeArray> bytecode,
+                         interpreter::BytecodeArrayIterator& it, int pool_size,
+                         const BitVector& label_tags,
+                         RegCacheSlotRemaps* remaps, Zone* zone) {
+  DCHECK_GE(pool_size, 1);
+  DCHECK_LE(pool_size, BaselineAssembler::kMaxRegCacheRegs);
+  const RegisterIndexSpace space(bytecode);
+
+  WindowAllocator allocator(space, pool_size, remaps, zone);
+
+  int bc_index = 0;
+
+  for (; !it.done(); it.Advance()) {
+    int offset = it.current_offset();
+    if (IsAnyJumpTarget(label_tags, offset)) allocator.EndWindow();
+
+    interpreter::Bytecode bc = it.current_bytecode();
+    // A boundary bytecode still belongs to its window.
+    const bool boundary = !IsRegCacheTransparent(bc);
+
+    // Visit only the register operands.
+    const RegisterOperandMask mask =
+        kRegisterOperandMasks[static_cast<size_t>(bc)];
+#ifdef DEBUG
+    for (int i = 0; i < interpreter::Bytecodes::NumberOfOperands(bc); ++i) {
+      interpreter::OperandType t =
+          interpreter::Bytecodes::GetOperandType(bc, i);
+      DCHECK_EQ(((mask.inputs >> i) & 1) != 0,
+                interpreter::Bytecodes::IsRegisterInputOperandType(t));
+      DCHECK_EQ(((mask.outputs >> i) & 1) != 0,
+                interpreter::Bytecodes::IsRegisterOutputOperandType(t));
+    }
+#endif
+    for (unsigned todo = mask.inputs | mask.outputs; todo != 0;
+         todo &= todo - 1) {
+      const int i = base::bits::CountTrailingZeros(todo);
+      const bool is_input = (mask.inputs >> i) & 1;
+      const bool is_output = (mask.outputs >> i) & 1;
+      // Move() and Push() both read through the cache.
+      const bool reads_via_cache = !OperandBypassesRegCacheReadPath(bc, i);
+
+      interpreter::Register first = it.GetRegisterOperand(i);
+      // Covers lists, pairs and triples.
+      const uint32_t range = it.GetRegisterOperandRange(i);
+      for (uint32_t r = 0; r < range; ++r) {
+        interpreter::Register reg(first.index() + static_cast<int>(r));
+        if (reg.is_current_context() || reg.is_function_closure()) continue;
+
+        // Copies open on stores only.
+        if (is_input && reads_via_cache && allocator.IsOpen(reg.index())) {
+          allocator.Hit(reg.index(), bc_index);
+        }
+        if (is_output) {
+          allocator.Settle(reg.index());
+          if (!boundary) allocator.Open(reg.index(), offset, bc_index);
+        }
+      }
+    }
+    // Short Star has no register operand.
+    if (interpreter::Bytecodes::IsShortStar(bc)) {
+      interpreter::Register reg = interpreter::Register::FromShortStar(bc);
+      allocator.Settle(reg.index());
+      if (!boundary) allocator.Open(reg.index(), offset, bc_index);
+    }
+    if (boundary) allocator.EndWindow();
+    ++bc_index;
+  }
+  allocator.EndWindow();
+}
+}  // namespace reg_cache
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
+
+void BaselineCompiler::SelectRegCacheSlots() {
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+  const BaselineAssembler::RegCachePoolChoice& pool = reg_cache_pool_;
+  if (pool.size <= 0) return;
+  RCS_BASELINE_SCOPE(SelectRegCache);
+
+  reg_cache::ScanRegCacheWindows(bytecode_, iterator_, pool.size, label_tags_,
+                                 &reg_cache_remaps_, &zone_);
+  iterator_.Reset();
+  if (reg_cache_remaps_.empty()) return;
+  reg_cache_remap_cursor_ = 0;
+  basm_.ConfigureRegCachePool(pool);
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
+}
+
 void BaselineCompiler::PreVisitSingleBytecode() {
-  switch (iterator().current_bytecode()) {
+  interpreter::Bytecode bytecode = iterator().current_bytecode();
+  switch (bytecode) {
     case interpreter::Bytecode::kJumpLoop:
       EnsureLabel(iterator().GetJumpTargetOffset(),
                   MarkAsIndirectJumpTarget{true});
@@ -539,6 +871,19 @@ void BaselineCompiler::PreVisitSingleBytecode() {
     default:
       break;
   }
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+  // SelectRegCacheSlots needs all jump targets before Visit labels them.
+  if (reg_cache_pool_.size > 0) {
+    if (interpreter::Bytecodes::IsSwitch(bytecode)) {
+      for (interpreter::JumpTableTargetOffset target :
+           iterator().GetJumpTableTargetOffsets()) {
+        EnsureLabel(target.target_offset);
+      }
+    } else if (interpreter::Bytecodes::IsForwardJump(bytecode)) {
+      EnsureLabel(iterator().GetJumpTargetOffset());
+    }
+  }
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
 }
 
 void BaselineCompiler::VisitSingleBytecode() {
@@ -551,6 +896,29 @@ void BaselineCompiler::VisitSingleBytecode() {
   if (IsIndirectJumpTarget(offset)) {
     __ JumpTarget();
   }
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+  // Indirect targets are merges without a Bind.
+  if (IsIndirectJumpTarget(offset)) {
+    __ InvalidateRegCache();
+  }
+
+  // Jump targets were invalidated above (Bind) and the previous
+  // non-transparent bytecode invalidated at its end.
+  if (!reg_cache_remaps_.empty()) {
+    // Apply this offset's remaps; only those entries may mirror stores.
+    BaselineAssembler::RegCacheMask reuse_mask = 0;
+    while (reg_cache_remap_cursor_ < reg_cache_remaps_.size() &&
+           reg_cache_remaps_[reg_cache_remap_cursor_].offset <=
+               static_cast<uint32_t>(offset)) {
+      const RegCacheSlotRemap& remap =
+          reg_cache_remaps_[reg_cache_remap_cursor_++];
+      DCHECK_EQ(remap.offset, static_cast<uint32_t>(offset));
+      __ RemapRegCacheSlot(remap.pool_index, remap.reg);
+      reuse_mask |= 1u << remap.pool_index;
+    }
+    __ set_reg_cache_reuse_mask(reuse_mask);
+  }
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
 
   ASM_CODE_COMMENT_STRING(&masm_, [&]() {
     std::ostringstream str;
@@ -576,16 +944,23 @@ void BaselineCompiler::VisitSingleBytecode() {
 #ifdef DEBUG
     std::optional<EnsureAccumulatorPreservedScope> accumulator_preserved_scope;
     // We should make sure to preserve the accumulator whenever the bytecode
-    // isn't registered as writing to it. We can't do this for jumps or switches
-    // though, since the control flow would not match the control flow of this
-    // scope.
+    // isn't registered as writing to it. We can't do this for jumps, switches,
+    // returns, unconditional throws, or aborts though, since control flow does
+    // not fall through to the end of this scope.
     if (v8_flags.slow_debug_code &&
         !interpreter::Bytecodes::WritesOrClobbersAccumulator(bytecode) &&
         !interpreter::Bytecodes::IsJump(bytecode) &&
-        !interpreter::Bytecodes::IsSwitch(bytecode)) {
+        !interpreter::Bytecodes::IsSwitch(bytecode) &&
+        !interpreter::Bytecodes::Returns(bytecode) &&
+        !interpreter::Bytecodes::UnconditionallyThrows(bytecode) &&
+        bytecode != interpreter::Bytecode::kAbort) {
       accumulator_preserved_scope.emplace(&basm_);
     }
 #endif  // DEBUG
+
+#if defined(V8_ENABLE_SPARKPLUG_REG_CACHE) && defined(DEBUG)
+    const uint32_t reg_cache_invalidations = __ reg_cache_invalidations();
+#endif
 
     switch (bytecode) {
 #define BYTECODE_CASE(name, ...)       \
@@ -595,6 +970,14 @@ void BaselineCompiler::VisitSingleBytecode() {
       BYTECODE_LIST(BYTECODE_CASE, BYTECODE_CASE)
 #undef BYTECODE_CASE
     }
+
+#ifdef V8_ENABLE_SPARKPLUG_REG_CACHE
+    // The scan keeps copies alive across transparent bytecodes only.
+    DCHECK_IMPLIES(IsRegCacheTransparent(bytecode),
+                   __ reg_cache_invalidations() == reg_cache_invalidations);
+    // Not every window boundary Binds or calls (e.g. a conditional jump).
+    if (!IsRegCacheTransparent(bytecode)) __ InvalidateRegCache();
+#endif  // V8_ENABLE_SPARKPLUG_REG_CACHE
   }
 
 #ifdef DEBUG
@@ -622,9 +1005,11 @@ void BaselineCompiler::VerifyFrame() {
       Label is_smi, is_ok;
       __ JumpIfSmi(scratch, &is_smi);
       __ JumpIfObjectTypeFast(kEqual, scratch, FEEDBACK_VECTOR_TYPE, &is_ok);
-      __ Bind(&is_smi);
+      // Not merges: binding through basm_ would drop the cache and hide
+      // stale-cache bugs under --slow-debug-code.
+      masm_.bind(&is_smi);
       __ masm()->Abort(AbortReason::kExpectedFeedbackVector);
-      __ Bind(&is_ok);
+      masm_.bind(&is_ok);
     }
 
     // TODO(leszeks): More verification.
@@ -685,19 +1070,12 @@ void BaselineCompiler::UpdateInterruptBudgetAndJumpToLabel(
 }
 
 void BaselineCompiler::JumpIfRoot(RootIndex root) {
-  Label dont_jump;
-  __ JumpIfNotRoot(kInterpreterAccumulatorRegister, root, &dont_jump,
-                   Label::kNear);
-  __ Jump(BuildForwardJumpLabel());
-  __ Bind(&dont_jump);
+  __ JumpIfRoot(kInterpreterAccumulatorRegister, root, BuildForwardJumpLabel());
 }
 
 void BaselineCompiler::JumpIfNotRoot(RootIndex root) {
-  Label dont_jump;
-  __ JumpIfRoot(kInterpreterAccumulatorRegister, root, &dont_jump,
-                Label::kNear);
-  __ Jump(BuildForwardJumpLabel());
-  __ Bind(&dont_jump);
+  __ JumpIfNotRoot(kInterpreterAccumulatorRegister, root,
+                   BuildForwardJumpLabel());
 }
 
 Label* BaselineCompiler::BuildForwardJumpLabel() {
@@ -1211,6 +1589,14 @@ void BaselineCompiler::VisitDefineNamedOwnProperty() {
       FeedbackSlotAsTagged(2));         // slot
 }
 
+void BaselineCompiler::VisitDefineNamedOwnPropertyInLiteral() {
+  CallBuiltin<Builtin::kDefineNamedOwnInLiteralICBaseline>(
+      RegisterOperand(0),               // object
+      Constant<Name>(1),                // name
+      kInterpreterAccumulatorRegister,  // value
+      FeedbackSlotAsTagged(2));         // slot
+}
+
 void BaselineCompiler::VisitSetKeyedProperty() {
   // KeyedStoreIC is currently a base class for multiple keyed property store
   // operations and contains mixed logic for set and define operations,
@@ -1267,9 +1653,27 @@ void BaselineCompiler::VisitDefineKeyedOwnPropertyInLiteral() {
   using Feedback = BinaryOperationFeedback;                                 \
   auto feedback_index_offset =                                              \
       iterator().GetEmbeddedFeedbackOffset(kEmbeddedFeedbackOperandIndex);  \
+  auto feedback_type =                                                      \
+      Feedback::DecodeTypeIndex(static_cast<Feedback::TypeIndex>(           \
+          EmbeddedFeedback(kEmbeddedFeedbackOperandIndex)));                \
+  /* Use a lambda to discard the helper call for non-Smi operators. */      \
+  if ([&](auto lhs, auto rhs) {                                             \
+        if constexpr (std::is_same_v<decltype(rhs), Tagged<Smi>> &&         \
+                      (IsInlineSmiArithmeticBinaryOperationSupported(       \
+                           Operation::k##Name) ||                           \
+                       IsInlineSmiBitwiseBinaryOperationSupported(          \
+                           Operation::k##Name))) {                          \
+          return TryEmitInlineSmiBinaryOperation<                           \
+              Operation::k##Name, Builtin::k##Name##_SignedSmall_Baseline,  \
+              Builtin::k##GenericName##_Generic_Baseline>(                  \
+              feedback_type, feedback_index_offset, lhs, rhs);              \
+        }                                                                   \
+        return false;                                                       \
+      }(Lhs, Rhs)) {                                                        \
+    return;                                                                 \
+  }                                                                         \
   if (allow_sparkplug_plus_) {                                              \
-    switch (Feedback::DecodeTypeIndex(static_cast<Feedback::TypeIndex>(     \
-        EmbeddedFeedback(kEmbeddedFeedbackOperandIndex)))) {                \
+    switch (feedback_type) {                                                \
       TypedStubList(TYPED_BINOP_CASE, Name, Lhs, Rhs) default               \
           : CallBuiltin<Builtin::k##GenericName##_Generic_Baseline>(        \
                 Lhs, Rhs, feedback_index_offset);                           \
@@ -1476,6 +1880,43 @@ void BaselineCompiler::VisitShiftRightLogicalSmi() {
 #undef VISIT_TYPED_BINARY_OPERATION
 
 #ifdef V8_ENABLE_SPARKPLUG_PLUS
+template <Operation kOperation, Builtin kSmiBuiltin, Builtin kGenericBuiltin>
+bool BaselineCompiler::TryEmitInlineSmiBinaryOperation(
+    BinaryOperationFeedback::Type feedback_type, int feedback_index_offset,
+    Register lhs, Tagged<Smi> rhs) {
+  if constexpr (!IsInlineSmiArithmeticBinaryOperationSupported(kOperation) &&
+                !IsInlineSmiBitwiseBinaryOperationSupported(kOperation)) {
+    return false;
+  }
+  if (!v8_flags.sparkplug_inline_smi ||
+      feedback_type != BinaryOperationFeedback::Type::kSignedSmall) {
+    return false;
+  }
+
+  DCHECK_EQ(lhs, kInterpreterAccumulatorRegister);
+  ASM_CODE_COMMENT_STRING(&masm_, "inlined Smi binary immediate fast path");
+  Label slow, done;
+  __ JumpIfNotSmi(lhs, &slow, Label::kNear);
+  if constexpr (IsInlineSmiArithmeticBinaryOperationSupported(kOperation)) {
+    __ SmiAddSubAndJumpIfOverflow(kInterpreterAccumulatorRegister, lhs, rhs,
+                                  kOperation, &slow, Label::kNear);
+  } else if constexpr (IsInlineSmiBitwiseBinaryOperationSupported(kOperation)) {
+    __ SmiBitwiseOp(lhs, rhs, kOperation);
+  } else {
+    UNREACHABLE();
+  }
+  __ Jump(&done, Label::kNear);
+
+  __ Bind(&slow);
+  if (allow_sparkplug_plus_) {
+    CallBuiltin<kSmiBuiltin>(lhs, rhs, feedback_index_offset);
+  } else {
+    CallBuiltin<kGenericBuiltin>(lhs, rhs, feedback_index_offset);
+  }
+  __ Bind(&done);
+  return true;
+}
+
 template <Operation kOperation, Builtin kSmiBuiltin, Builtin kGenericBuiltin>
 bool BaselineCompiler::TryEmitInlineSmiUnary(
     BinaryOperationFeedback::Type feedback_type, int feedback_index_offset) {
@@ -1878,27 +2319,25 @@ void BaselineCompiler::VisitIntrinsicAsyncFunctionResolve(
 
 void BaselineCompiler::VisitIntrinsicGeneratorYieldResult(
     interpreter::RegisterList args) {
-  Register value = WriteBarrierDescriptor::ValueRegister();
   Register generator = WriteBarrierDescriptor::ObjectRegister();
-  DCHECK(!AreAliased(value, generator, kInterpreterAccumulatorRegister));
+  DCHECK(!AreAliased(generator, kInterpreterAccumulatorRegister));
 
   Label allocate, done;
 
   __ LoadRegister(generator, args[1]);  // generator
 
-  // Check whether the generator user asked to skip result allocation
-  // (yielded_value_ == TheHole).
+  // Check whether the caller asked to skip result allocation
+  // (resume_mode_ == kNextTrySkipAlloc).
   __ LoadTaggedField(kInterpreterAccumulatorRegister, generator,
-                     offsetof(JSGeneratorObject, yielded_value_));
-  __ JumpIfNotRoot(kInterpreterAccumulatorRegister, RootIndex::kTheHoleValue,
-                   &allocate);
+                     offsetof(JSGeneratorObject, resume_mode_));
+  __ JumpIfSmi(kNotEqual, kInterpreterAccumulatorRegister,
+               Smi::FromInt(JSGeneratorObject::kNextTrySkipAlloc), &allocate);
 
-  // Skip allocation: store value into yielded_value_.
-  __ LoadRegister(value, args[0]);  // value
-  __ StoreTaggedFieldWithWriteBarrier(
-      generator, offsetof(JSGeneratorObject, yielded_value_), value);
-
-  __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kTheHoleValue);
+  // Skip allocation: ack handshake and return bare value.
+  __ StoreTaggedSignedField(generator,
+                            offsetof(JSGeneratorObject, resume_mode_),
+                            Smi::FromInt(JSGeneratorObject::kNextAllocSkipped));
+  __ LoadRegister(kInterpreterAccumulatorRegister, args[0]);  // value
   __ Jump(&done);
 
   __ Bind(&allocate);
@@ -1979,6 +2418,33 @@ void BaselineCompiler::VisitConstructForwardAllArgs() {
 }
 
 #ifdef V8_ENABLE_SPARKPLUG_PLUS
+std::optional<BaselineCompiler::CompareBranchCandidate>
+BaselineCompiler::GetCompareBranchCandidate() {
+#ifdef V8_TRACE_UNOPTIMIZED
+  if (v8_flags.trace_baseline_exec) return std::nullopt;
+#endif
+#ifdef V8_DUMPLING
+  if (v8_flags.sparkplug_dumping) return std::nullopt;
+#endif
+  if (v8_flags.slow_debug_code) return std::nullopt;
+
+  DisallowGarbageCollection no_gc;
+  interpreter::BytecodeArrayIterator next_iterator = iterator().Clone(no_gc);
+  next_iterator.Advance();
+  switch (next_iterator.current_bytecode()) {
+    case interpreter::Bytecode::kJumpIfTrue:
+    case interpreter::Bytecode::kJumpIfTrueConstant:
+      return CompareBranchCandidate{next_iterator.GetJumpTargetOffset(),
+                                    next_iterator.next_offset()};
+    case interpreter::Bytecode::kJumpIfFalse:
+    case interpreter::Bytecode::kJumpIfFalseConstant:
+      return CompareBranchCandidate{next_iterator.next_offset(),
+                                    next_iterator.GetJumpTargetOffset()};
+    default:
+      return std::nullopt;
+  }
+}
+
 template <Operation kOperation, Builtin kSmiBuiltin, Builtin kGenericBuiltin>
 bool BaselineCompiler::TryEmitInlineSmiCompare(
     CompareOperationFeedback::Type feedback_type, int feedback_index_offset) {
@@ -1991,51 +2457,59 @@ bool BaselineCompiler::TryEmitInlineSmiCompare(
   }
 
   ASM_CODE_COMMENT_STRING(&masm_, "inlined Smi compare fast path");
-  Label slow, done;
-  {
-    BaselineAssembler::ScratchRegisterScope scratch_scope(&basm_);
-    Register lhs = scratch_scope.AcquireScratch();
-    __ Move(lhs, RegisterOperand(0));
+  Label slow, done, if_true;
+  std::optional<CompareBranchCandidate> candidate = GetCompareBranchCandidate();
+
+  BaselineAssembler::ScratchRegisterScope scratch_scope(&basm_);
+  Register lhs = scratch_scope.AcquireScratch();
+  __ Move(lhs, RegisterOperand(0));
+  if constexpr (kOperation == Operation::kEqual ||
+                kOperation == Operation::kStrictEqual) {
+    // Equal Smis have identical tagged values, so check lhs first and let a
+    // tagged-equal hit return true without checking rhs. Only the not-equal
+    // edge needs to verify rhs before returning false.
+    __ JumpIfNotSmi(lhs, &slow, Label::kNear);
+  } else {
+    __ JumpIfNotBothSmi(lhs, kInterpreterAccumulatorRegister, &slow,
+                        Label::kNear);
+  }
+
+  auto jump_if_true = [&](Label* true_target, Label::Distance distance) {
     if constexpr (kOperation == Operation::kEqual ||
                   kOperation == Operation::kStrictEqual) {
-      // Equal Smis have identical tagged values, so check lhs first and let a
-      // tagged-equal hit return true without checking rhs. Only the not-equal
-      // edge needs to verify rhs before returning false.
-      __ JumpIfNotSmi(lhs, &slow, Label::kNear);
+      __ JumpIfTagged(kEqual, lhs, kInterpreterAccumulatorRegister, true_target,
+                      distance);
+      // Neither path writes the boolean result before this check, so the
+      // accumulator still holds the rhs on the path to `slow`.
+      __ JumpIfNotSmi(kInterpreterAccumulatorRegister, &slow, Label::kNear);
+    } else if constexpr (kOperation == Operation::kLessThan) {
+      __ JumpIfTagged(kLessThan, lhs, kInterpreterAccumulatorRegister,
+                      true_target, distance);
+    } else if constexpr (kOperation == Operation::kLessThanOrEqual) {
+      __ JumpIfTagged(kLessThanEqual, lhs, kInterpreterAccumulatorRegister,
+                      true_target, distance);
+    } else if constexpr (kOperation == Operation::kGreaterThan) {
+      __ JumpIfTagged(kLessThan, kInterpreterAccumulatorRegister, lhs,
+                      true_target, distance);
     } else {
-      __ JumpIfNotBothSmi(lhs, kInterpreterAccumulatorRegister, &slow,
-                          Label::kNear);
+      static_assert(kOperation == Operation::kGreaterThanOrEqual);
+      __ JumpIfTagged(kLessThanEqual, kInterpreterAccumulatorRegister, lhs,
+                      true_target, distance);
     }
+  };
 
-    SelectBooleanConstant(
-        kInterpreterAccumulatorRegister,
-        [&](Label* if_true, Label::Distance distance) {
-          if constexpr (kOperation == Operation::kEqual ||
-                        kOperation == Operation::kStrictEqual) {
-            __ JumpIfTagged(kEqual, lhs, kInterpreterAccumulatorRegister,
-                            if_true, distance);
-            // SelectBooleanConstant evaluates the condition before writing its
-            // output register, so the accumulator still holds the rhs on the
-            // path to `slow`.
-            __ JumpIfNotSmi(kInterpreterAccumulatorRegister, &slow,
-                            Label::kNear);
-          } else if constexpr (kOperation == Operation::kLessThan) {
-            __ JumpIfTagged(kLessThan, lhs, kInterpreterAccumulatorRegister,
-                            if_true, distance);
-          } else if constexpr (kOperation == Operation::kLessThanOrEqual) {
-            __ JumpIfTagged(kLessThanEqual, lhs,
-                            kInterpreterAccumulatorRegister, if_true, distance);
-          } else if constexpr (kOperation == Operation::kGreaterThan) {
-            __ JumpIfTagged(kLessThan, kInterpreterAccumulatorRegister, lhs,
-                            if_true, distance);
-          } else {
-            static_assert(kOperation == Operation::kGreaterThanOrEqual);
-            __ JumpIfTagged(kLessThanEqual, kInterpreterAccumulatorRegister,
-                            lhs, if_true, distance);
-          }
-        });
+  if (candidate) {
+    jump_if_true(&if_true, Label::kNear);
+    __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kFalseValue);
+    __ Jump(EnsureLabel(candidate->false_offset));
+
+    __ Bind(&if_true);
+    __ LoadRoot(kInterpreterAccumulatorRegister, RootIndex::kTrueValue);
+    __ Jump(EnsureLabel(candidate->true_offset));
+  } else {
+    SelectBooleanConstant(kInterpreterAccumulatorRegister, jump_if_true);
+    __ Jump(&done);
   }
-  __ Jump(&done);
 
   __ Bind(&slow);
   if (allow_sparkplug_plus_) {
@@ -2048,7 +2522,6 @@ bool BaselineCompiler::TryEmitInlineSmiCompare(
                                  feedback_index_offset);
   }
   __ Bind(&done);
-
   return true;
 }
 #endif  // V8_ENABLE_SPARKPLUG_PLUS
@@ -2363,14 +2836,38 @@ void BaselineCompiler::VisitToName() {
   CallBuiltin<Builtin::kToName>(kInterpreterAccumulatorRegister);
 }
 
+template <Builtin kBuiltin>
+void BaselineCompiler::BuildToNumberOrNumeric() {
+  int feedback_offset =
+      iterator().GetEmbeddedFeedbackOffset(kUnaryEmbeddedFeedbackOperandIndex);
+  Label done;
+  if (v8_flags.sparkplug_inline_smi) {
+    BinaryOperationFeedback::Type feedback_type =
+        BinaryOperationFeedback::DecodeTypeIndex(
+            static_cast<BinaryOperationFeedback::TypeIndex>(
+                EmbeddedFeedback(kUnaryEmbeddedFeedbackOperandIndex)));
+    // ToNumber and ToNumeric return Smi and HeapNumber inputs unchanged.
+    if (feedback_type == BinaryOperationFeedback::kSignedSmall ||
+        feedback_type == BinaryOperationFeedback::kNumber) {
+      ASM_CODE_COMMENT_STRING(&masm_, "inlined Number fast path");
+      __ JumpIfSmi(kInterpreterAccumulatorRegister, &done);
+      if (feedback_type == BinaryOperationFeedback::kNumber) {
+        __ JumpIfObjectTypeFast(kEqual, kInterpreterAccumulatorRegister,
+                                HEAP_NUMBER_TYPE, &done);
+      }
+    }
+  }
+  CallBuiltin<kBuiltin>(kInterpreterAccumulatorRegister, feedback_offset);
+  __ Bind(&done);
+  return;
+}
+
 void BaselineCompiler::VisitToNumber() {
-  CallBuiltin<Builtin::kToNumber_Baseline>(kInterpreterAccumulatorRegister,
-                                           FeedbackSlot(0));
+  BuildToNumberOrNumeric<Builtin::kToNumber_Baseline>();
 }
 
 void BaselineCompiler::VisitToNumeric() {
-  CallBuiltin<Builtin::kToNumeric_Baseline>(kInterpreterAccumulatorRegister,
-                                            FeedbackSlot(0));
+  BuildToNumberOrNumeric<Builtin::kToNumeric_Baseline>();
 }
 
 void BaselineCompiler::VisitToObject() {
@@ -2480,11 +2977,8 @@ void BaselineCompiler::VisitCreateClosure() {
     CallBuiltin<Builtin::kFastNewClosureBaseline>(
         Constant<SharedFunctionInfo>(0), feedback_cell);
   } else {
-    Runtime::FunctionId function_id =
-        interpreter::CreateClosureFlags::PretenuredBit::decode(flags)
-            ? Runtime::kNewClosure_Tenured
-            : Runtime::kNewClosure;
-    CallRuntime(function_id, Constant<SharedFunctionInfo>(0), feedback_cell);
+    CallRuntime(Runtime::kNewClosure, Constant<SharedFunctionInfo>(0),
+                feedback_cell);
   }
 }
 
@@ -2564,10 +3058,10 @@ void BaselineCompiler::VisitJumpLoop() {
     LoadFeedbackVector(feedback_vector);
     __ LoadWord8Field(osr_state, feedback_vector,
                       offsetof(::v8::internal::FeedbackVector, osr_state_));
-    static_assert(FeedbackVector::MaybeHasMaglevOsrCodeBit::encode(true) >
-                  FeedbackVector::kMaxOsrUrgency);
-    static_assert(FeedbackVector::MaybeHasTurbofanOsrCodeBit::encode(true) >
-                  FeedbackVector::kMaxOsrUrgency);
+    static_assert(FeedbackVector::OsrState::MaybeHasMaglevOsrCodeBit::encode(
+                      true) > FeedbackVector::kMaxOsrUrgency);
+    static_assert(FeedbackVector::OsrState::MaybeHasTurbofanOsrCodeBit::encode(
+                      true) > FeedbackVector::kMaxOsrUrgency);
     __ JumpIfByte(kUnsignedGreaterThan, osr_state, loop_depth, &osr_armed,
                   Label::kNear);
   }
@@ -2605,7 +3099,7 @@ void BaselineCompiler::VisitJumpLoop() {
       __ TryLoadOptimizedOsrCode(maybe_target_code, scratch0,
                                  iterator().GetSlotOperand(2), &osr,
                                  Label::kNear);
-      __ DecodeField<FeedbackVector::OsrUrgencyBits>(scratch1);
+      __ DecodeField<FeedbackVector::OsrState::OsrUrgencyBits>(scratch1);
       __ JumpIfByte(kUnsignedLessThanEqual, scratch1, loop_depth,
                     &osr_not_armed, Label::kNear);
     }
@@ -2618,11 +3112,11 @@ void BaselineCompiler::VisitJumpLoop() {
     UpdateInterruptBudgetAndJumpToLabel(-weight, nullptr, &do_osr,
                                         kDisableStackCheck);
     __ Bind(&do_osr);
-    Register expected_param_count = D::ExpectedParameterCountRegister();
-    __ Move(expected_param_count, Smi::FromInt(bytecode_->parameter_count()));
+    Register expected_osr_offset = D::ExpectedOsrOffsetRegister();
+    __ Move(expected_osr_offset, Smi::FromInt(iterator().current_offset()));
     __ Pop(maybe_target_code);
     CallBuiltin<Builtin::kBaselineOnStackReplacement>(maybe_target_code,
-                                                      expected_param_count);
+                                                      expected_osr_offset);
     __ AddToInterruptBudgetAndJumpIfNotExceeded(weight, nullptr);
     __ Jump(&osr_not_armed, Label::kNear);
 
@@ -2790,7 +3284,9 @@ void BaselineCompiler::VisitForInNext() {
 }
 
 void BaselineCompiler::VisitForInStep() {
+  // In-place RMW bypasses the cache-aware write path.
   __ IncrementSmi(__ RegisterFrameOperand(RegisterOperand(0)));
+  __ InvalidateRegCache();
 }
 
 void BaselineCompiler::VisitSetPendingMessage() {
@@ -2816,12 +3312,9 @@ void BaselineCompiler::VisitReThrow() {
 
 void BaselineCompiler::VisitReturn() {
   ASM_CODE_COMMENT_STRING(&masm_, "Return");
-  int profiling_weight = iterator().current_offset() +
-                         iterator().current_bytecode_size_without_prefix();
   int parameter_count = bytecode_->parameter_count();
 
-  TailCallBuiltin<Builtin::kBaselineLeaveFrame>(parameter_count,
-                                                -profiling_weight);
+  TailCallBuiltin<Builtin::kBaselineLeaveFrame>(parameter_count);
 }
 
 void BaselineCompiler::VisitThrowReferenceErrorIfTdzHole() {
@@ -2920,17 +3413,14 @@ void BaselineCompiler::VisitSuspendGenerator() {
   {
     SaveAccumulatorScope accumulator_scope(this, &basm_);
 
-    int bytecode_offset =
-        BytecodeArray::kHeaderSize + iterator().current_offset();
     CallBuiltin<Builtin::kSuspendGeneratorBaseline>(
         generator_object,
-        static_cast<int>(Uint(3)),  // suspend_id
-        bytecode_offset,
+        static_cast<int>(Uint(3)),            // suspend_id
         static_cast<int>(RegisterCount(2)));  // register_count
   }
   int parameter_count = bytecode_->parameter_count();
 
-  TailCallBuiltin<Builtin::kBaselineLeaveFrame>(parameter_count, 0);
+  TailCallBuiltin<Builtin::kBaselineLeaveFrame>(parameter_count);
 }
 
 void BaselineCompiler::VisitResumeGenerator() {

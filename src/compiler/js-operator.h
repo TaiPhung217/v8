@@ -232,8 +232,8 @@ class CallForwardVarargsParameters final {
     return p.bit_field_;
   }
 
-  using ArityField = base::BitField<size_t, 0, 15>;
-  using StartIndexField = base::BitField<uint32_t, 15, 15>;
+  using ArityField = base::BitField<size_t, 0, 16>;
+  using StartIndexField = base::BitField<uint32_t, 16, 16>;
 
   uint32_t const bit_field_;
 };
@@ -418,13 +418,16 @@ CreateFunctionContextParameters const& CreateFunctionContextParametersOf(
 // Defines parameters for JSDefineNamedOwnProperty operator.
 class DefineNamedOwnPropertyParameters final {
  public:
-  DefineNamedOwnPropertyParameters(NameRef name, FeedbackSource const& feedback)
-      : name_(name), feedback_(feedback) {}
+  DefineNamedOwnPropertyParameters(bool in_literal, NameRef name,
+                                   FeedbackSource const& feedback)
+      : in_literal_(in_literal), name_(name), feedback_(feedback) {}
 
   NameRef name() const { return name_; }
   FeedbackSource const& feedback() const { return feedback_; }
+  bool in_literal() const { return in_literal_; }
 
  private:
+  bool in_literal_;
   const NameRef name_;
   FeedbackSource const feedback_;
 
@@ -744,36 +747,6 @@ class CreateBoundFunctionParameters final {
 const CreateBoundFunctionParameters& CreateBoundFunctionParametersOf(
     const Operator* op);
 
-// Defines shared information for the closure that should be created. This is
-// used as a parameter by JSCreateClosure operators.
-class CreateClosureParameters final {
- public:
-  CreateClosureParameters(SharedFunctionInfoRef shared_info, CodeRef code,
-                          AllocationType allocation)
-      : shared_info_(shared_info), code_(code), allocation_(allocation) {}
-
-  SharedFunctionInfoRef shared_info() const { return shared_info_; }
-  CodeRef code() const { return code_; }
-  AllocationType allocation() const { return allocation_; }
-
- private:
-  const SharedFunctionInfoRef shared_info_;
-  const CodeRef code_;
-  AllocationType const allocation_;
-
-  friend bool operator==(CreateClosureParameters const&,
-                         CreateClosureParameters const&);
-  friend bool operator!=(CreateClosureParameters const&,
-                         CreateClosureParameters const&);
-
-  friend size_t hash_value(CreateClosureParameters const&);
-
-  friend std::ostream& operator<<(std::ostream&,
-                                  CreateClosureParameters const&);
-};
-
-const CreateClosureParameters& CreateClosureParametersOf(const Operator* op);
-
 class GetTemplateObjectParameters final {
  public:
   GetTemplateObjectParameters(TemplateObjectDescriptionRef description,
@@ -930,6 +903,18 @@ std::ostream& operator<<(std::ostream&, ForOfNextParameters const&);
 
 const ForOfNextParameters& ForOfNextParametersOf(const Operator* op);
 
+// Distinguishes explicit ToObject conversions (e.g. Object(x), where a boxed
+// primitive wrapper can escape and acquire own properties) from implicit
+// Bytecode::kToObject conversions emitted for for..in / with statements.
+enum class ToObjectMode : uint8_t {
+  kExplicit,
+  kForInOrWith,
+};
+size_t hash_value(ToObjectMode);
+V8_EXPORT_PRIVATE std::ostream& operator<<(std::ostream&, ToObjectMode);
+V8_EXPORT_PRIVATE ToObjectMode ToObjectModeOf(const Operator* op)
+    V8_WARN_UNUSED_RESULT;
+
 enum class ForInMode : uint8_t {
   kUseEnumCacheKeysAndIndices,
   kUseEnumCacheKeys,
@@ -960,15 +945,20 @@ const ForInParameters& ForInParametersOf(const Operator* op);
 #if V8_ENABLE_WEBASSEMBLY
 class JSWasmCallParameters final {
  public:
-  explicit JSWasmCallParameters(wasm::NativeModule* native_module,
-                                int function_index,
-                                SharedFunctionInfoRef shared_fct_info,
-                                FeedbackSource const& feedback);
+  explicit JSWasmCallParameters(
+      wasm::NativeModule* native_module, int function_index,
+      SharedFunctionInfoRef shared_fct_info, FeedbackSource const& feedback,
+      bool has_break_on_entry,
+      IndirectHandle<WasmInternalFunction> internal_function);
 
   wasm::NativeModule* native_module() const { return native_module_; }
   int function_index() const { return function_index_; }
   SharedFunctionInfoRef shared_fct_info() const { return shared_fct_info_; }
   FeedbackSource const& feedback() const { return feedback_; }
+  bool has_break_on_entry() const { return has_break_on_entry_; }
+  IndirectHandle<WasmInternalFunction> internal_function() const {
+    return internal_function_;
+  }
   int input_count() const;
   int arity_without_implicit_args() const;
 
@@ -977,6 +967,8 @@ class JSWasmCallParameters final {
   int function_index_;
   SharedFunctionInfoRef shared_fct_info_;
   const FeedbackSource feedback_;
+  bool has_break_on_entry_;
+  IndirectHandle<WasmInternalFunction> internal_function_;
 };
 
 JSWasmCallParameters const& JSWasmCallParametersOf(const Operator* op)
@@ -991,6 +983,9 @@ int RegisterCountOf(Operator const* op) V8_WARN_UNUSED_RESULT;
 
 int GeneratorStoreValueCountOf(const Operator* op) V8_WARN_UNUSED_RESULT;
 int RestoreRegisterIndexOf(const Operator* op) V8_WARN_UNUSED_RESULT;
+
+SharedFunctionInfoRef SharedFunctionInfoOf(const Operator* op)
+    V8_WARN_UNUSED_RESULT;
 
 ScopeInfoRef ScopeInfoOf(const Operator* op) V8_WARN_UNUSED_RESULT;
 
@@ -1056,7 +1051,8 @@ class V8_EXPORT_PRIVATE JSOperatorBuilder final
   const Operator* ToBigInt();
   const Operator* ToBigIntConvertNumber();
   const Operator* ToNumeric();
-  const Operator* ToObject();
+  const Operator* ToObject() { return ToObject(ToObjectMode::kExplicit); }
+  const Operator* ToObject(ToObjectMode mode);
   const Operator* ToString();
 
   const Operator* Create();
@@ -1067,9 +1063,7 @@ class V8_EXPORT_PRIVATE JSOperatorBuilder final
   const Operator* CreateAsyncFunctionObject(int register_count);
   const Operator* CreateCollectionIterator(CollectionKind, IterationKind);
   const Operator* CreateBoundFunction(size_t arity, MapRef map);
-  const Operator* CreateClosure(
-      SharedFunctionInfoRef shared_info, CodeRef code,
-      AllocationType allocation = AllocationType::kYoung);
+  const Operator* CreateClosure(SharedFunctionInfoRef shared_info);
   const Operator* CreateIterResultObject();
   const Operator* CreateStringIterator();
   const Operator* CreateKeyValueArray();
@@ -1126,10 +1120,11 @@ class V8_EXPORT_PRIVATE JSOperatorBuilder final
       Operator::Properties properties = Operator::kNoProperties);
 
 #if V8_ENABLE_WEBASSEMBLY
-  const Operator* CallWasm(wasm::NativeModule* native_module,
-                           int wasm_function_index,
-                           SharedFunctionInfoRef shared_fct_info,
-                           FeedbackSource const& feedback);
+  const Operator* CallWasm(
+      wasm::NativeModule* native_module, int wasm_function_index,
+      SharedFunctionInfoRef shared_fct_info, FeedbackSource const& feedback,
+      bool has_break_on_entry,
+      IndirectHandle<WasmInternalFunction> internal_function);
 #endif  // V8_ENABLE_WEBASSEMBLY
 
   const Operator* ConstructForwardVarargs(size_t arity, uint32_t start_index);
@@ -1157,7 +1152,7 @@ class V8_EXPORT_PRIVATE JSOperatorBuilder final
   const Operator* SetNamedProperty(LanguageMode language_mode, NameRef name,
                                    FeedbackSource const& feedback);
 
-  const Operator* DefineNamedOwnProperty(NameRef name,
+  const Operator* DefineNamedOwnProperty(bool in_literal, NameRef name,
                                          FeedbackSource const& feedback);
   const Operator* DefineKeyedOwnPropertyInLiteral(
       const FeedbackSource& feedback);
@@ -1219,7 +1214,7 @@ class V8_EXPORT_PRIVATE JSOperatorBuilder final
 
   // Used to implement Ignition's ResumeGenerator bytecode.
   const Operator* GeneratorRestoreRegister(int index);
-  const Operator* GeneratorRestoreInputOrDebugPos();
+  const Operator* GeneratorRestoreInput();
 
   const Operator* StackCheck(StackCheckKind kind);
   const Operator* Debugger();
@@ -1874,8 +1869,8 @@ class JSCreateClosureNode final : public JSNodeWrapperBase {
     DCHECK_EQ(IrOpcode::kJSCreateClosure, node->opcode());
   }
 
-  const CreateClosureParameters& Parameters() const {
-    return CreateClosureParametersOf(node()->op());
+  SharedFunctionInfoRef shared_info() const {
+    return SharedFunctionInfoOf(node()->op());
   }
 
 #define INPUTS(V) V(FeedbackCell, feedback_cell, 0, FeedbackCell)
@@ -1931,8 +1926,8 @@ class JSFindNonDefaultConstructorOrConstructNode final
               node->opcode());
   }
 
-#define INPUTS(V)                           \
-  V(ThisFunction, this_function, 0, Object) \
+#define INPUTS(V)                                   \
+  V(SuperConstructor, super_constructor, 0, Object) \
   V(NewTarget, new_target, 1, Object)
   INPUTS(DEFINE_INPUT_ACCESSORS)
 #undef INPUTS
