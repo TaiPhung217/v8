@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <set>
@@ -339,7 +340,7 @@ Flag flags[] = {
 #undef FLAG_MODE_META
 };
 
-constexpr size_t kNumFlags = arraysize(flags);
+constexpr size_t kNumFlags = std::size(flags);
 
 base::Vector<Flag> Flags() { return base::ArrayVector(flags); }
 
@@ -729,6 +730,9 @@ uint32_t ComputeFlagListHash() {
     // code caching.
     if (flag.PointsTo(&v8_flags.random_seed)) continue;
     if (flag.PointsTo(&v8_flags.predictable)) continue;
+    // --expose-gc only adds the gc() extension and permits testing GCs.
+    if (flag.PointsTo(&v8_flags.expose_gc)) continue;
+    if (flag.PointsTo(&v8_flags.expose_gc_as)) continue;
 
     // These flags are not relevant for code caching and are often set by
     // embedders to tune memory usage.
@@ -1564,9 +1568,10 @@ void FlagList::ResolveContradictionsWhenFuzzing() {
   CONTRADICTION(stress_lazy, sandbox_testing);
 
   // --hole-fuzzing intentionally leaks Hole values into JS expressions,
-  // violating TurboFan's Type::NonInternal() invariant checked by
-  // --assert-types.
+  // violating the type invariants checked by --assert-types and
+  // --maglev-assert-types.
   CONTRADICTION(assert_types, hole_fuzzing);
+  CONTRADICTION(maglev_assert_types, hole_fuzzing);
 
   // List of flags that shouldn't be used when --fuzzing or
   // --correctness-fuzzer-suppressions is passed. These flags will be reset

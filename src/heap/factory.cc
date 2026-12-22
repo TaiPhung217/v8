@@ -6,6 +6,7 @@
 
 #include <algorithm>  // For copy
 #include <bit>
+#include <iterator>
 #include <memory>     // For shared_ptr<>
 #include <optional>
 #include <string>
@@ -1247,7 +1248,6 @@ DirectHandle<InternalizedString> Factory::InternalizeExternalString(
   Tagged<StringClass> cast_string = Cast<StringClass>(*string);
   external_string->set_length(cast_string->length());
   external_string->set_raw_hash_field(cast_string->raw_hash_field());
-  isolate()->heap()->RegisterExternalString(external_string);
   return direct_handle(Cast<InternalizedString>(external_string), isolate());
 }
 
@@ -1438,10 +1438,8 @@ MaybeHandle<String> Factory::NewExternalStringFromOneByte(
   external_string->InitPointerTableFields(isolate());
   external_string->set_length(static_cast<int>(length));
   external_string->set_raw_hash_field(String::kEmptyHashField);
-  wrapper->SetResource(resource);
+  wrapper->SetResource(isolate(), resource);
   external_string->SetResourceWrapper(isolate(), wrapper);
-
-  isolate()->heap()->RegisterExternalString(external_string);
 
   return Handle<String>(external_string, isolate());
 }
@@ -1465,10 +1463,8 @@ MaybeHandle<String> Factory::NewExternalStringFromTwoByte(
   string->InitPointerTableFields(isolate());
   string->set_length(static_cast<int>(length));
   string->set_raw_hash_field(String::kEmptyHashField);
-  wrapper->SetResource(resource);
+  wrapper->SetResource(isolate(), resource);
   string->SetResourceWrapper(isolate(), wrapper);
-
-  isolate()->heap()->RegisterExternalString(string);
 
   return Handle<ExternalTwoByteString>(string, isolate());
 }
@@ -1874,6 +1870,7 @@ void Factory::ProcessNewScript(DirectHandle<Script> script,
 
 Handle<Script> Factory::CloneScript(DirectHandle<Script> script,
                                     DirectHandle<String> source) {
+  source = String::Flatten(isolate(), source);
   int script_id = isolate()->GetNextScriptId();
 #ifdef V8_SCRIPTORMODULE_LEGACY_LIFETIME
   DirectHandle<ArrayList> list = ArrayList::New(isolate(), 0);
@@ -3205,10 +3202,12 @@ DirectHandle<JSObject> Factory::NewFunctionPrototype(
   DirectHandle<NativeContext> native_context(function->native_context(),
                                              isolate());
   DirectHandle<Map> new_map;
-  if (V8_UNLIKELY(IsAsyncGeneratorFunction(function->shared()->kind()))) {
+  const FunctionKind kind = function->shared()->kind();
+  const bool is_resumable = IsResumableFunction(kind);
+  if (V8_UNLIKELY(IsAsyncGeneratorFunction(kind))) {
     new_map = direct_handle(
         native_context->async_generator_object_prototype_map(), isolate());
-  } else if (IsResumableFunction(function->shared()->kind())) {
+  } else if (is_resumable) {
     // Generator and async function prototypes can share maps since they
     // don't have "constructor" properties.
     new_map = direct_handle(native_context->generator_object_prototype_map(),
@@ -3223,9 +3222,12 @@ DirectHandle<JSObject> Factory::NewFunctionPrototype(
   }
 
   DCHECK(!new_map->is_prototype_map());
-  DirectHandle<JSObject> prototype = NewJSObjectFromMap(new_map);
+  // Pretenure generator prototypes directly into old space to avoid an
+  // old-to-new remembered-set entry from the old-space initial map.
+  DirectHandle<JSObject> prototype = NewJSObjectFromMap(
+      new_map, is_resumable ? AllocationType::kOld : AllocationType::kYoung);
 
-  if (!IsResumableFunction(function->shared()->kind())) {
+  if (!is_resumable) {
     JSObject::AddProperty(isolate(), prototype, constructor_string(), function,
                           DONT_ENUM);
   }
@@ -4437,7 +4439,7 @@ Handle<String> Factory::SizeToString(size_t value, bool check_cache) {
     result = DoubleToString(double_value, false, cache_mode);
   } else {
     char arr[kNumberToStringBufferSize];
-    base::Vector<char> buffer(arr, arraysize(arr));
+    base::Vector<char> buffer(arr, std::size(arr));
     // Build the string backwards from the least significant digit.
     int i = buffer.length();
     size_t value_copy = value;

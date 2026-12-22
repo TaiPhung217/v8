@@ -280,6 +280,7 @@ class RootVisitor;
   V(HashSeedWrapper, hash_seed, HashSeed)                                      \
   V(FixedArray, preallocated_number_string_table,                              \
     PreallocatedNumberStringTable)                                             \
+  IF_WASM(V, WasmExceptionTag, wasm_js_exception_tag, WasmJSExceptionTag)      \
   IF_WASM(V, WasmNull, wasm_null, WasmNull)
 
 // TODO(saelo): ideally, these would be read-only roots (and then become part
@@ -338,6 +339,12 @@ class RootVisitor;
   APPLY(V, PromiseAllResolveElementClosure,                                    \
         promise_all_resolve_element_closure)                                   \
   APPLY(V, PromiseAnyRejectElementClosure, promise_any_reject_element_closure) \
+  APPLY(V, PromiseAllKeyedResolveElementClosure,                               \
+        promise_all_keyed_resolve_element_closure)                             \
+  APPLY(V, PromiseAllSettledKeyedResolveElementClosure,                        \
+        promise_all_settled_keyed_resolve_element_closure)                     \
+  APPLY(V, PromiseAllSettledKeyedRejectElementClosure,                         \
+        promise_all_settled_keyed_reject_element_closure)                      \
   APPLY(V, PromiseThrowerFinally, promise_thrower_finally)                     \
   APPLY(V, PromiseValueThunkFinally, promise_value_thunk_finally)              \
   APPLY(V, PromiseThenFinally, promise_then_finally)                           \

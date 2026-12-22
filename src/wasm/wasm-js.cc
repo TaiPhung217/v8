@@ -6,6 +6,7 @@
 
 #include <cinttypes>
 #include <cstring>
+#include <iterator>
 #include <optional>
 
 #include "include/v8-function.h"
@@ -17,6 +18,7 @@
 #include "src/base/logging.h"
 #include "src/base/unique-array.h"
 #include "src/builtins/builtins-utils-inl.h"
+#include "src/debug/debug.h"
 #include "src/execution/execution.h"
 #include "src/execution/isolate.h"
 #include "src/execution/messages.h"
@@ -177,7 +179,7 @@ class WasmModuleCompilation::Impl {
  public:
   Impl(WasmEnabledFeatures enabled_features, CompileTimeImports compile_imports)
       : streaming_decoder_(
-            (i::v8_flags.jitless && !i::v8_flags.wasm_jitless)
+            i::v8_flags.disallow_wasm_codegen
                 ? nullptr
                 : i::wasm::GetWasmEngine()->StartStreamingCompilation(
                       enabled_features, std::move(compile_imports),
@@ -195,10 +197,10 @@ class WasmModuleCompilation::Impl {
           resolution_callback) {
     DCHECK_NULL(resolver_->callback_);
     if (!streaming_decoder_) {
-      DCHECK(i::v8_flags.jitless && !i::v8_flags.wasm_jitless);
+      DCHECK(i::v8_flags.disallow_wasm_codegen);
       i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
       ErrorThrower thrower(i_isolate, "WasmModuleCompilation");
-      thrower.CompileError("Wasm code generation disallowed in jitless mode");
+      thrower.CompileError("Wasm code generation disallowed");
       resolution_callback(Local<Value>{Utils::ToLocal(thrower.Reify())});
       return;
     }
@@ -759,7 +761,15 @@ void WebAssemblyCompileImpl(const v8::FunctionCallbackInfo<v8::Value>& info) {
     DirectHandle<JSAny> exception(Cast<JSAny>(i_isolate->exception()),
                                   i_isolate);
     i_isolate->clear_exception();
+    // Clear pending_message_ unless the debugger is active (in which case a
+    // synchronous RejectPromise callback can attach it via
+    // MoveMessageToPromise), and unconditionally clear it afterward in case
+    // the callback is deferred or skipped.
+    if (!i_isolate->debug()->is_active()) {
+      i_isolate->clear_pending_message();
+    }
     resolver->OnCompilationFailed(exception);
+    i_isolate->clear_pending_message();
     return;
   }
   wasm::GetWasmEngine()->AsyncCompile(
@@ -833,7 +843,15 @@ void StartAsyncCompilationWithResolver(
     DirectHandle<JSAny> exception(Cast<JSAny>(i_isolate->exception()),
                                   i_isolate);
     i_isolate->clear_exception();
+    // Clear pending_message_ unless the debugger is active (in which case a
+    // synchronous RejectPromise callback can attach it via
+    // MoveMessageToPromise), and unconditionally clear it afterward in case
+    // the callback is deferred or skipped.
+    if (!i_isolate->debug()->is_active()) {
+      i_isolate->clear_pending_message();
+    }
     resolver->OnCompilationFailed(exception);
+    i_isolate->clear_pending_message();
     return;
   }
 
@@ -934,6 +952,7 @@ void WebAssemblyValidateImpl(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (isolate->has_exception()) {
     if (isolate->is_execution_terminating()) return;
     isolate->clear_exception();
+    isolate->clear_pending_message();
     return_value.Set(false);
     return;
   }
@@ -1359,7 +1378,11 @@ void WebAssemblyInstantiateImpl(
     DirectHandle<JSAny> exception(Cast<JSAny>(i_isolate->exception()),
                                   i_isolate);
     i_isolate->clear_exception();
+    if (!i_isolate->debug()->is_active()) {
+      i_isolate->clear_pending_message();
+    }
     compilation_resolver->OnCompilationFailed(exception);
+    i_isolate->clear_pending_message();
     return;
   }
 
@@ -2189,8 +2212,7 @@ BUILTIN(WebAssemblyException) {
   DirectHandle<WasmTagObject> tag_object = Cast<WasmTagObject>(arg0);
   DirectHandle<WasmExceptionTag> tag(Cast<WasmExceptionTag>(tag_object->tag()),
                                      isolate);
-  auto js_tag = Cast<WasmTagObject>(isolate->context()->wasm_js_tag());
-  if (*tag == js_tag->tag()) {
+  if (*tag == ReadOnlyRoots(isolate).wasm_js_exception_tag()) {
     thrower.TypeError("Argument 0 cannot be WebAssembly.JSTag");
     return js_api_scope.AssertException();
   }
@@ -3078,7 +3100,7 @@ constexpr wasm::ValueType kWasmExceptionTagParams[] = {
     wasm::kWasmExternRef,
 };
 constexpr wasm::FunctionSig kWasmExceptionTagSignature{
-    0, arraysize(kWasmExceptionTagParams), kWasmExceptionTagParams};
+    0, std::size(kWasmExceptionTagParams), kWasmExceptionTagParams};
 }  // namespace
 
 // static
@@ -3190,7 +3212,9 @@ void WasmJs::PrepareForSnapshot(Isolate* isolate) {
     SetupConstructor(isolate, tag_constructor,
                      Context::WASM_TAG_CONSTRUCTOR_INDEX, WASM_TAG_OBJECT_TYPE,
                      WasmTagObject::kHeaderSize, "WebAssembly.Tag");
-    auto js_tag = WasmExceptionTag::New(isolate, 0);
+    // All realms share the same underlying WasmExceptionTag for
+    // WebAssembly.JSTag, while each realm gets its own WasmTagObject wrapper.
+    DirectHandle<WasmExceptionTag> js_tag = f->wasm_js_exception_tag();
     // Note the canonical_type_index is reset in WasmJs::Install s.t.
     // type_canonicalizer bookkeeping remains valid.
     static constexpr wasm::CanonicalTypeIndex kInitialCanonicalTypeIndex{0};

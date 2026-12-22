@@ -83,7 +83,11 @@ class SlotAccessorForHeapObject {
   // writes). Returns the number of slots written (which is one).
   int Write(Tagged<MaybeObject> value, int slot_offset, WriteBarrierMode mode) {
     MaybeObjectSlot current_slot = slot() + slot_offset;
-    current_slot.Relaxed_Store(value);
+    // Release semantics pair with concurrent marking's acquire loads (e.g.
+    // JSFunction::shared_function_info_). We only need this for a small set of
+    // fields, but do it unconditionally because this did not regress
+    // deserialization performance on benchmarks while conditional versions did.
+    current_slot.Release_Store(value);
 #ifdef V8_STATIC_ROOTS_BOOL
     if (mode != SKIP_WRITE_BARRIER && FastInReadOnlySpaceOrSmallSmi(value)) {
       // TODO(jgruber): Remove this once WriteBarrier::ForValue() contains the
@@ -124,6 +128,16 @@ class SlotAccessorForHeapObject {
     ProtectedPointerSlot dest = host->RawProtectedPointerField(offset_);
     dest.Release_Store(value);
     WriteBarrier::ForProtectedPointer(host, dest, value, mode);
+    return 1;
+  }
+
+  int WriteJSDispatchHandle(JSDispatchHandle handle) {
+    // Release semantics pair with the acquire load in
+    // MarkingVisitorBase::VisitJSFunction() so the JSDispatchEntry
+    // initialization is visible before concurrent marking reads the entry.
+    object_->Release_WriteField<JSDispatchHandle::underlying_type>(
+        offset_, handle.value());
+    JS_DISPATCH_HANDLE_WRITE_BARRIER(*object_, handle);
     return 1;
   }
 
@@ -171,6 +185,7 @@ class SlotAccessorForRootSlots {
                               WriteBarrierMode mode) {
     UNREACHABLE();
   }
+  int WriteJSDispatchHandle(JSDispatchHandle handle) { UNREACHABLE(); }
 
  private:
   const FullMaybeObjectSlot slot_;
@@ -216,6 +231,7 @@ class SlotAccessorForHandle {
                               WriteBarrierMode mode) {
     UNREACHABLE();
   }
+  int WriteJSDispatchHandle(JSDispatchHandle handle) { UNREACHABLE(); }
 
  private:
   DirectHandle<HeapObject>* handle_;
@@ -630,7 +646,6 @@ void PostProcessExternalString(Tagged<ExternalString> string,
                                Isolate* isolate) {
   DisallowGarbageCollection no_gc;
   string->InitResourceDataAfterDeserialization(isolate);
-  isolate->heap()->RegisterExternalString(string);
 }
 
 }  // namespace
@@ -890,6 +905,15 @@ Handle<HeapObject> Deserializer<IsolateT>::ReadObject(SnapshotSpace space) {
 
   AllocationType allocation = SpaceToAllocation(space);
 
+  // Shared strings must live in shared space (or read-only space).
+  if (v8_flags.shared_strings && IsStringMap(*map) &&
+      InstanceTypeChecker::IsSharedString(*map)) {
+    if (allocation == AllocationType::kOld) {
+      allocation = AllocationType::kSharedOld;
+    }
+    DCHECK(IsAnySharedAllocationType(allocation));
+  }
+
   // When sharing a string table, all in-place internalizable and internalized
   // strings internalized strings are allocated in the shared heap.
   //
@@ -926,7 +950,7 @@ Handle<HeapObject> Deserializer<IsolateT>::ReadObject(SnapshotSpace space) {
   //       previously allocated object has a valid size (see `Allocate`).
 
   const InSharedSpace in_shared_space =
-      InSharedSpace{IsSharedAllocationType(allocation)};
+      InSharedSpace{IsWritableSharedAllocationType(allocation)};
   const InTrustedSpace in_trusted_space =
       InTrustedSpace{space == SnapshotSpace::kTrusted};
   Tagged<HeapObject> raw_obj = Allocate(
@@ -999,6 +1023,9 @@ Handle<HeapObject> Deserializer<IsolateT>::ReadObject(SnapshotSpace space) {
   }
 #endif  // DEBUG
 
+  // Ensure initialization writes are visible before a shared object escapes.
+  SharedObjectConditionalSafePublishGuard publish_guard(
+      *obj, SharedFlag{in_shared_space.value()});
   return obj;
 }
 
@@ -1646,7 +1673,7 @@ int Deserializer<IsolateT>::WriteExternalStringResource(
       ExternalStringResourceWrapper::New(main_thread_isolate());
 
   DisallowGarbageCollection no_gc;
-  wrapper->SetResource(resource);
+  wrapper->SetResource(main_thread_isolate(), resource);
   // resource_data_ is set up in PostProcessExternalString().
   CppHeapObjectWrapper(Cast<ExternalString>(*slot_accessor.object()))
       .SetCppHeapWrappable(main_thread_isolate(), wrapper,
@@ -1741,11 +1768,7 @@ int Deserializer<IsolateT>::ReadAllocateJSDispatchEntry(
   JSDispatchHandle handle =
       isolate()->factory()->NewJSDispatchHandle(parameter_count, code, space);
   js_dispatch_entries_.push_back(handle);
-  host->Relaxed_WriteField<JSDispatchHandle::underlying_type>(
-      slot_accessor.offset(), handle.value());
-  JS_DISPATCH_HANDLE_WRITE_BARRIER(*host, handle);
-
-  return 1;
+  return slot_accessor.WriteJSDispatchHandle(handle);
 }
 
 template <typename IsolateT>
@@ -1754,7 +1777,6 @@ int Deserializer<IsolateT>::ReadJSDispatchEntry(uint8_t data,
                                                 SlotAccessor slot_accessor) {
   SBXCHECK(InTrustedSection());
   DCHECK_NE(slot_accessor.object()->address(), kNullAddress);
-  DirectHandle<HeapObject> host = slot_accessor.object();
   uint32_t entry_id = source_.GetUint30();
   DCHECK_LT(entry_id, js_dispatch_entries_.size());
 
@@ -1765,11 +1787,7 @@ int Deserializer<IsolateT>::ReadJSDispatchEntry(uint8_t data,
   JSDispatchHandle handle = js_dispatch_entries_[entry_id];
   DCHECK_NE(handle, kNullJSDispatchHandle);
 
-  host->Relaxed_WriteField<JSDispatchHandle::underlying_type>(
-      slot_accessor.offset(), handle.value());
-  JS_DISPATCH_HANDLE_WRITE_BARRIER(*host, handle);
-
-  return 1;
+  return slot_accessor.WriteJSDispatchHandle(handle);
 }
 
 template <typename IsolateT>
@@ -1881,10 +1899,7 @@ int Deserializer<IsolateT>::ReadTrustedExternalRef(uint8_t data,
         PrintF("%*sTrustedExternalRef [%u] : JSDispatchEntry %s, %u\n", depth_,
                "", index, Builtins::name(builtin), parameter_count);
       }
-      host->Relaxed_WriteField<JSDispatchHandle::underlying_type>(
-          slot_accessor.offset(), handle.value());
-      JS_DISPATCH_HANDLE_WRITE_BARRIER(*host, handle);
-      return 1;
+      return slot_accessor.WriteJSDispatchHandle(handle);
     }
   }
   UNREACHABLE();

@@ -602,15 +602,16 @@ LSXSize LaneSizeToLSXSize(LaneSize size) {
     __ Sub_d(i.TempRegister(0), i.TempRegister(0),                             \
              Operand(i.TempRegister(1)));                                      \
     __ slli_w(i.TempRegister(1), i.TempRegister(1), 3);                        \
+    __ ExtractBits(i.TempRegister(3), i.InputRegister(2), zero_reg, size,      \
+                   sign_extend);                                               \
+    DCHECK_NE(i.TempRegister(3), i.OutputRegister(0));                         \
     __ bind(&compareExchange);                                                 \
     __ load_linked(i.TempRegister(2), MemOperand(i.TempRegister(0), 0),        \
                    &trap_pc);                                                  \
     RecordTrapInfoIfNeeded(zone(), this, opcode, instr, trap_pc);              \
     __ ExtractBits(i.OutputRegister(0), i.TempRegister(2), i.TempRegister(1),  \
                    size, sign_extend);                                         \
-    __ ExtractBits(i.TempRegister(2), i.InputRegister(2), zero_reg, size,      \
-                   sign_extend);                                               \
-    __ BranchShort(&exit, ne, i.TempRegister(2),                               \
+    __ BranchShort(&exit, ne, i.TempRegister(3),                               \
                    Operand(i.OutputRegister(0)));                              \
     __ InsertBits(i.TempRegister(2), i.InputRegister(3), i.TempRegister(1),    \
                   size);                                                       \
@@ -2700,12 +2701,6 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
                 i.InputSimd128Register(1));
       break;
     }
-    case kLoong64S128AllOnes: {
-      CpuFeatureScope lsx_scope(masm(), LSX);
-      Simd128Register dst = i.OutputSimd128Register();
-      __ vseq_d(dst, dst, dst);
-      break;
-    }
     case kLoong64S128Zero: {
       CpuFeatureScope lsx_scope(masm(), LSX);
       Simd128Register dst = i.OutputSimd128Register();
@@ -2808,17 +2803,12 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     }
     case kLoong64S128Const: {
       CpuFeatureScope lsx_scope(masm(), LSX);
-      UseScratchRegisterScope temps(masm());
-      Register TmpReg = temps.Acquire();
       Simd128Register dst = i.OutputSimd128Register();
-      uint64_t imm1 = make_uint64(i.InputUint32(1), i.InputUint32(0));
-      uint64_t imm2 = make_uint64(i.InputUint32(3), i.InputUint32(2));
-      __ li(TmpReg, imm1);
-      __ vreplgr2vr_d(dst, TmpReg);
-      if (imm1 != imm2) {
-        __ li(TmpReg, imm2);
-        __ vinsgr2vr_d(dst, TmpReg, 1);
-      }
+      const int64_t vals[2] = {
+          static_cast<int64_t>(make_uint64(i.InputUint32(1), i.InputUint32(0))),
+          static_cast<int64_t>(
+              make_uint64(i.InputUint32(3), i.InputUint32(2)))};
+      __ Vmove(dst, vals);
       break;
     }
     case kLoong64V128AnyTrue: {
@@ -5783,7 +5773,7 @@ void CodeGenerator::AssembleMove(InstructionOperand* source,
           LocationOperand::cast(destination)->representation();
       MachineRepresentation rep =
           ElementSizeInBytes(dst_rep) < ElementSizeInBytes(src_rep) ? dst_rep
-                                                                   : src_rep;
+                                                                    : src_rep;
       UseScratchRegisterScope temps(masm());
       FPURegister temp = temps.AcquireFp();
       if (rep == MachineRepresentation::kSimd128) {

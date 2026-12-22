@@ -586,7 +586,7 @@ void MaglevAssembler::TryTruncateDoubleToInt32(Register dst, DoubleRegister src,
   // Check if {input} is -0.
   Label check_done;
   Cmp(dst, 0);
-  j(not_zero, &check_done);
+  j(not_zero, &check_done, Label::kNear);
 
   // In case of 0, we need to check the high bits for the IEEE -0 pattern.
   Register high_word32_of_input = kScratchRegister;
@@ -617,7 +617,7 @@ void MaglevAssembler::TryTruncateDoubleToUint32(Register dst,
   // Check if {input} is -0.
   Label check_done;
   Cmp(dst, 0);
-  j(not_zero, &check_done);
+  j(not_zero, &check_done, Label::kNear);
 
   // In case of 0, we need to check the high bits for the IEEE -0 pattern.
   Register high_word32_of_input = kScratchRegister;
@@ -724,6 +724,11 @@ void MaglevAssembler::Prologue(Graph* graph) {
   // These slots are part of the fixed frame header (not outgoing arguments),
   // so use MacroAssembler::Push: MaglevAssembler::Push would add an argument
   // padding slot per push under V8_X64_16BYTE_STACK_ALIGNMENT.
+#ifdef V8_ENABLE_SANDBOX
+  // Ensure the pushed context has the cage base bits set so an uncaged Smi
+  // cannot forge a StackFrame::Type marker at kContextOffset.
+  orq(kContextRegister, kPtrComprCageBaseRegister);
+#endif  // V8_ENABLE_SANDBOX
   MacroAssembler::Push(kContextRegister);
   MacroAssembler::Push(kJSFunctionRegister);  // Callee's JS function.
   MacroAssembler::Push(

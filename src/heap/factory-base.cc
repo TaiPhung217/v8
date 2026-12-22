@@ -4,6 +4,8 @@
 
 #include "src/heap/factory-base.h"
 
+#include <iterator>
+
 #include "src/ast/ast-source-ranges.h"
 #include "src/ast/ast.h"
 #include "src/base/strong-alias.h"
@@ -359,6 +361,9 @@ Handle<Script> FactoryBase<Impl>::NewScriptWithId(
     DirectHandle<UnionOf<String, Undefined>> source, int script_id,
     ScriptEventType script_event_type) {
   DCHECK(IsString(*source) || IsUndefined(*source));
+  if (IsString(*source)) {
+    source = String::Flatten(isolate(), Cast<String>(source));
+  }
   // Create and initialize script object.
   Handle<Script> script = indirect_handle(
       New<Script, AllocationType::kOld>(source, script_id), isolate());
@@ -1041,7 +1046,7 @@ Handle<String> FactoryBase<Impl>::DoubleToString(double value,
     result = NaN_string();
   } else {
     char arr[kNumberToStringBufferSize];
-    base::Vector<char> buffer(arr, arraysize(arr));
+    base::Vector<char> buffer(arr, std::size(arr));
     std::string_view string = DoubleToStringView(value, buffer);
     result = StringViewToString(this, string, mode);
   }
@@ -1087,7 +1092,7 @@ inline Handle<String> FactoryBase<Impl>::SmiToString(Tagged<Smi> number,
   Handle<String> result;
   {
     char arr[kNumberToStringBufferSize];
-    base::Vector<char> buffer(arr, arraysize(arr));
+    base::Vector<char> buffer(arr, std::size(arr));
     std::string_view string = IntToStringView(number.value(), buffer);
     result = StringViewToString(this, string, mode);
   }

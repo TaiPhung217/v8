@@ -2675,7 +2675,19 @@ TEST_F(HeapProfilerTest, GetConstructor) {
       "class Class2 extends Class1 {}\n"
       "var class1_ctor = Class1;\n"
       "var class1_proto = Class1.prototype;\n"
-      "var class2_proto = Class2.prototype;");
+      "var class2_proto = Class2.prototype;\n"
+      "var inner_gen_ctor;\n"
+      "var inner_gen = (function() {\n"
+      "  function* InnerGen() {}\n"
+      "  inner_gen_ctor = InnerGen;\n"
+      "  return InnerGen();\n"
+      "})();\n"
+      "var inner_async_gen_ctor;\n"
+      "var inner_async_gen = (function() {\n"
+      "  async function* InnerAsyncGen() {}\n"
+      "  inner_async_gen_ctor = InnerAsyncGen;\n"
+      "  return InnerAsyncGen();\n"
+      "})();");
   v8::Local<v8::Object> js_global =
       GetHiddenPrototype(env.isolate(), env->Global());
   auto get_obj = [&](const char* name) {
@@ -2704,6 +2716,8 @@ TEST_F(HeapProfilerTest, GetConstructor) {
   check_ctor("obj6", nullptr);
   check_ctor("class1_proto", nullptr);
   check_ctor("class2_proto", "class1_ctor");
+  check_ctor("inner_gen", "inner_gen_ctor");
+  check_ctor("inner_async_gen", "inner_async_gen_ctor");
 }
 
 TEST_F(HeapProfilerTest, GetConstructorName) {
@@ -2730,7 +2744,15 @@ TEST_F(HeapProfilerTest, GetConstructorName) {
       "class Class1 {}\n"
       "class Class2 extends Class1 {}\n"
       "var class1_proto = Class1.prototype;\n"
-      "var class2_proto = Class2.prototype;");
+      "var class2_proto = Class2.prototype;\n"
+      "var inner_gen = (function() {\n"
+      "  function* InnerGen() {}\n"
+      "  return InnerGen();\n"
+      "})();\n"
+      "var inner_async_gen = (function() {\n"
+      "  async function* InnerAsyncGen() {}\n"
+      "  return InnerAsyncGen();\n"
+      "})();");
   v8::Local<v8::Object> js_global =
       GetHiddenPrototype(env.isolate(), env->Global());
   auto get_obj = [&](const char* name) {
@@ -2753,6 +2775,8 @@ TEST_F(HeapProfilerTest, GetConstructorName) {
   check_ctor_name("obj6", "Object");
   check_ctor_name("class1_proto", "Object");
   check_ctor_name("class2_proto", "Class1");
+  check_ctor_name("inner_gen", "InnerGen");
+  check_ctor_name("inner_async_gen", "InnerAsyncGen");
 }
 
 TEST_F(HeapProfilerTest, FastCaseAccessors) {
@@ -5173,45 +5197,6 @@ TEST_F(HeapProfilerTest, ObjectRetainedInDirectHandle) {
 
   // Make sure to keep the handle alive.
   CHECK(!direct.is_null());
-}
-
-// Regression test for crbug.com/579051834: The allocation tracker computes
-// line ends of scripts lazily inside a no-GC scope. This must not allocate on
-// the V8 heap (e.g. by flattening a non-flat script source).
-TEST_F(HeapProfilerTest, AllocationTrackerConsStringScriptSource) {
-  LocalContext env;
-  v8::Isolate* isolate = env.isolate();
-  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
-  i::Factory* factory = i_isolate->factory();
-  v8::HandleScope scope(isolate);
-
-  const char* part1 = "function allocateOnHeap() {\n";
-  const char* part2 = "  return new Array(10000);\n}\nallocateOnHeap;";
-  std::string full_source = std::string(part1) + part2;
-  v8::Local<v8::Function> fn =
-      CompileRun(full_source.c_str()).As<v8::Function>();
-  // Make sure the function is compiled, since compiling it would flatten the
-  // source again.
-  fn->Call(env.local(), env->Global(), 0, nullptr).ToLocalChecked();
-
-  // Replace the script source with an equivalent non-flat ConsString.
-  i::DirectHandle<i::JSFunction> function =
-      i::Cast<i::JSFunction>(v8::Utils::OpenDirectHandle(*fn));
-  i::DirectHandle<i::Script> script(
-      i::Cast<i::Script>(function->shared()->script()), i_isolate);
-  i::DirectHandle<i::String> cons_source =
-      factory
-          ->NewConsString(factory->NewStringFromAsciiChecked(part1),
-                          factory->NewStringFromAsciiChecked(part2))
-          .ToHandleChecked();
-  script->set_source(*cons_source);
-  CHECK(!cons_source->IsFlat());
-  CHECK(!script->has_line_ends());
-
-  v8::HeapProfiler* heap_profiler = isolate->GetHeapProfiler();
-  heap_profiler->StartTrackingHeapObjects(true);
-  fn->Call(env.local(), env->Global(), 0, nullptr).ToLocalChecked();
-  heap_profiler->StopTrackingHeapObjects();
 }
 
 #if V8_ENABLE_WEBASSEMBLY

@@ -37,6 +37,7 @@
 #include "src/snapshot/embedded/embedded-data-inl.h"
 #include "src/tracing/trace-event.h"
 #include "src/utils/ostreams.h"
+#include "src/wasm/baseline/liftoff-compiler.h"
 #include "src/wasm/code-space-access.h"
 #include "src/wasm/compilation-environment.h"
 #include "src/wasm/function-compiler.h"
@@ -223,6 +224,7 @@ std::unique_ptr<const uint8_t[]> WasmCode::ConcatenateBytes(
     std::initializer_list<base::Vector<const uint8_t>> vectors) {
   size_t total_size = 0;
   for (auto& vec : vectors) total_size += vec.size();
+  if (total_size == 0) return nullptr;
   // Use default-initialization (== no initialization).
   std::unique_ptr<uint8_t[]> result{new uint8_t[total_size]};
   uint8_t* ptr = result.get();
@@ -307,10 +309,7 @@ void WasmCode::LogCode(Isolate* isolate, const char* source_url,
 
   // Record source positions before adding code, otherwise when code is added,
   // there are no source positions to associate with the added code.
-  if (!source_positions().empty()) {
-    LOG_CODE_EVENT(isolate, WasmCodeLinePosInfoRecordEvent(instruction_start(),
-                                                           source_positions()));
-  }
+  LOG_CODE_EVENT(isolate, WasmCodeLinePosInfoRecordEvent(this));
 
   int code_offset = 0;
   if (!IsAnonymous()) {
@@ -403,9 +402,17 @@ void WasmCode::Validate() const {
       case RelocInfo::EXTERNAL_REFERENCE:
       case RelocInfo::CONST_POOL:
       case RelocInfo::VENEER_POOL:
-      case RelocInfo::WASM_CODE_POINTER:
         // These are OK to appear.
         break;
+      case RelocInfo::WASM_EFFECT_HANDLER_SLICE: {
+        Address slice_ptr = it.rinfo()->wasm_effect_handler_slice();
+        Address start = reinterpret_cast<Address>(effect_handlers().begin());
+        Address end = reinterpret_cast<Address>(effect_handlers().end());
+        DCHECK_GE(slice_ptr, start);
+        DCHECK_LT(slice_ptr, end);
+        DCHECK_EQ((slice_ptr - start) % sizeof(EffectHandlerEntry), 0);
+        break;
+      }
       default:
         FATAL("Unexpected mode: %d", mode);
     }
@@ -564,9 +571,17 @@ const char* GetWasmCodeKindAsString(WasmCode::Kind kind) {
 }
 
 WasmCode::~WasmCode() {
+  if (has_lazy_source_positions()) {
+    native_module_->RemoveLazySourcePositionsIfPresent(this);
+  }
   if (has_trap_handler_index()) {
     trap_handler::ReleaseHandlerData(trap_handler_index());
   }
+}
+
+base::Vector<const uint8_t> WasmCode::GetOrGenerateLazySourcePositions() const {
+  DCHECK(has_lazy_source_positions());
+  return native_module_->GetOrGenerateLazySourcePositions(this);
 }
 
 void WasmCode::DecRefOnPotentiallyDeadCode() {
@@ -1113,18 +1128,17 @@ void NativeModule::LogWasmCodes(Isolate* isolate, DirectHandle<Script> script) {
   }
 }
 
-void NativeModule::ApplyRelocations(WritableJitAllocation& jit_allocation,
-                                    base::Vector<uint8_t> dst_code_bytes,
-                                    base::Vector<const uint8_t> reloc_info,
-                                    const CodeDesc& desc,
-                                    const JumpTablesRef& jump_tables,
-                                    WasmCode* reserved_code) const {
+void NativeModule::ApplyRelocations(
+    WritableJitAllocation& jit_allocation, base::Vector<uint8_t> dst_code_bytes,
+    base::Vector<const uint8_t> reloc_info, const CodeDesc& desc,
+    const JumpTablesRef& jump_tables,
+    base::Vector<const EffectHandlerEntry> effect_handlers) const {
   intptr_t delta = dst_code_bytes.begin() - desc.buffer;
   int mode_mask =
       RelocInfo::kApplyMask | RelocInfo::ModeMask(RelocInfo::WASM_CALL) |
       RelocInfo::ModeMask(RelocInfo::WASM_STUB_CALL) |
       RelocInfo::ModeMask(RelocInfo::WASM_CODE_POINTER_TABLE_ENTRY) |
-      RelocInfo::ModeMask(RelocInfo::WASM_CODE_POINTER);
+      RelocInfo::ModeMask(RelocInfo::WASM_EFFECT_HANDLER_SLICE);
   Address code_start = reinterpret_cast<Address>(dst_code_bytes.begin());
   Address constant_pool_start = code_start + desc.constant_pool_offset;
 
@@ -1148,9 +1162,11 @@ void NativeModule::ApplyRelocations(WritableJitAllocation& jit_allocation,
           it.rinfo()->wasm_code_pointer_table_entry().value();
       WasmCodePointer target = GetCodePointerHandle(function_index);
       it.rinfo()->set_wasm_code_pointer_table_entry(target, SKIP_ICACHE_FLUSH);
-    } else if (RelocInfo::IsWasmCodePointer(mode)) {
-      it.rinfo()->set_wasm_code_pointer(
-          reinterpret_cast<Address>(reserved_code));
+    } else if (RelocInfo::IsWasmEffectHandlerSlice(mode)) {
+      size_t entry_index = it.rinfo()->wasm_effect_handler_slice();
+      CHECK_LT(entry_index, effect_handlers.size());
+      it.rinfo()->set_wasm_effect_handler_slice(
+          reinterpret_cast<Address>(effect_handlers.begin() + entry_index));
     } else {
       it.rinfo()->apply(delta);
     }
@@ -1160,73 +1176,22 @@ void NativeModule::ApplyRelocations(WritableJitAllocation& jit_allocation,
 WasmCode* NativeModule::AddCodeForTesting(const WasmCompilationResult& result,
                                           uint64_t signature_hash) {
   DCHECK(result.succeeded());
-  const CodeDesc& desc = result.code_desc;
-  base::Vector<const uint8_t> reloc_info{
-      desc.buffer + desc.buffer_size - desc.reloc_size,
-      static_cast<size_t>(desc.reloc_size)};
-
-  const int safepoint_table_offset =
-      desc.safepoint_table_size == 0 ? 0 : desc.safepoint_table_offset;
-  const int handler_table_offset = desc.handler_table_offset;
-  const int constant_pool_offset = desc.constant_pool_offset;
-  const int code_comments_offset = desc.code_comments_offset;
-  const int jump_table_info_offset = desc.jump_table_info_offset;
-  const int instr_size = desc.instr_size;
+  DCHECK_EQ(kAnonymousFuncIndex, result.func_index);
+  DCHECK(!result.lazy_source_positions);
 
   base::Vector<uint8_t> dst_code_bytes;
   JumpTablesRef jump_tables;
   {
     base::MutexGuard guard{&allocation_mutex_};
-    dst_code_bytes = code_allocator_.AllocateForCode(this, desc.instr_size);
+    dst_code_bytes =
+        code_allocator_.AllocateForCode(this, result.code_desc.instr_size);
     jump_tables =
         FindJumpTablesForRegionLocked(base::AddressRegionOf(dst_code_bytes));
   }
 
-  // Reserve memory for WasmCode. We need the pointer for the reloc info.
-  WasmCode* reserved_code =
-      static_cast<WasmCode*>(operator new(sizeof(WasmCode)));
-
-  {
-    WritableJitAllocation jit_allocation =
-        ThreadIsolation::RegisterJitAllocation(
-            reinterpret_cast<Address>(dst_code_bytes.begin()),
-            dst_code_bytes.size(),
-            ThreadIsolation::JitAllocationType::kWasmCode, true);
-    jit_allocation.CopyCode(0, desc.buffer, desc.instr_size);
-    ApplyRelocations(jit_allocation, dst_code_bytes, reloc_info, desc,
-                     jump_tables, reserved_code);
-  }
-
-  // Flush the i-cache after relocation.
-  FlushInstructionCache(dst_code_bytes.begin(), dst_code_bytes.size());
-
-  std::unique_ptr<WasmCode> unique_code{
-      new (reserved_code) WasmCode{this,
-                                   kAnonymousFuncIndex,
-                                   dst_code_bytes,
-                                   static_cast<int>(result.frame_slot_count),
-                                   static_cast<int>(result.ool_spill_count),
-                                   result.tagged_parameter_slots,
-                                   safepoint_table_offset,
-                                   handler_table_offset,
-                                   constant_pool_offset,
-                                   code_comments_offset,
-                                   jump_table_info_offset,
-                                   instr_size,
-                                   result.trapping_instructions_data.as_span(),
-                                   reloc_info,
-                                   result.source_positions.as_span(),
-                                   result.inlining_positions.as_span(),
-                                   result.deopt_data.as_span(),
-                                   GetCodeKind(result),
-                                   result.result_tier,
-                                   result.for_debugging,
-                                   signature_hash,
-                                   result.effect_handlers.as_span(),
-                                   result.frame_has_feedback_slot}};
-
-  unique_code->MaybePrint();
-  unique_code->Validate();
+  std::unique_ptr<WasmCode> unique_code =
+      AddCodeWithCodeSpace(result, signature_hash, dst_code_bytes, jump_tables,
+                           /*register_jit_allocation=*/true);
 
   // Test code is anonymous and does not participate in assumption tracking.
   DCHECK_NULL(result.assumptions);
@@ -1334,17 +1299,30 @@ void NativeModule::InitializeCodePointerTableHandles(
   }
 }
 
+namespace {
+WasmCode::Kind GetCodeKind(const WasmCompilationResult& result) {
+  switch (result.kind) {
+    case WasmCompilationResult::kWasmToJsWrapper:
+      return WasmCode::Kind::kWasmToJsWrapper;
+#if V8_ENABLE_DRUMBRAKE
+    case WasmCompilationResult::kInterpreterEntry:
+      return WasmCode::Kind::kInterpreterEntry;
+#endif  // V8_ENABLE_DRUMBRAKE
+    case WasmCompilationResult::kFunction:
+      return WasmCode::Kind::kWasmFunction;
+    case WasmCompilationResult::kStackEntryWrapper:
+      return WasmCode::Kind::kWasmStackEntryWrapper;
+    default:
+      UNREACHABLE();
+  }
+}
+}  // namespace
+
 std::unique_ptr<WasmCode> NativeModule::AddCodeWithCodeSpace(
-    int index, const CodeDesc& desc, int stack_slots, int ool_spill_count,
-    uint32_t tagged_parameter_slots,
-    base::Vector<const uint8_t> trapping_instructions_data,
-    base::Vector<const uint8_t> source_position_table,
-    base::Vector<const uint8_t> inlining_positions,
-    base::Vector<const uint8_t> deopt_data, WasmCode::Kind kind,
-    ExecutionTier tier, ForDebugging for_debugging,
-    base::Vector<const EffectHandlerEntry> effect_handlers,
-    bool frame_has_feedback_slot, base::Vector<uint8_t> dst_code_bytes,
-    const JumpTablesRef& jump_tables, bool register_jit_allocation) {
+    const WasmCompilationResult& result, uint64_t signature_hash,
+    base::Vector<uint8_t> dst_code_bytes, const JumpTablesRef& jump_tables,
+    bool register_jit_allocation) {
+  const CodeDesc& desc = result.code_desc;
   base::Vector<const uint8_t> reloc_info{
       desc.buffer + desc.buffer_size - desc.reloc_size,
       static_cast<size_t>(desc.reloc_size)};
@@ -1360,9 +1338,38 @@ std::unique_ptr<WasmCode> NativeModule::AddCodeWithCodeSpace(
   const int jump_table_info_offset = desc.jump_table_info_offset;
   const int instr_size = desc.instr_size;
 
-  // Reserve memory for WasmCode. We need the pointer for the reloc info.
-  WasmCode* reserved_code =
-      static_cast<WasmCode*>(operator new(sizeof(WasmCode)));
+  // Liftoff code will not be relocated or serialized, thus do not store any
+  // relocation information.
+  base::Vector<const uint8_t> stored_reloc_info =
+      result.result_tier == ExecutionTier::kLiftoff
+          ? base::Vector<const uint8_t>{}
+          : reloc_info;
+
+  std::unique_ptr<WasmCode> unique_code{
+      new WasmCode{this,
+                   result.func_index,
+                   dst_code_bytes,
+                   static_cast<int>(result.frame_slot_count),
+                   static_cast<int>(result.ool_spill_count),
+                   result.tagged_parameter_slots,
+                   safepoint_table_offset,
+                   handler_table_offset,
+                   constant_pool_offset,
+                   code_comments_offset,
+                   jump_table_info_offset,
+                   instr_size,
+                   result.trapping_instructions_data.as_span(),
+                   stored_reloc_info,
+                   result.source_positions.as_span(),
+                   result.inlining_positions.as_span(),
+                   result.deopt_data.as_span(),
+                   GetCodeKind(result),
+                   result.result_tier,
+                   result.for_debugging,
+                   signature_hash,
+                   result.effect_handlers.as_span(),
+                   result.frame_has_feedback_slot,
+                   result.lazy_source_positions}};
 
   {
     Address code_addr = reinterpret_cast<Address>(dst_code_bytes.begin());
@@ -1377,48 +1384,39 @@ std::unique_ptr<WasmCode> NativeModule::AddCodeWithCodeSpace(
     jit_allocation.CopyCode(0, desc.buffer, desc.instr_size);
 
     ApplyRelocations(jit_allocation, dst_code_bytes, reloc_info, desc,
-                     jump_tables, reserved_code);
+                     jump_tables, unique_code->effect_handlers());
   }
 
   // Flush the i-cache after relocation.
   FlushInstructionCache(dst_code_bytes.begin(), dst_code_bytes.size());
 
-  // Liftoff code will not be relocated or serialized, thus do not store any
-  // relocation information.
-  if (tier == ExecutionTier::kLiftoff) reloc_info = {};
-
-  uint64_t signature_hash =
-      module_->signature_hash(GetTypeCanonicalizer(), index);
-
-  std::unique_ptr<WasmCode> unique_code{new (reserved_code)
-                                            WasmCode{this,
-                                                     index,
-                                                     dst_code_bytes,
-                                                     stack_slots,
-                                                     ool_spill_count,
-                                                     tagged_parameter_slots,
-                                                     safepoint_table_offset,
-                                                     handler_table_offset,
-                                                     constant_pool_offset,
-                                                     code_comments_offset,
-                                                     jump_table_info_offset,
-                                                     instr_size,
-                                                     trapping_instructions_data,
-                                                     reloc_info,
-                                                     source_position_table,
-                                                     inlining_positions,
-                                                     deopt_data,
-                                                     kind,
-                                                     tier,
-                                                     for_debugging,
-                                                     signature_hash,
-                                                     effect_handlers,
-                                                     frame_has_feedback_slot}};
-
   unique_code->MaybePrint();
   unique_code->Validate();
+  if (V8_UNLIKELY(v8_flags.stress_lazy_source_positions &&
+                  unique_code->has_lazy_source_positions())) {
+    unique_code->source_positions();
+  }
 
   return unique_code;
+}
+
+base::Vector<const uint8_t> NativeModule::GetOrGenerateLazySourcePositions(
+    const WasmCode* code) {
+  {
+    base::MutexGuard guard(&lazy_source_positions_mutex_);
+    auto it = lazy_source_positions_.find(code);
+    if (it != lazy_source_positions_.end()) return it->second.as_span();
+  }
+  // Regenerate outside the lock; if another thread raced us, keep its table.
+  base::UniqueArray<uint8_t> table = GenerateLiftoffSourcePositionTable(code);
+  base::MutexGuard guard(&lazy_source_positions_mutex_);
+  return lazy_source_positions_.try_emplace(code, std::move(table))
+      .first->second.as_span();
+}
+
+void NativeModule::RemoveLazySourcePositionsIfPresent(const WasmCode* code) {
+  base::MutexGuard guard(&lazy_source_positions_mutex_);
+  lazy_source_positions_.erase(code);
 }
 
 WasmCode* NativeModule::PublishCode(UnpublishedWasmCode unpublished_code) {
@@ -1478,23 +1476,6 @@ void NativeModule::UpdateWellKnownImports(
   compilation_state_->AllowAnotherTopTierJobForAllFunctions();
 }
 
-WasmCode::Kind GetCodeKind(const WasmCompilationResult& result) {
-  switch (result.kind) {
-    case WasmCompilationResult::kWasmToJsWrapper:
-      return WasmCode::Kind::kWasmToJsWrapper;
-#if V8_ENABLE_DRUMBRAKE
-    case WasmCompilationResult::kInterpreterEntry:
-      return WasmCode::Kind::kInterpreterEntry;
-#endif  // V8_ENABLE_DRUMBRAKE
-    case WasmCompilationResult::kFunction:
-      return WasmCode::Kind::kWasmFunction;
-    case WasmCompilationResult::kStackEntryWrapper:
-      return WasmCode::Kind::kWasmStackEntryWrapper;
-    default:
-      UNREACHABLE();
-  }
-}
-
 WasmCode* NativeModule::PublishCodeLocked(std::unique_ptr<WasmCode> owned_code,
                                           AssumptionsJournal* assumptions,
                                           bool for_deopt) {
@@ -1518,12 +1499,15 @@ WasmCode* NativeModule::PublishCodeLocked(std::unique_ptr<WasmCode> owned_code,
   }
 
   WasmCode* code = owned_code.get();
-  // Establish a release-acquire relationship with find_wasmfx_handler_stack.
-  // Although hardware synchronization is guaranteed transitively via the
-  // instruction cache flushing barriers (or x64 TSO) when publishing JIT code,
-  // C++ compilers and TSan do not understand this JIT-to-C++ data flow and
-  // report a false positive data race.
-  TSAN_RELEASE(code);
+  if (!code->effect_handlers().empty()) {
+    // Establish a release-acquire relationship with find_wasmfx_handler_stack
+    // (which acquires target_trusted_data->native_module()). Although hardware
+    // synchronization is guaranteed transitively via the instruction cache
+    // flushing barriers (or x64 TSO) when publishing JIT code, C++ compilers
+    // and TSan do not understand this JIT-to-C++ data flow and report a false
+    // positive data race.
+    TSAN_RELEASE(this);
+  }
   new_owned_code_.emplace_back(std::move(owned_code));
   DCHECK_NULL(owned_code);
 
@@ -2176,6 +2160,16 @@ NativeModule::~NativeModule() {
   static_assert(offsetof(NativeModule, code_allocator_) >
                     offsetof(NativeModule, owned_code_),
                 "code_allocator_ must be declared after owned_code_");
+  // {WasmCode} destructors lock {lazy_source_positions_mutex_} and erase from
+  // {lazy_source_positions_}, so both must outlive all owners of {WasmCode}.
+  static_assert(offsetof(NativeModule, lazy_source_positions_mutex_) <
+                offsetof(NativeModule, lazy_source_positions_));
+  static_assert(offsetof(NativeModule, lazy_source_positions_) <
+                offsetof(NativeModule, compilation_state_));
+  static_assert(offsetof(NativeModule, lazy_source_positions_) <
+                offsetof(NativeModule, owned_code_));
+  static_assert(offsetof(NativeModule, lazy_source_positions_) <
+                offsetof(NativeModule, new_owned_code_));
 
   // Cancel all background compilation before resetting any field of the
   // NativeModule or freeing anything.
@@ -2338,7 +2332,7 @@ VirtualMemory WasmCodeManager::TryAllocate(size_t size) {
 
   // When we start exposing Wasm in jitless mode, then the jitless flag
   // will have to determine whether we set kMapAsJittable or not.
-  DCHECK(!v8_flags.jitless);
+  DCHECK(!v8_flags.jitless && !v8_flags.disallow_wasm_codegen);
   VirtualMemory mem(page_allocator, size,
                     PageAllocator::AllocationHint().WithAddress(
                         reinterpret_cast<void*>(hint)),
@@ -2396,6 +2390,10 @@ VirtualMemory WasmCodeManager::TryAllocate(size_t size) {
 #endif  // !defined(V8_OS_WIN) && !defined(V8_OS_IOS)
 
   ThreadIsolation::RegisterJitPage(mem.address(), mem.size());
+
+  // Invalidate isolates' `WasmCodeLookupCache` entries that may hold stale
+  // negative lookups for addresses reused by this reservation.
+  code_space_epoch_.fetch_add(1, std::memory_order_relaxed);
 
   return mem;
 }
@@ -2826,16 +2824,11 @@ base::SmallVector<UnpublishedWasmCode, 1> NativeModule::AddCompiledCode(
     size_t code_size = RoundUp<kCodeAlignment>(result.code_desc.instr_size);
     base::Vector<uint8_t> this_code_space = code_space.SubVector(0, code_size);
     code_space += code_size;
+    uint64_t signature_hash =
+        module_->signature_hash(GetTypeCanonicalizer(), result.func_index);
     generated_code.emplace_back(
-        AddCodeWithCodeSpace(
-            result.func_index, result.code_desc, result.frame_slot_count,
-            result.ool_spill_count, result.tagged_parameter_slots,
-            result.trapping_instructions_data.as_span(),
-            result.source_positions.as_span(),
-            result.inlining_positions.as_span(), result.deopt_data.as_span(),
-            GetCodeKind(result), result.result_tier, result.for_debugging,
-            result.effect_handlers.as_span(), result.frame_has_feedback_slot,
-            this_code_space, jump_tables, register_individually),
+        AddCodeWithCodeSpace(result, signature_hash, this_code_space,
+                             jump_tables, register_individually),
         std::move(result.assumptions));
   }
   DCHECK_EQ(0, code_space.size());
@@ -2971,7 +2964,7 @@ NamesProvider* NativeModule::GetNamesProvider() {
 }
 
 size_t NativeModule::EstimateCurrentMemoryConsumption() const {
-  UPDATE_WHEN_CLASS_CHANGES(NativeModule, 520);
+  UPDATE_WHEN_CLASS_CHANGES(NativeModule, 552);
   size_t result = sizeof(NativeModule);
 
   std::shared_ptr<base::UniqueArray<const uint8_t>> wire_bytes =
@@ -3018,6 +3011,16 @@ size_t NativeModule::EstimateCurrentMemoryConsumption() const {
     }
     if (names_provider_) {
       result += names_provider_->EstimateCurrentMemoryConsumption();
+    }
+  }
+
+  {
+    base::MutexGuard lock(&lazy_source_positions_mutex_);
+    // Rough approximation: one control byte per slot.
+    result += lazy_source_positions_.capacity() *
+              (sizeof(decltype(lazy_source_positions_)::value_type) + 1);
+    for (const auto& [code, table] : lazy_source_positions_) {
+      result += ContentSize(table);
     }
   }
 
@@ -3109,12 +3112,12 @@ WasmCode* WasmCodeManager::LookupCode(Isolate* isolate, Address pc) const {
   // Since kNullAddress is used as a sentinel value, we should not try
   // to look it up in the cache.
   if (pc == kNullAddress) return nullptr;
-  return isolate->wasm_code_look_up_cache()->GetCacheEntry(pc)->code;
+  return isolate->wasm_code_look_up_cache()->GetCacheEntry(this, pc)->code;
 }
 
 std::pair<WasmCode*, SafepointEntry&> WasmCodeManager::LookupCodeAndSafepoint(
     Isolate* isolate, Address pc) {
-  auto* entry = isolate->wasm_code_look_up_cache()->GetCacheEntry(pc);
+  auto* entry = isolate->wasm_code_look_up_cache()->GetCacheEntry(this, pc);
   WasmCode* code = entry->code;
   DCHECK_NOT_NULL(code);
   // For trapping instructions we usually do not emit a safepoint because the
@@ -3191,9 +3194,17 @@ void WasmCodeLookupCache::Flush() {
 }
 
 WasmCodeLookupCache::CacheEntry* WasmCodeLookupCache::GetCacheEntry(
-    Address pc) {
+    const WasmCodeManager* code_manager, Address pc) {
   static_assert(base::bits::IsPowerOfTwo(kWasmCodeLookupCacheSize));
   DCHECK(pc != kNullAddress);
+  uint64_t epoch = code_manager->code_space_epoch();
+  if (V8_UNLIKELY(epoch != code_space_epoch_)) {
+    // A newly reserved Wasm code space may reuse addresses previously cached
+    // as non-Wasm. Flushing before the lookup ensures stale negative entries
+    // cannot survive and a miss cannot be stamped with a newer epoch.
+    Flush();
+    code_space_epoch_ = epoch;
+  }
   uint32_t hash = ComputeAddressHash(pc);
   uint32_t index = hash & (kWasmCodeLookupCacheSize - 1);
   CacheEntry* entry = &cache_[index];
@@ -3212,7 +3223,7 @@ WasmCodeLookupCache::CacheEntry* WasmCodeLookupCache::GetCacheEntry(
     // yet.
 #ifdef DEBUG
     wasm::WasmCodeRefScope code_ref_scope;
-    DCHECK_EQ(entry->code, wasm::GetWasmCodeManager()->LookupCode(pc));
+    DCHECK_EQ(entry->code, code_manager->LookupCode(pc));
 #endif  // DEBUG
   } else {
     // For WebAssembly frames we perform a lookup in the handler table.
@@ -3221,7 +3232,7 @@ WasmCodeLookupCache::CacheEntry* WasmCodeLookupCache::GetCacheEntry(
     // currently being executed.
     wasm::WasmCodeRefScope code_ref_scope;
     entry->pc.store(pc, std::memory_order_release);
-    entry->code = wasm::GetWasmCodeManager()->LookupCode(pc);
+    entry->code = code_manager->LookupCode(pc);
     entry->safepoint_entry.Reset();
   }
   return entry;

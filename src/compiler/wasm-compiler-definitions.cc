@@ -94,15 +94,15 @@ CallDescriptor* GetContinuationResumeDescriptor(Zone* zone) {
   LinkageLocation target_loc = LinkageLocation::ForAnyRegister(target_type);
   // TODO(thibaudm): Add support for arguments and return values.
   LocationSignature::Builder locations(zone, 0, 2);
-  // The WasmFXResume builtin just forwards its register arguments (the stack
-  // pointer and the argument buffer) to the target stack, so expect them to be
-  // in the same registers on stack entry:
+  // Both WasmFXResume and WasmFXSwitch forward the target stack pointer in
+  // WasmFXResumeDescriptor::GetRegisterParameter(0) and the argument buffer in
+  // kReturnRegister0 (matching frameless WasmFXSuspend's return register), so
+  // expect them in those registers on stack entry:
   locations.AddParam(LinkageLocation(LinkageLocation::ForRegister(
       WasmFXResumeDescriptor::GetRegisterParameter(0).code(),
       MachineType::Pointer())));
   locations.AddParam(LinkageLocation(LinkageLocation::ForRegister(
-      WasmFXResumeDescriptor::GetRegisterParameter(1).code(),
-      MachineType::Pointer())));
+      kReturnRegister0.code(), MachineType::Pointer())));
   const RegList kCalleeSaveRegisters;
   const DoubleRegList kCalleeSaveFPRegisters;
   return zone->New<CallDescriptor>(                   // --

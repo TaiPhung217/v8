@@ -4,6 +4,7 @@
 
 #include "src/compiler/code-assembler.h"
 
+#include <iterator>
 #include <optional>
 #include <ostream>
 #include <thread>  // NOLINT(build/c++11) (for this_thread::yield())
@@ -989,6 +990,10 @@ Node* CodeAssembler::LoadProtectedPointerFromObject(TNode<Object> object,
   return raw_assembler()->LoadProtectedPointerFromObject(object, offset);
 }
 
+TNode<Uint32T> CodeAssembler::LoadMapBitField3(TNode<Map> map) {
+  return UncheckedCast<Uint32T>(raw_assembler()->LoadMapBitField3(map));
+}
+
 #ifdef V8_MAP_PACKING
 Node* CodeAssembler::PackMapWord(Node* value) {
   TNode<IntPtrT> map_word =
@@ -1602,8 +1607,8 @@ void CodeAssembler::TailCallBytecodeDispatch(
       zone(), descriptor, descriptor.GetStackParameterCount());
 
   Node* nodes[] = {target, args...};
-  CHECK_EQ(descriptor.GetParameterCount() + 1, arraysize(nodes));
-  raw_assembler()->TailCallN(call_descriptor, arraysize(nodes), nodes);
+  CHECK_EQ(descriptor.GetParameterCount() + 1, std::size(nodes));
+  raw_assembler()->TailCallN(call_descriptor, std::size(nodes), nodes);
 }
 
 // Instantiate TailCallBytecodeDispatch() for argument counts used by
@@ -1631,8 +1636,8 @@ void CodeAssembler::TailCallJSCode(TNode<Code> code, TNode<Context> context,
   Node* nodes[] = {code, function, new_target, arg_count, context};
 #endif
   // + 2 for code and context.
-  CHECK_EQ(descriptor.GetParameterCount() + 2, arraysize(nodes));
-  raw_assembler()->TailCallN(call_descriptor, arraysize(nodes), nodes);
+  CHECK_EQ(descriptor.GetParameterCount() + 2, std::size(nodes));
+  raw_assembler()->TailCallN(call_descriptor, std::size(nodes), nodes);
 }
 
 Node* CodeAssembler::CallCFunctionN(Signature<MachineType>* signature,

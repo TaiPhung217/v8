@@ -948,6 +948,14 @@ ProcessedFeedback const& JSHeapBroker::GetFeedbackForCall(
   return feedback;
 }
 
+SpeculationMode JSHeapBroker::GetSpeculationModeForCall(
+    FeedbackSource const& source) {
+  if (!source.IsValid()) return SpeculationMode::kDisallowSpeculation;
+  ProcessedFeedback const& feedback = GetFeedbackForCall(source);
+  return feedback.IsInsufficient() ? SpeculationMode::kDisallowSpeculation
+                                   : feedback.AsCall().speculation_mode();
+}
+
 ProcessedFeedback const& JSHeapBroker::GetFeedbackForGlobalAccess(
     FeedbackSource const& source) {
   if (HasFeedback(source)) return GetFeedback(source);
@@ -1069,6 +1077,9 @@ PropertyAccessInfo JSHeapBroker::GetPropertyAccessInfo(
   AccessInfoFactory factory(this, zone());
   PropertyAccessInfo access_info =
       factory.ComputePropertyAccessInfo(map, name, access_mode, handler);
+  DCHECK_IMPLIES(!access_info.IsInvalid(),
+                 access_info.lookup_start_object_maps().size() == 1 &&
+                     access_info.lookup_start_object_maps()[0].equals(map));
   TRACE(this, "Storing PropertyAccessInfo for "
                   << access_mode << " of property " << name << " on map "
                   << map);

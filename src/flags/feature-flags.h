@@ -80,11 +80,6 @@
                    "inline the Smi fast path of embedded feedback "            \
                    "operations into JS baseline code")                         \
                                                                                \
-  /* Instruction Tracing tool convention (early prototype, might change) */    \
-  /* Tool convention: https://github.com/WebAssembly/tool-conventions */       \
-  /* V8 side owner: jabraham */                                                \
-  WASM_FEATURE(instruction_tracing, "instruction tracing section")             \
-                                                                               \
   /* Shared-Everything Threads proposal. */                                    \
   /* https://github.com/WebAssembly/shared-everything-threads */               \
   /* V8 side owner: manoskouk */                                               \
@@ -167,9 +162,8 @@
                                                                                \
   JS_FEATURE(js_iterator_chunking, "iterator chunking")                        \
                                                                                \
-  /* https://crbug.com/408032143 */                                            \
-  JS_FEATURE(js_nonextensible_applies_to_private,                              \
-             "non-extensibility includes private fields")                      \
+  /* https://crbug.com/540020490 */                                            \
+  JS_FEATURE(js_await_dictionary, "await dictionary")                          \
                                                                                \
   /* V8 side owner: leszeks */                                                 \
   INTERNAL_FEATURE(always_specialize_for_script_context,                       \
@@ -230,6 +224,10 @@
                                                                                \
   JS_FEATURE(js_regexp_buffer_boundaries,                                      \
              "RegExp \\A \\z \\Z buffer boundary assertions")                  \
+                                                                               \
+  /* https://crbug.com/408032143 */                                            \
+  JS_FEATURE(js_nonextensible_applies_to_private,                              \
+             "non-extensibility includes private fields")                      \
                                                                                \
   /* Legacy exception handling proposal. */                                    \
   /* https://github.com/WebAssembly/exception-handling */                      \

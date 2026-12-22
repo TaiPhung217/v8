@@ -30,6 +30,8 @@
 
 #include "src/codegen/arm64/assembler-arm64.h"
 
+#include <iterator>
+
 #include "src/base/bits.h"
 #include "src/base/cpu/cpu.h"
 #include "src/base/small-vector.h"
@@ -354,7 +356,7 @@ bool AreAliased(const CPURegister& reg1, const CPURegister& reg2,
 
   const CPURegister regs[] = {reg1, reg2, reg3, reg4, reg5, reg6, reg7, reg8};
 
-  for (unsigned i = 0; i < arraysize(regs); i++) {
+  for (unsigned i = 0; i < std::size(regs); i++) {
     if (regs[i].IsRegister()) {
       number_of_valid_regs++;
       unique_regs |= (uint64_t{1} << regs[i].code());
@@ -4705,7 +4707,7 @@ bool Assembler::IsImmLogical(uint64_t value, unsigned width, unsigned* n,
   int multiplier_idx = CountLeadingZeros(d, kXRegSizeInBits) - 57;
   // Ensure that the index to the multipliers array is within bounds.
   DCHECK((multiplier_idx >= 0) &&
-         (static_cast<size_t>(multiplier_idx) < arraysize(multipliers)));
+         (static_cast<size_t>(multiplier_idx) < std::size(multipliers)));
   uint64_t multiplier = multipliers[multiplier_idx];
   uint64_t candidate = (b - a) * multiplier;
 
@@ -5128,12 +5130,17 @@ void PatchingAssembler::PatchAdrFar(int64_t target_offset) {
   // Patch to load the correct address.
   Register rd = Register::XRegFromCode(rd_code);
   Register scratch = Register::XRegFromCode(scratch_code);
+  // LINT.IfChange(PatchAdrFar)
   // Addresses are only 48 bits.
   adr(rd, target_offset & 0xFFFF);
   movz(scratch, (target_offset >> 16) & 0xFFFF, 16);
   movk(scratch, (target_offset >> 32) & 0xFFFF, 32);
   DCHECK_EQ(target_offset >> 48, 0);
   add(rd, rd, scratch);
+  // clang-format off
+  // LINT.ThenChange(
+  //   /src/sandbox/generated-code-validator-arm64.cc:TryMatchAdr)
+  // clang-format on
 }
 
 void PatchingAssembler::PatchSubSp(uint32_t immediate) {

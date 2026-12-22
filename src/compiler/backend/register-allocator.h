@@ -268,7 +268,6 @@ class RegisterAllocationData final : public ZoneObject {
     return fixed_simd128_live_ranges_;
   }
   ZoneVector<SparseBitVector*>& live_in_sets() { return live_in_sets_; }
-  ZoneVector<SparseBitVector*>& live_out_sets() { return live_out_sets_; }
   InstructionSequence* code() const { return code_; }
   // This zone is for data structures only needed during register allocation
   // phases.
@@ -320,7 +319,6 @@ class RegisterAllocationData final : public ZoneObject {
   const RegisterConfiguration* const config_;
   PhiMap phi_map_;
   ZoneVector<SparseBitVector*> live_in_sets_;
-  ZoneVector<SparseBitVector*> live_out_sets_;
   ZoneVector<TopLevelLiveRange*> live_ranges_;
   ZoneVector<TopLevelLiveRange*> fixed_live_ranges_;
   ZoneVector<TopLevelLiveRange*> fixed_float_live_ranges_;
@@ -503,8 +501,7 @@ enum GrowthDirection { kFront, kFrontOrBack };
 // - Allocates its elements in the Zone.
 // - Has O(1) random access.
 // - Inserts at the front are O(1) (asymptotically).
-// - Can be split efficiently into two halves, and merged again efficiently
-//   if those were not modified in the meantime.
+// - Can be split efficiently into two halves.
 // - Has empty storage at the front and back, such that split halves both
 //   can perform inserts without reallocating.
 template <typename T>
@@ -643,43 +640,6 @@ class DoubleEndedSplitVector {
     return split_off;
   }
 
-  // Appends the elements from `other` after the end of `this`.
-  // In particular if `other` is directly adjacent to `this`, it does not
-  // allocate or copy.
-  void Append(Zone* zone, DoubleEndedSplitVector<T> other) {
-    if (data_end_ == other.data_begin_) {
-      // The `other`s elements are directly adjacent to ours, so just extend
-      // our storage to encompass them.
-      // This could happen if `other` comes from an earlier `this->SplitAt()`.
-      // For the usage here in the register allocator, this is always the case.
-      DCHECK_EQ(other.storage_begin_, other.data_begin_);
-      DCHECK_EQ(data_end_, storage_end_);
-      data_end_ = other.data_end_;
-      storage_end_ = other.storage_end_;
-      return;
-    }
-
-    // General case: Copy into newly allocated vector.
-    // TODO(dlehmann): One could check if `this` or `other` has enough capacity
-    // such that one can avoid the allocation, but currently we never reach
-    // this path anyway.
-    DoubleEndedSplitVector<T> result;
-    size_t merged_size = this->size() + other.size();
-    result.GrowAt<kFront>(zone, merged_size);
-
-    result.data_begin_ -= merged_size;
-    std::copy(this->begin(), this->end(), result.data_begin_);
-    std::copy(other.begin(), other.end(), result.data_begin_ + this->size());
-    DCHECK_EQ(result.data_begin_ + merged_size, result.data_end_);
-
-    *this = std::move(result);
-
-#ifdef DEBUG
-    Verify();
-#endif
-    DCHECK_EQ(size(), merged_size);
-  }
-
  private:
   static constexpr size_t kMinCapacity = 2;
 
@@ -787,10 +747,6 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
     return assigned_register() != kUnassignedRegister;
   }
   void set_assigned_register(int reg);
-
-  bool ShouldRecombine() const { return RecombineField::decode(bits_); }
-
-  void SetRecombine() { bits_ = RecombineField::update(bits_, true); }
   void set_controlflow_hint(int reg) {
     DCHECK(!IsInUnhandledQueue());
     bits_ = ControlFlowRegisterHint::update(bits_, reg);
@@ -807,7 +763,6 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
     return false;
   }
   bool spilled() const { return SpilledField::decode(bits_); }
-  void AttachToNext(Zone* zone);
   void Unspill();
   void Spill();
 
@@ -868,21 +823,18 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
   bool ShouldBeAllocatedBefore(const LiveRange* other) const;
   bool CanCover(LifetimePosition position) const;
   bool Covers(LifetimePosition position);
-  LifetimePosition NextStartAfter(LifetimePosition position);
-  LifetimePosition NextEndAfter(LifetimePosition position);
+  LifetimePosition NextStartAfter(LifetimePosition position) const;
+  LifetimePosition NextEndAfter(LifetimePosition position) const;
   LifetimePosition FirstIntersection(LiveRange* other);
-  LifetimePosition NextStart() const {
-    DCHECK(HasRegisterAssigned());
-    return next_start_;
-  }
 
   uint32_t unhandled_queue_index() const {
     DCHECK(!HasRegisterAssigned());
     return unhandled_queue_index_;
   }
   bool IsInUnhandledQueue() const {
-    return !HasRegisterAssigned() &&
-           unhandled_queue_index_ != kNotInUnhandledQueue;
+    DCHECK_IMPLIES(unhandled_queue_index_ != kNotInUnhandledQueue,
+                   !HasRegisterAssigned());
+    return unhandled_queue_index_ != kNotInUnhandledQueue;
   }
 
 #ifdef DEBUG
@@ -917,9 +869,9 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
 
   void set_spilled(bool value) { bits_ = SpilledField::update(bits_, value); }
 
-  UseIntervalVector::iterator FirstSearchIntervalForPosition(
-      LifetimePosition position);
-  void AdvanceLastProcessedMarker(UseIntervalVector::iterator to_start_of,
+  UseIntervalVector::const_iterator FirstSearchIntervalForPosition(
+      LifetimePosition position) const;
+  void AdvanceLastProcessedMarker(UseIntervalVector::const_iterator to_start_of,
                                   LifetimePosition but_not_past);
 
 #ifdef DEBUG
@@ -929,11 +881,10 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
 
   using RepresentationField = base::BitField<MachineRepresentation, 0, 5>;
   using SpilledField = RepresentationField::Next<bool, 1>;
-  using RecombineField = SpilledField::Next<bool, 1>;
 
   // Padding to put AssignedRegisterField on a byte boundary, could be used for
   // something in the future.
-  using UnusedField = RecombineField::Next<bool, 1>;
+  using UnusedField = SpilledField::Next<uint8_t, 2>;
   using AssignedRegisterField = UnusedField::Next<int32_t, 6>;
   using ControlFlowRegisterHint = AssignedRegisterField::Next<uint8_t, 6>;
 
@@ -955,38 +906,25 @@ class V8_EXPORT_PRIVATE LiveRange : public NON_EXPORTED_BASE(ZoneObject) {
 
   UseIntervalVector intervals_;
   // This is a view into the `positions_` owned by the `TopLevelLiveRange`.
-  // This allows cheap splitting and merging of `LiveRange`s.
+  // This allows cheap splitting of `LiveRange`s.
   base::Vector<UsePosition*> positions_span_;
 
   TopLevelLiveRange* const top_level_;
   // TODO(dlehmann): Remove linked list fully and instead use only the
   // `TopLevelLiveRange::children_` vector. This requires API changes to
-  // `SplitAt` and `AttachToNext`, as they need access to a vector iterator.
+  // `SplitAt`, as it needs access to a vector iterator.
   LiveRange* next_;
 
-  // This is used as a cache in `FirstSearchIntervalForPosition`.
-  UseIntervalVector::iterator current_interval_;
+  // Monotonically advancing cache used in `FirstSearchIntervalForPosition`
+  // (reset only when `intervals_` is mutated).
+  UseIntervalVector::const_iterator current_interval_;
   // This is used as a cache in `RegisterFromFirstHint` during register
   // allocation.
   size_t current_hint_position_index_ = 0;
 
-  // `HasRegisterAssigned()` is the active-member discriminant for this union:
-  // `next_start_` is active while `HasRegisterAssigned()` (used in
-  // `inactive_live_ranges_`), and `unhandled_queue_index_` is active while
-  // `!HasRegisterAssigned()` (used in `unhandled_live_ranges_`). Transitions
-  // happen in `set_assigned_register()` and `Spill()`. Sharing storage avoids
-  // growing `LiveRange` and `TopLevelLiveRange`.
-  static_assert(sizeof(LifetimePosition) == sizeof(uint32_t));
-  static_assert(alignof(LifetimePosition) == alignof(uint32_t));
-  static_assert(std::is_trivially_copyable_v<LifetimePosition>);
-  static_assert(std::is_trivially_destructible_v<LifetimePosition>);
-  union {
-    // Next interval start, relative to the current linear scan position.
-    LifetimePosition next_start_;
-    // Index in `LinearScanAllocator::UnhandledLiveRangeQueue`, or
-    // `kNotInUnhandledQueue` when not in the queue.
-    uint32_t unhandled_queue_index_;
-  };
+  // Index in `LinearScanAllocator::UnhandledLiveRangeQueue`, or
+  // `kNotInUnhandledQueue` when not in the queue.
+  uint32_t unhandled_queue_index_;
 
   // Just a cache for `Start()` and `End()` that improves locality
   // (i.e., one less pointer indirection).
@@ -1283,8 +1221,6 @@ class LiveRangeBuilder final : public ZoneObject {
 
   // Phase 3: compute liveness of all virtual register.
   void BuildLiveRanges();
-  static SparseBitVector* ComputeLiveOut(const InstructionBlock* block,
-                                         RegisterAllocationData* data);
 
  private:
   static constexpr int kNumberOfFixedRangesPerRegister =
@@ -1309,6 +1245,7 @@ class LiveRangeBuilder final : public ZoneObject {
 #endif
 
   // Liveness analysis support.
+  SparseBitVector* ComputeLiveOut(const InstructionBlock* block);
   void AddInitialIntervals(const InstructionBlock* block,
                            SparseBitVector* live_out);
   void ProcessInstructions(const InstructionBlock* block,
@@ -1351,6 +1288,7 @@ class LiveRangeBuilder final : public ZoneObject {
   }
   RegisterAllocationData* const data_;
   ZoneMap<InstructionOperand*, UsePosition*> phi_hints_;
+  ZoneVector<SparseBitVector*> live_out_sets_;
 };
 
 class BundleBuilder final : public ZoneObject {
@@ -1382,7 +1320,9 @@ class RegisterAllocator : public ZoneObject {
     return allocatable_register_codes_;
   }
   // Returns true iff. we must check float register aliasing.
-  bool check_fp_aliasing() const { return check_fp_aliasing_; }
+  bool check_fp_aliasing() const {
+    return kFPAliasing == AliasingKind::kCombine && check_fp_aliasing_;
+  }
 
   // TODO(mtrofin): explain why splitting in gap START is always OK.
   LifetimePosition GetSplitPositionForInstruction(const LiveRange* range,
@@ -1459,10 +1399,8 @@ class LinearScanAllocator final : public RegisterAllocator {
   void MaybeSpillPreviousRanges(LiveRange* begin_range,
                                 LifetimePosition begin_pos,
                                 LiveRange* end_range);
-  void MaybeUndoPreviousSplit(LiveRange* range);
   void SpillNotLiveRanges(RangeRegisterSmallMap& to_be_live,
                           LifetimePosition position);
-  LiveRange* AssignRegisterOnReload(LiveRange* range, int reg);
   void ReloadLiveRanges(RangeRegisterSmallMap const& to_be_live,
                         LifetimePosition position);
 
@@ -1501,15 +1439,26 @@ class LinearScanAllocator final : public RegisterAllocator {
     ZoneVector<LiveRange*> buffer_;
   };
 
+  // Entry in `InactiveLiveRangeQueue`, storing `next_start` inline to avoid
+  // chasing `LiveRange` pointers during scans. Invariant: `next_start` is an
+  // interval start of `range` with `next_start < range->End()`. After
+  // `ForwardStateTo(p)`, `range` has no interval in `[p, next_start)` and
+  // `next_start > p`; `AddToInactive` seeds `range->Start()`, which may be
+  // `<= p` until the next `ForwardStateTo`.
+  struct InactiveLiveRange {
+    LifetimePosition next_start;
+    LiveRange* range;
+  };
+
   struct InactiveLiveRangeOrdering {
-    bool operator()(const LiveRange* a, const LiveRange* b) const {
-      return a->NextStart() < b->NextStart();
+    bool operator()(const InactiveLiveRange& a,
+                    const InactiveLiveRange& b) const {
+      return a.next_start < b.next_start;
     }
   };
 
   // Sorted by `InactiveLiveRangeOrdering`.
-  // TODO(dlehmann): Try `std::priority_queue`/`std::make_heap` instead.
-  using InactiveLiveRangeQueue = ZoneVector<LiveRange*>;
+  using InactiveLiveRangeQueue = ZoneVector<InactiveLiveRange>;
   UnhandledLiveRangeQueue& unhandled_live_ranges() {
     return unhandled_live_ranges_;
   }
@@ -1523,10 +1472,32 @@ class LinearScanAllocator final : public RegisterAllocator {
   // switched to a sorted vector.
   // Insert this to ensure we don't violate the sorted assumption, and to
   // document where we actually rely on inactive live ranges being sorted.
-  void SlowDCheckInactiveLiveRangesIsSorted(int reg) {
+  // Also checks the per-entry invariants of `InactiveLiveRange`.
+  void SlowDCheckInactiveLiveRangesIsSorted(int reg, LifetimePosition pos) {
     SLOW_DCHECK(std::is_sorted(inactive_live_ranges(reg).begin(),
                                inactive_live_ranges(reg).end(),
                                InactiveLiveRangeOrdering()));
+    SLOW_DCHECK(std::all_of(
+        inactive_live_ranges(reg).begin(), inactive_live_ranges(reg).end(),
+        [reg, pos](const InactiveLiveRange& entry) {
+          if (!entry.range->HasRegisterAssigned() ||
+              entry.range->assigned_register() != reg ||
+              entry.next_start >= entry.range->End()) {
+            return false;
+          }
+          if (pos.IsValid()) {
+            if (entry.next_start <= pos) return false;
+            if (entry.next_start != entry.range->NextStartAfter(pos)) {
+              return false;
+            }
+            // No interval covers `pos` iff the first interval ending at or
+            // after `pos` either ended right at `pos` or starts at
+            // `entry.next_start`.
+            LifetimePosition next_end = entry.range->NextEndAfter(pos);
+            if (next_end != pos && next_end <= entry.next_start) return false;
+          }
+          return true;
+        }));
   }
 
   void SetLiveRangeAssignedRegister(LiveRange* range, int reg);
@@ -1534,6 +1505,7 @@ class LinearScanAllocator final : public RegisterAllocator {
   // Helper methods for updating the life range lists.
   void AddToActive(LiveRange* range);
   void AddToInactive(LiveRange* range);
+  void AddToInactive(LiveRange* range, LifetimePosition next_start);
   void AddToUnhandled(LiveRange* range);
   ZoneVector<LiveRange*>::iterator ActiveToHandled(
       ZoneVector<LiveRange*>::iterator it);

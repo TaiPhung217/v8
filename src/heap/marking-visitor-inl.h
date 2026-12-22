@@ -101,11 +101,13 @@ void MarkingVisitorBase<ConcreteVisitor>::ProcessStrongHeapObject(
 
 // static
 template <typename ConcreteVisitor>
-V8_INLINE constexpr bool
-MarkingVisitorBase<ConcreteVisitor>::IsTrivialWeakReferenceValue(
-    Tagged<HeapObject> host, Tagged<HeapObject> heap_object) {
-  return !IsMap(heap_object) ||
-         !(IsMap(host) || IsTransitionArray(host) || IsDescriptorArray(host));
+V8_INLINE bool
+MarkingVisitorBase<ConcreteVisitor>::MayHaveNonTrivialWeakReferences(
+    Tagged<HeapObject> host) {
+  Tagged<Map> map = host->map(kAcquireLoad);
+  return InstanceTypeChecker::IsMap(map) ||
+         InstanceTypeChecker::IsTransitionArray(map) ||
+         InstanceTypeChecker::IsDescriptorArray(map);
 }
 
 // class template arguments
@@ -131,17 +133,18 @@ void MarkingVisitorBase<ConcreteVisitor>::ProcessWeakHeapObject(
     // If we do not know about liveness of the value, we have to process
     // the reference when we know the liveness of the whole transitive
     // closure.
-    // Distinguish trivial cases (non involving custom weakness) from
-    // non-trivial ones. The latter are maps in host objects of type Map,
-    // TransitionArray and DescriptorArray.
+    // Distinguish trivial cases (not involving custom weakness) from
+    // potentially non-trivial ones (Map, TransitionArray, DescriptorArray
+    // hosts). Do not dereference `heap_object` here during concurrent marking
+    // because it lacks synchronization or in-construction bailouts.
     if constexpr (SlotHoldsTrustedPointerV<THeapObjectSlot>) {
       local_weak_objects_->weak_references_trusted_local.Push(
           TrustedObjectAndSlot{host, slot});
-    } else if (V8_LIKELY(IsTrivialWeakReferenceValue(host, heap_object))) {
-      local_weak_objects_->weak_references_trivial_local.Push(
+    } else if (MayHaveNonTrivialWeakReferences(host)) [[unlikely]] {
+      local_weak_objects_->weak_references_non_trivial_local.Push(
           HeapObjectAndSlot{host, slot});
     } else {
-      local_weak_objects_->weak_references_non_trivial_local.Push(
+      local_weak_objects_->weak_references_trivial_local.Push(
           HeapObjectAndSlot{host, slot});
     }
   }
@@ -246,13 +249,8 @@ void MarkingVisitorBase<ConcreteVisitor>::VisitExternalPointer(
   ExternalPointerTable* table;
   ExternalPointerTable::Space* space;
   if (IsSharedExternalPointerType(slot.tag_range())) {
-    // Client isolates do not sweep `shared_external_pointer_space()`. Live
-    // client `ExternalString` entries are marked during the shared GC atomic
-    // pause via `external_string_table_` while client heaps are stopped.
-    if (!heap_->isolate()->owns_shareable_data()) {
-      DCHECK(!HeapLayout::InWritableSharedSpace(host));
-      return;
-    }
+    DCHECK(heap_->isolate()->owns_shareable_data());
+    DCHECK(HeapLayout::InWritableSharedSpace(host));
     table = shared_external_pointer_table_;
     space = shared_external_pointer_space_;
   } else {
@@ -410,7 +408,7 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitJSFunction(
   // We're not flushing the Code, so mark it as alive.
   // Here we can see JSFunctions that aren't fully initialized (e.g. during
   // deserialization) so we need to check for the null handle.
-  JSDispatchHandle handle(js_function->dispatch_handle());
+  JSDispatchHandle handle = js_function->dispatch_handle(kAcquireLoad);
   if (handle != kNullJSDispatchHandle) {
     // See `ProcessStrongHeapObject()` for synchronization details.
     Tagged<Code> code = heap_->isolate()->js_dispatch_table().GetCode(handle);
@@ -421,38 +419,28 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitJSFunction(
       DCHECK(IsCode(code));
       MarkObject(js_function, code, target_worklist.value());
     }
-  }
 
-  // TODO(mythria): Consider updating the check for ShouldFlushBaselineCode to
-  // also include cases where there is old bytecode even when there is no
-  // baseline code and remove this check here.
-  if (IsByteCodeFlushingEnabled(code_flush_mode_)) {
-    // At this point the JSFunction is fully initialized which is guaranteed by
-    // the marking protocol. However, due to deserialization we may observe
-    // fields still as `Smi::uninitialized_deserialization_value()` which is not
-    // a valid bailout condition for the `TrustedCast()`.
+    // TODO(mythria): Consider updating the check for ShouldFlushBaselineCode to
+    // also include cases where there is old bytecode even when there is no
+    // baseline code and remove this check here.
+    if (IsByteCodeFlushingEnabled(code_flush_mode_)) {
+      // At this point the JSFunction is fully initialized which is guaranteed
+      // by the marking protocol. However, due to deserialization we may observe
+      // fields still as `Smi::uninitialized_deserialization_value()` which is
+      // not a valid bailout condition for the `TrustedCast()`.
 
-    // The SFI itself is synchronized via acq/rel pair here.
-    Tagged<Object> maybe_sfi =
-        js_function->shared_function_info_.Acquire_Load();
-    Tagged<SharedFunctionInfo> sfi;
-    if (!TryCast(maybe_sfi, &sfi)) {
-      DCHECK_EQ(maybe_sfi,
-                Tagged<Smi>(Smi::uninitialized_deserialization_value()));
-    }
-    // Code is synchronized via acq/release pair here and in the dispatch table
-    // if enabled.
-    Tagged<Union<Smi, Code>> maybe_code =
-        js_function->raw_code(heap_->isolate(), kAcquireLoad);
-    Tagged<Code> code;
-    if (!TryCast(maybe_code, &code)) {
-      DCHECK_EQ(maybe_code,
-                Tagged<Smi>(Smi::uninitialized_deserialization_value()));
-    }
-    if (!sfi.is_null() && !code.is_null() &&
-        js_function->NeedsResetDueToFlushedBytecode(heap_->isolate(), sfi,
-                                                    code)) {
-      local_weak_objects_->flushed_js_functions_local.Push(js_function);
+      // The SFI itself is synchronized via acq/rel pair here.
+      Tagged<Object> maybe_sfi =
+          js_function->shared_function_info_.Acquire_Load();
+      Tagged<SharedFunctionInfo> sfi;
+      if (!TryCast(maybe_sfi, &sfi)) {
+        DCHECK_EQ(maybe_sfi,
+                  Tagged<Smi>(Smi::uninitialized_deserialization_value()));
+      }
+      if (!sfi.is_null() && JSFunction::NeedsResetDueToFlushedBytecode(
+                                heap_->isolate(), sfi, code, handle)) {
+        local_weak_objects_->flushed_js_functions_local.Push(js_function);
+      }
     }
   }
 
@@ -471,14 +459,15 @@ template <typename ConcreteVisitor>
 size_t MarkingVisitorBase<ConcreteVisitor>::VisitSharedFunctionInfo(
     Tagged<Map> map, Tagged<SharedFunctionInfo> shared_info,
     MaybeObjectSize maybe_object_size) {
-  const bool can_flush_bytecode = HasBytecodeArrayForFlushing(shared_info);
+  Tagged<UnionOf<BytecodeArray, Code>> flushable_data =
+      GetDataForFlushing(shared_info);
 
   // We found a BytecodeArray that can be flushed. Increment the age of the SFI.
-  if (can_flush_bytecode && !should_keep_ages_unchanged_) {
+  if (!flushable_data.is_null() && !should_keep_ages_unchanged_) {
     MakeOlder(shared_info);
   }
 
-  if (!can_flush_bytecode || !ShouldFlushCode(shared_info)) {
+  if (flushable_data.is_null() || !ShouldFlushCode(shared_info)) {
     // If the SharedFunctionInfo doesn't have old bytecode visit the function
     // data strongly.
 #ifdef V8_ENABLE_SANDBOX
@@ -499,7 +488,7 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitSharedFunctionInfo(
     // If bytecode flushing is disabled but baseline code flushing is enabled
     // then we have to visit the bytecode but not the baseline code.
     DCHECK(IsBaselineCodeFlushingEnabled(code_flush_mode_));
-    Tagged<Code> baseline_code = shared_info->baseline_code(kAcquireLoad);
+    Tagged<Code> baseline_code = TrustedCast<Code>(flushable_data);
     // Visit the bytecode hanging off baseline code.
     VisitProtectedPointer(
         baseline_code, baseline_code->RawProtectedPointerField(
@@ -514,37 +503,46 @@ size_t MarkingVisitorBase<ConcreteVisitor>::VisitSharedFunctionInfo(
 }
 
 template <typename ConcreteVisitor>
-bool MarkingVisitorBase<ConcreteVisitor>::HasBytecodeArrayForFlushing(
+Tagged<UnionOf<BytecodeArray, Code>>
+MarkingVisitorBase<ConcreteVisitor>::GetDataForFlushing(
     Tagged<SharedFunctionInfo> sfi) const {
-  if (HeapLayout::InReadOnlySpace(sfi)) return false;
-  if (IsFlushingDisabled(code_flush_mode_)) return false;
+  if (HeapLayout::InReadOnlySpace(sfi)) return {};
+  if (IsFlushingDisabled(code_flush_mode_)) return {};
 
   // TODO(rmcilroy): Enable bytecode flushing for resumable functions.
   if (IsResumableFunction(sfi->kind()) || !sfi->allows_lazy_compilation()) {
-    return false;
+    return {};
   }
 
   // Get a snapshot of the function data field if it is discardable. Note, this
   // is done this way since this function can be called by the concurrent
   // marker.
   Tagged<SharedFunctionInfo::DiscardableData> data;
-  if (!sfi->CanDiscardCompiled(&data)) return false;
+  if (!sfi->CanDiscardCompiled(&data)) return {};
 
-  if (Is<Code>(data)) {
-    Tagged<Code> baseline_code = TrustedCast<Code>(data);
+  if (Tagged<Code> baseline_code; TryCast<Code>(data, &baseline_code)) {
     DCHECK_EQ(baseline_code->kind(), CodeKind::BASELINE);
     // If baseline code flushing isn't enabled and we have baseline data on SFI
     // we cannot flush baseline / bytecode.
-    if (!IsBaselineCodeFlushingEnabled(code_flush_mode_)) return false;
-    data = baseline_code->bytecode_or_interpreter_data();
-  } else if (!IsByteCodeFlushingEnabled(code_flush_mode_)) {
+    if (!IsBaselineCodeFlushingEnabled(code_flush_mode_)) return {};
+    // TODO(leszeks): Support flushing of InterpreterData.
+    if (!IsBytecodeArray(baseline_code->bytecode_or_interpreter_data())) {
+      return {};
+    }
+    return baseline_code;
+  }
+
+  if (!IsByteCodeFlushingEnabled(code_flush_mode_)) {
     // If bytecode flushing isn't enabled and there is no baseline code there is
     // nothing to flush.
-    return false;
+    return {};
   }
 
   // TODO(leszeks): Support flushing of InterpreterData.
-  return IsBytecodeArray(data);
+  if (Tagged<BytecodeArray> bytecode; TryCast<BytecodeArray>(data, &bytecode)) {
+    return bytecode;
+  }
+  return {};
 }
 
 template <typename ConcreteVisitor>
@@ -614,7 +612,7 @@ bool MarkingVisitorBase<ConcreteVisitor>::ShouldFlushBaselineCode(
   if (code->kind() != CodeKind::BASELINE) return false;
 
   Tagged<SharedFunctionInfo> shared = Cast<SharedFunctionInfo>(maybe_shared);
-  return HasBytecodeArrayForFlushing(shared) && ShouldFlushCode(shared);
+  return !GetDataForFlushing(shared).is_null() && ShouldFlushCode(shared);
 }
 
 // ===========================================================================

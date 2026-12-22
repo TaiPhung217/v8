@@ -709,11 +709,8 @@ void SharedFunctionInfo::SetScopeInfo(Tagged<ScopeInfo> scope_info,
     name = Cast<UnionOf<Smi, String>>(name_or_scope_info);
   }
   DCHECK(IsString(name) || name == kNoSharedNameSentinel);
-  // ScopeInfo can get promoted to read-only space. Now that we reuse them after
-  // flushing bytecode, we'll actually reinstall read-only scopeinfos on
-  // SharedFunctionInfos if they required a context. The read-only scopeinfos
-  // should already be fully initialized though, and hence will already have the
-  // right FunctionName (and InferredName if relevant).
+  // Avoid redundant writes when reinstalling an already-initialized ScopeInfo
+  // (e.g. after flushing bytecode or for built-in read-only ScopeInfos).
   if (scope_info->FunctionName() != name) {
     scope_info->SetFunctionName(name);
   }
@@ -1199,19 +1196,25 @@ DEF_GETTER(SharedFunctionInfo, wasm_resume_data, Tagged<WasmResumeData>) {
 
 #endif  // V8_ENABLE_WEBASSEMBLY
 
-bool SharedFunctionInfo::HasBuiltinId() const {
+std::optional<Builtin> SharedFunctionInfo::TryGetBuiltinId() const {
   Tagged<Object> data = GetUntrustedData();
-  return IsSmi(data) && Builtins::IsBuiltinId(Smi::ToInt(data));
+  if (!IsSmi(data)) return std::nullopt;
+  int id = Smi::ToInt(data);
+  if (!Builtins::IsBuiltinId(id)) return std::nullopt;
+  return Builtins::FromInt(id);
+}
+
+bool SharedFunctionInfo::HasBuiltinId() const {
+  return TryGetBuiltinId().has_value();
 }
 
 Builtin SharedFunctionInfo::builtin_id() const {
-  DCHECK(HasBuiltinId());
-  int id = Smi::ToInt(GetUntrustedData());
+  std::optional<Builtin> id = TryGetBuiltinId();
   // The builtin id is read from the heap and so must be assumed to be
   // untrusted in the sandbox attacker model. As it is considered trusted by
   // e.g. `GetCode` (when fetching the code for this SFI), we validate it here.
-  SBXCHECK(Builtins::IsBuiltinId(id));
-  return Builtins::FromInt(id);
+  SBXCHECK(id.has_value());
+  return *id;
 }
 
 void SharedFunctionInfo::set_builtin_id(Builtin builtin) {

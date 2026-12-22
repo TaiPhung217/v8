@@ -436,10 +436,10 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
   // `function_literal_id_`) must already match. Never mutates `other` itself
   // (since `CloneSharedFunctionInfo` calls `CopyFrom` off-thread with live
   // main-thread `other`); when `this` has an inline `v8::Function::SetName`
-  // and `other` has a non-RO `ScopeInfo`, propagates the inline name onto
-  // `other`'s `ScopeInfo::FunctionName` and recomputes `this`'s
-  // `function_map_index`. Used when cloning SFIs or installing merged or
-  // background-compiled data onto an existing main-thread SharedFunctionInfo.
+  // and `other` has a `ScopeInfo`, propagates the inline name onto `other`'s
+  // `ScopeInfo::FunctionName` and recomputes `this`'s `function_map_index`.
+  // Used when cloning SFIs or installing merged or background-compiled data
+  // onto an existing main-thread SharedFunctionInfo.
   V8_EXPORT_PRIVATE void CopyFrom(Tagged<SharedFunctionInfo> other,
                                   IsolateForSandbox isolate);
 
@@ -686,6 +686,9 @@ V8_OBJECT class SharedFunctionInfo : public HeapObject {
 #endif  // V8_ENABLE_WEBASSEMBLY
 
   // builtin corresponds to the auto-generated Builtin enum.
+  // Reads untrusted_function_data in a single acquire load, so it is safe to
+  // call concurrently with SetTrustedData.
+  inline std::optional<Builtin> TryGetBuiltinId() const;
   inline bool HasBuiltinId() const;
   DECL_PRIMITIVE_ACCESSORS(builtin_id, Builtin)
 

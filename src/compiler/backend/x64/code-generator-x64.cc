@@ -1879,6 +1879,55 @@ bool IsFlagSettingCompare(ArchOpcode opcode) {
 }
 }  // namespace
 
+#if V8_ENABLE_WEBASSEMBLY
+void CodeGenerator::AssembleFramelessWasmFXCall(Instruction* instr,
+                                                Address wasm_code,
+                                                RelocInfo::Mode rmode,
+                                                Register return_pc_reg) {
+  DCHECK_EQ(0, frame_access_state()->sp_delta());
+  DCHECK(!instr->HasCallDescriptorFlag(CallDescriptor::kNeedsFrameState));
+#ifdef DEBUG
+  X64OperandConverter i(this, instr);
+  DCHECK_EQ(i.OutputRegister(), kReturnRegister0);
+  Builtin builtin = static_cast<Builtin>(wasm_code);
+  if (builtin == Builtin::kWasmFXResume) {
+    DCHECK_EQ(i.InputRegister(1),
+              WasmFXResumeDescriptor::GetRegisterParameter(0));
+    DCHECK_EQ(i.InputRegister(2),
+              WasmFXResumeDescriptor::GetRegisterParameter(1));
+    DCHECK_EQ(i.InputRegister(3),
+              WasmFXResumeDescriptor::GetRegisterParameter(2));
+    static_assert(WasmFXReturnDescriptor::GetRegisterParameter(0) ==
+                  kReturnRegister0);
+  } else {
+    DCHECK_EQ(builtin, Builtin::kWasmFXSuspend);
+    DCHECK_EQ(i.InputRegister(1),
+              WasmFXSuspendDescriptor::GetRegisterParameter(0));
+    DCHECK_EQ(i.InputRegister(2),
+              WasmFXSuspendDescriptor::GetRegisterParameter(1));
+    DCHECK_EQ(i.InputRegister(3),
+              WasmFXSuspendDescriptor::GetRegisterParameter(2));
+  }
+#endif
+
+  // Jump directly to the shared frameless WasmFX stub, passing return_label in
+  // return_pc_reg so the caller's WASM frame stays on top without pushing a
+  // WASM_STACK_EXIT frame or touching the RSB.
+  Label return_label;
+  __ leaq(return_pc_reg, MemOperand(&return_label, 0));
+  __ near_jmp(wasm_code, rmode);
+
+  __ bind(&return_label);
+  // Record safepoint, exception handler, and (for resume) effect handlers at
+  // return_label (before endbr64) so the recorded PC offset matches
+  // from->jmpbuf()->pc (and the return address pushed on WasmFXSuspend's trap
+  // path) exactly.
+  RecordCallPosition(instr);
+  __ endbr64();
+  frame_access_state()->ClearSPDelta();
+}
+#endif  // V8_ENABLE_WEBASSEMBLY
+
 // Assembles an instruction after register allocation, producing machine code.
 CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     Instruction* instr) {
@@ -1902,10 +1951,6 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
     MaybeEmitVZeroUpper(masm(), instructions());
   }
   switch (arch_opcode) {
-    case kX64TraceInstruction: {
-      __ emit_trace_instruction(i.InputImmediate(0));
-      break;
-    }
     case kArchCallCodeObject: {
       // We need to manually manage the sandboxing mode here and cannot let
       // CallBuiltin do that since we assume that the last instruction emitted
@@ -1958,6 +2003,20 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         Address wasm_code = static_cast<Address>(constant.ToInt64());
         if (DetermineStubCallMode() == StubCallMode::kCallWasmRuntimeStub) {
           if (RelocInfo::IsWasmStubCall(constant.rmode()) &&
+              static_cast<Builtin>(wasm_code) == Builtin::kWasmFXResume) {
+            AssembleFramelessWasmFXCall(
+                instr, wasm_code, constant.rmode(),
+                WasmFXResumeDescriptor::ReturnPCRegister());
+            break;
+          }
+          if (RelocInfo::IsWasmStubCall(constant.rmode()) &&
+              static_cast<Builtin>(wasm_code) == Builtin::kWasmFXSuspend) {
+            AssembleFramelessWasmFXCall(
+                instr, wasm_code, constant.rmode(),
+                WasmFXSuspendDescriptor::ResumePCRegister());
+            break;
+          }
+          if (RelocInfo::IsWasmStubCall(constant.rmode()) &&
               Builtins::BypassesReturnAddressPrediction(
                   static_cast<Builtin>(wasm_code))) {
             // Push the return address manually and jump, so that the
@@ -1979,7 +2038,8 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
 
         __ CallWasmCodePointer(
             i.InputRegister(0),
-            i.InputInt64(instr->WasmSignatureHashInputIndex()));
+            i.InputInt64(instr->WasmSignatureHashInputIndex()),
+            CallJumpMode::kCall, WasmSignatureMismatchLabel());
       }
       RecordCallPosition(instr);
       AssemblePlaceHolderForLazyDeopt(instr);
@@ -2003,7 +2063,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         __ CallWasmCodePointer(
             i.InputRegister(0),
             i.InputInt64(instr->WasmSignatureHashInputIndex()),
-            CallJumpMode::kTailCall);
+            CallJumpMode::kTailCall, WasmSignatureMismatchLabel());
       }
       unwinding_info_writer_.MarkBlockWillExit();
       frame_access_state()->ClearSPDelta();
@@ -8526,6 +8586,7 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
   Label* const table = AddJumpTable(cases);
   __ cmpl(input, Immediate(case_count));
   __ j(above_equal, GetLabel(i.InputRpo(1)));
+  // LINT.IfChange(TableSwitch)
   __ leaq(kScratchRegister, Operand(table));
 
   if (V8_UNLIKELY(Builtins::IsBuiltinId(masm_.builtin()))) {
@@ -8545,6 +8606,10 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
     // jmp [table + index*8]
     __ jmp(Operand(kScratchRegister, input, times_8, 0), /*notrack=*/true);
   }
+  // clang-format off
+  // LINT.ThenChange(
+  //   /src/sandbox/generated-code-validator-x64.cc:TryMatchJumpTable)
+  // clang-format on
 }
 
 void CodeGenerator::AssembleArchSelect(Instruction* instr,
@@ -8570,6 +8635,7 @@ void CodeGenerator::AssembleArchSelect(Instruction* instr,
         __ cfcmovl(cc, i.OutputRegister(), i.InputRegister(false_value_index),
                    i.InputRegister(last_input));
         if (condition == kUnorderedNotEqual) {
+          DCHECK_NE(i.OutputRegister(), i.InputRegister(last_input));
           __ cfcmovl(parity_even, i.OutputRegister(), i.OutputRegister(),
                      i.InputRegister(last_input));
         }
@@ -8602,8 +8668,8 @@ void CodeGenerator::AssembleArchSelect(Instruction* instr,
         __ cfcmovq(cc, i.OutputRegister(), i.InputRegister(false_value_index),
                    i.InputRegister(last_input));
         if (condition == kUnorderedNotEqual) {
-          __ cfcmovq(parity_even, i.OutputRegister(),
-                     i.InputRegister(false_value_index),
+          DCHECK_NE(i.OutputRegister(), i.InputRegister(last_input));
+          __ cfcmovq(parity_even, i.OutputRegister(), i.OutputRegister(),
                      i.InputRegister(last_input));
         }
       } else {
@@ -8618,8 +8684,7 @@ void CodeGenerator::AssembleArchSelect(Instruction* instr,
         __ cfcmovq(cc, i.OutputRegister(), i.InputRegister(false_value_index),
                    i.InputOperand(last_input));
         if (condition == kUnorderedNotEqual) {
-          __ cfcmovq(parity_even, i.OutputRegister(),
-                     i.InputRegister(false_value_index),
+          __ cfcmovq(parity_even, i.OutputRegister(), i.OutputRegister(),
                      i.InputOperand(last_input));
         }
       } else {
@@ -9024,7 +9089,6 @@ void CodeGenerator::FinishCode() {
   DCHECK_IMPLIES(masm()->emitted_ymm_instruction(),
                  instructions()->UsesSimd256Registers());
 #endif
-  masm()->PatchConstPool();
 }
 
 void CodeGenerator::PrepareForDeoptimizationExits(

@@ -421,7 +421,11 @@ DEFINE_STRING(icu_datetime_compat_lang, "*",
 DEFINE_BOOL(
     intl_date_time_pattern_generator_cache_eviction, true,
     "enable 9-entry cache eviction in DateTimePatternGeneratorCache")
+#ifdef V8_ENABLE_ICU4X_NORMALIZER
 DEFINE_BOOL(use_icu4x_normalizer, false, "use ICU4X normalizer")
+#else
+DEFINE_BOOL_READONLY(use_icu4x_normalizer, false, "use ICU4X normalizer")
+#endif  // V8_ENABLE_ICU4X_NORMALIZER
 #ifdef V8_ENABLE_ECMA402_ICU4X
 DEFINE_BOOL(ecma402_icu4x_plural_rules, false, "use ICU4X for Intl.PluralRules")
 #endif  // V8_ENABLE_ECMA402_ICU4X
@@ -772,6 +776,9 @@ DEFINE_STRING(maglev_filter, "*", "optimization filter for the maglev compiler")
 DEFINE_STRING(maglev_print_filter, "*",
               "filter for maglev's tracing/printing options")
 DEFINE_VERIFICATION_FLAG(maglev_assert, "insert extra assertion in maglev code")
+DEFINE_VERIFICATION_FLAG(verify_maglev_representation,
+                         "verify value representation in Maglev and Turbolev")
+DEFINE_WEAK_IMPLICATION(maglev_assert, verify_maglev_representation)
 DEFINE_DEBUG_BOOL(maglev_assert_stack_size, true,
                   "insert stack size checks before every IR node")
 DEFINE_VERIFICATION_FLAG(maglev_assert_types,
@@ -878,6 +885,9 @@ DEFINE_BOOL_READONLY(dict_property_const_tracking,
 DEFINE_BOOL_READONLY(dict_prototypes, V8_DICT_PROTOTYPES_BOOL,
                      "Keep prototypes in dictionary mode and track prototype "
                      "validity cell dependencies on dictionary properties")
+DEFINE_BOOL(dict_property_const_folding, false,
+            "Constant-fold kConst dictionary properties in optimizers")
+DEFINE_WEAK_IMPLICATION(future, dict_property_const_folding)
 
 DEFINE_BOOL(script_context_cells, true,
             "Use context cells in script contexts, ie, const tracking let and "
@@ -890,6 +900,11 @@ DEFINE_BOOL(function_context_cells, true,
 DEFINE_INT(function_context_cells_max_size, 2,
            "Max number of context slots allowed in a function context with "
            "context cells")
+
+DEFINE_BOOL(single_assignment_var_is_initializer, true,
+            "treat the only plain assignment to a 'var' without initializer "
+            "like an initializer if it is in the declaring function and not "
+            "in a loop")
 
 DEFINE_BOOL(empty_context_extension_dep, true,
             "Use compilation dependency to avoid dynamic checks for "
@@ -968,12 +983,6 @@ DEFINE_BOOL(efficiency_mode_disable_turbofan, false,
 DEFINE_INT(efficiency_mode_delay_turbofan_multiply, 3,
            "Delay tier-up to turbofan to a certain invocation count multipier "
            "while in efficiency mode.")
-
-// Flag to select wasm trace mark type
-DEFINE_STRING(
-    wasm_trace_native, nullptr,
-    "Select which native code sequence to use for wasm trace instruction: "
-    "default or cpuid")
 
 #ifdef V8_JITLESS
 #define V8_JITLESS_BOOL true
@@ -1420,29 +1429,33 @@ DEFINE_STRING(trace_turbo_file_prefix, "turbo",
 DEFINE_STRING(trace_turbo_cfg_file, nullptr,
               "trace turbo cfg graph (for C1 visualizer) to a given file name")
 DEFINE_BOOL(trace_turbo_types, true, "trace TurboFan's types")
-DEFINE_BOOL(trace_turbo_scheduler, false, "trace TurboFan's scheduler")
-DEFINE_BOOL(trace_turbo_reduction, false, "trace TurboFan's various reducers")
-DEFINE_BOOL(trace_turbo_bailouts, false, "trace TurboFan's various bailouts")
+DEFINE_DEVELOPER_FLAG(trace_turbo_scheduler, "trace TurboFan's scheduler")
+DEFINE_DEVELOPER_FLAG(trace_turbo_reduction,
+                      "trace TurboFan's various reducers")
+DEFINE_DEVELOPER_FLAG(trace_turbo_bailouts, "trace TurboFan's various bailouts")
 #ifdef V8_ENABLE_SLOW_TRACING
-#define DEFINE_SLOW_TRACING_BOOL DEFINE_BOOL
+#define DEFINE_SLOW_TRACING_DEVELOPER_FLAG(name, comment) \
+  DEFINE_DEVELOPER_FLAG(name, comment)
 #else
-#define DEFINE_SLOW_TRACING_BOOL DEFINE_BOOL_READONLY
+#define DEFINE_SLOW_TRACING_DEVELOPER_FLAG(name, comment) \
+  DEFINE_BOOL_READONLY(name, false, comment)
 #endif  // V8_ENABLE_SLOW_TRACING
-DEFINE_SLOW_TRACING_BOOL(trace_turbo_trimming, false,
-                         "trace TurboFan's graph trimmer")
-DEFINE_SLOW_TRACING_BOOL(trace_turbo_jt, false,
-                         "trace TurboFan's jump threading")
-DEFINE_SLOW_TRACING_BOOL(trace_turbo_ceq, false,
-                         "trace TurboFan's control equivalence")
-DEFINE_SLOW_TRACING_BOOL(trace_turbo_loop, false,
-                         "trace TurboFan's loop optimizations")
-DEFINE_SLOW_TRACING_BOOL(trace_turbo_alloc, false,
-                         "trace TurboFan's register allocator")
-DEFINE_SLOW_TRACING_BOOL(trace_all_uses, false, "trace all use positions")
-DEFINE_SLOW_TRACING_BOOL(trace_representation, false,
-                         "trace representation types")
-DEFINE_BOOL(
-    trace_turbo_stack_accesses, false,
+DEFINE_SLOW_TRACING_DEVELOPER_FLAG(trace_turbo_trimming,
+                                   "trace TurboFan's graph trimmer")
+DEFINE_SLOW_TRACING_DEVELOPER_FLAG(trace_turbo_jt,
+                                   "trace TurboFan's jump threading")
+DEFINE_SLOW_TRACING_DEVELOPER_FLAG(trace_turbo_ceq,
+                                   "trace TurboFan's control equivalence")
+DEFINE_SLOW_TRACING_DEVELOPER_FLAG(trace_turbo_loop,
+                                   "trace TurboFan's loop optimizations")
+DEFINE_SLOW_TRACING_DEVELOPER_FLAG(trace_turbo_alloc,
+                                   "trace TurboFan's register allocator")
+DEFINE_SLOW_TRACING_DEVELOPER_FLAG(trace_all_uses, "trace all use positions")
+DEFINE_SLOW_TRACING_DEVELOPER_FLAG(trace_representation,
+                                   "trace representation types")
+#undef DEFINE_SLOW_TRACING_DEVELOPER_FLAG
+DEFINE_DEVELOPER_FLAG(
+    trace_turbo_stack_accesses,
     "trace stack load/store counters for optimized code in run-time (x64 only)")
 
 // When fuzzing and concurrent compilation is enabled, disable Turbofan/Maglev
@@ -1646,8 +1659,8 @@ DEFINE_IMPLICATION(experimental_turbo_instruction_scheduling,
                    turbo_instruction_scheduling)
 DEFINE_BOOL(turbo_stress_instruction_scheduling, false,
             "randomly schedule instructions to stress dependency tracking")
-DEFINE_BOOL(trace_turbo_instruction_scheduling, false,
-            "trace TurboShaft's instruction scheduler")
+DEFINE_DEVELOPER_FLAG(trace_turbo_instruction_scheduling,
+                      "trace TurboShaft's instruction scheduler")
 DEFINE_IMPLICATION(turbo_stress_instruction_scheduling,
                    experimental_turbo_instruction_scheduling)
 DEFINE_BOOL(turbo_store_elimination, true,
@@ -1771,7 +1784,7 @@ DEFINE_BOOL_READONLY(wasm_deinterleave_loads, false,
                      "enable deinterleaving loads for Webassembly SIMD")
 #endif  // V8_TARGET_ARCH_ARM64
 
-DEFINE_BOOL(turbolev, false,
+DEFINE_BOOL(turbolev, true,
             "use Turbolev (≈ Maglev + Turboshaft combined) as the 4th tier "
             "compiler instead of Turbofan")
 // ArrayDestructure bytecode is only supported in Turbolev, not Turbofan.
@@ -1781,6 +1794,7 @@ DEFINE_NEG_IMPLICATION(turbofan && !turbolev, array_destructure_bytecode)
 DEFINE_BOOL(turbolev_regexp_quick_check, false,
             "reject regexp mismatches with an inline quick check in front of "
             "calls to the fast regexp builtins")
+DEFINE_WEAK_IMPLICATION(future, turbolev_regexp_quick_check)
 
 DEFINE_DEVELOPER_FLAG(print_turbolev_frontend,
                       "print Turbolev frontend (Maglev graphs)")
@@ -1794,7 +1808,6 @@ DEFINE_EXPERIMENTAL_FEATURE(
     turbolev_future,
     "enable Turbolev features that we want to ship in the not-too-far future")
 DEFINE_IMPLICATION(turbolev_future, turbolev)
-DEFINE_WEAK_IMPLICATION(turbolev_future, turbolev_regexp_quick_check)
 DEFINE_NEG_IMPLICATION(turbofan && !turbolev, forin_enumerator_holder)
 
 #if TAGGED_SIZE_8_BYTES
@@ -2373,9 +2386,9 @@ DEFINE_BOOL(wasm_jitless_if_available_for_testing, false,
             "the 'v8_enable_drumbrake' flag is set.")
 DEFINE_IMPLICATION(wasm_jitless_if_available_for_testing, wasm_jitless)
 
-DEFINE_BOOL_READONLY(drumbrake_exnref, false,
-                     "enable new exception-handling support in the Wasm "
-                     "interpreter")
+DEFINE_EXPERIMENTAL_FEATURE(
+    drumbrake_exnref,
+    "enable new exception-handling support in the Wasm interpreter")
 
 // Disabled: pinned read-only so the compact bytecode encoding can never be
 // enabled, even via --drumbrake-compact-bytecode on the command line.
@@ -2442,6 +2455,11 @@ DEFINE_BOOL(wasm_jitless_if_available_for_testing, false, "")
 DEFINE_NEG_IMPLICATION(wasm_jitless_if_available_for_testing, turbolev)
 DEFINE_BOOL_READONLY(drumbrake_exnref, false, "")
 #endif  // V8_ENABLE_DRUMBRAKE
+
+// Disallow Wasm code generation in jitless mode unless DrumBrake
+// (--wasm-jitless) is enabled. Must come after all implications setting
+// `wasm_jitless`.
+DEFINE_IMPLICATION(jitless && !wasm_jitless, disallow_wasm_codegen)
 
 DEFINE_BOOL(wasm_allow_mixed_eh_for_testing, false,
             "Allow legacy exception handling instructions to be used with new "
@@ -2852,6 +2870,7 @@ DEFINE_BOOL(
     "Share memory on Isolate teardown using other Isolate's task runners")
 DEFINE_BOOL(memory_pool_release_on_malloc_failures, false,
             "discard the memory pool on malloc retries")
+DEFINE_NEG_NEG_IMPLICATION(memory_pool, memory_pool_release_on_malloc_failures)
 DEFINE_SIZE_T(memory_pool_timeout, 8, "Release pooled pages after X seconds.")
 DEFINE_BOOL(large_page_pool, true, "Add large pages to the page pool")
 DEFINE_SIZE_T(max_large_page_pool_size, 32,
@@ -2933,6 +2952,8 @@ DEFINE_BOOL(trap_on_abort, false, "trap instead of calling abort for debugging")
 DEFINE_BOOL(slow_debug_code, V8_ENABLE_SLOW_DEBUG_CODE_BY_DEFAULT_BOOL,
             "generate slow extra code (assertions) for debugging")
 DEFINE_NEG_NEG_IMPLICATION(debug_code, slow_debug_code)
+// Avoid zapping top bits of Smis, which breaks zero-segment crash filtering.
+DEFINE_NEG_IMPLICATION(hole_fuzzing, slow_debug_code)
 #else
 DEFINE_BOOL_READONLY(debug_code, false, "")
 DEFINE_BOOL_READONLY(trap_on_abort, true, "")
@@ -3078,6 +3099,8 @@ DEFINE_BOOL(experimental_stack_trace_frames, false,
             "enable experimental frames (API/Builtins) and stack trace layout")
 DEFINE_BOOL(disallow_code_generation_from_strings, false,
             "disallow eval and friends")
+DEFINE_BOOL(disallow_wasm_codegen, false,
+            "disallow WebAssembly code generation")
 DEFINE_BOOL(expose_async_hooks, false, "expose async_hooks object")
 DEFINE_STRING(expose_cputracemark_as, nullptr,
               "expose cputracemark extension under the specified name")
@@ -3449,6 +3472,19 @@ DEFINE_BOOL(experimental_flush_embedded_blob_icache, true,
 DEFINE_BOOL(short_builtin_calls, V8_SHORT_BUILTIN_CALLS_BOOL,
             "Put embedded builtins code into the code range for shorter "
             "builtin calls/jumps if system has >=4GB memory")
+DEFINE_BOOL(random_reshuffle_builtins, false,
+            "Randomly reshuffle remapped embedded builtins in the code range")
+DEFINE_UINT(random_reshuffle_builtins_seed, 0,
+            "Seed for randomly reshuffling remapped embedded builtins "
+            "(0, the default, falls back to --random-seed if non-zero, "
+            "otherwise uses system random)")
+#ifdef V8_ENABLE_BUILTINS_RESHUFFLING
+DEFINE_NEG_NEG_IMPLICATION(short_builtin_calls, random_reshuffle_builtins)
+DEFINE_NEG_NEG_IMPLICATION(text_is_readable, random_reshuffle_builtins)
+#else
+DEFINE_GENERIC_IMPLICATION(v8_flags.random_reshuffle_builtins,
+                           v8_flags.random_reshuffle_builtins.Overwrite(false))
+#endif  // V8_ENABLE_BUILTINS_RESHUFFLING
 DEFINE_DEVELOPER_FLAG(trace_code_range_allocation,
                       "Trace code range allocation process.")
 
@@ -3674,8 +3710,8 @@ DEFINE_BOOL(
     "Enable hole fuzzing mode (Linux only; implies --fuzzing), for finding "
     "memory corruption primitives with a leaked hole (see %LeakHole), where "
     "the engine is already in a weird state. DCHECK failures are ignored; "
-    "CHECK failures, traps, and accesses to unmapped hole payloads become "
-    "non-zero exits instead of crashes.")
+    "CHECK failures, traps, accesses to unmapped hole payloads, and "
+    "zero-segment accesses become non-zero exits instead of crashes.")
 DEFINE_IMPLICATION(hole_fuzzing, unmap_holes)
 
 //
@@ -3813,6 +3849,11 @@ DEFINE_BOOL(cet_compatible, true, "Generate Intel CET compatible code")
 DEFINE_BOOL_READONLY(cet_compatible, false,
                      "Generate Intel CET compatible code")
 #endif  // V8_ENABLE_CET_SHADOW_STACK
+DEFINE_BOOL(force_cet_shadow_stack, false,
+            "fail if Intel CET shadow stack support is not available")
+#ifdef V8_ENABLE_CET_SHADOW_STACK
+DEFINE_IMPLICATION(force_cet_shadow_stack, cet_compatible)
+#endif  // V8_ENABLE_CET_SHADOW_STACK
 
 // mksnapshot.cc
 DEFINE_STRING(embedded_src, nullptr,
@@ -3847,15 +3888,6 @@ DEFINE_STRING(turbo_log_builtins_count_input, nullptr,
 DEFINE_BOOL(text_is_readable, true,
             "Whether the .text section of binary can be read")
 DEFINE_NEG_NEG_IMPLICATION(text_is_readable, partial_constant_pool)
-
-#ifdef V8_ENABLE_BLACK_ALLOCATED_PAGES
-#define V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL true
-#else
-#define V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL false
-#endif
-DEFINE_BOOL_READONLY(
-    black_allocated_pages, V8_ENABLE_BLACK_ALLOCATED_PAGES_BOOL,
-    "allocate non-young objects during incremental marking on separate pages")
 
 DEFINE_BOOL(
     handle_weak_ref_weakly_in_minor_gc, true,
@@ -4354,6 +4386,7 @@ DISALLOW_UNSAFE_FLAG(abort_on_bad_builtin_profile_data)
 DISALLOW_UNSAFE_FLAG(abort_on_uncaught_exception)
 DISALLOW_UNSAFE_FLAG(abort_on_far_code_range)
 DISALLOW_UNSAFE_FLAG(force_memory_protection_keys)
+DISALLOW_UNSAFE_FLAG(force_cet_shadow_stack)
 DISALLOW_UNSAFE_FLAG(expose_trigger_failure)
 DISALLOW_UNSAFE_FLAG(redirect_code_traces)
 #if V8_ENABLE_WEBASSEMBLY

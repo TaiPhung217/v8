@@ -74,7 +74,6 @@ bool IsParallelMovePresent(int instr_index, Instruction::GapPosition gap_pos,
   return found_match;
 }
 
-
 class RegisterAllocatorTest : public InstructionSequenceTest {
  public:
   void Allocate() {
@@ -770,6 +769,51 @@ TEST_F(RegisterAllocatorTest, ValidMultipleDeferredBlockSpills) {
             GetParallelMoveCount(start_of_b6, Instruction::START, sequence()));
 }
 
+TEST_F(RegisterAllocatorTest, SpillPlacerMultipleBatches) {
+  // Exceed SpillPlacer's 64-range batch size across independent diamonds, with
+  // untouched blocks before first_block_ and after last_block_ of the first
+  // batch to exercise ClearData() and its SLOW_DCHECK.
+  constexpr int kNumRanges = 66;
+  int after_def_indices[kNumRanges];
+  int call_indices[kNumRanges];
+
+  StartBlock();  // Untouched leading block before first_block_.
+  EmitNop();
+  EndBlock();
+
+  for (int i = 0; i < kNumRanges; ++i) {
+    StartBlock();
+    VReg var = EmitOI(Reg(0));
+    after_def_indices[i] = static_cast<int>(sequence()->instructions().size());
+    EndBlock(Branch(Reg(var), 1, 2));
+
+    StartBlock();
+    EndBlock(Jump(2));
+
+    StartBlock(true);
+    call_indices[i] = static_cast<int>(sequence()->instructions().size());
+    EmitCall(Slot(-1), Slot(var));
+    EndBlock();
+
+    StartBlock();
+    EmitI(Reg(var, 0));
+    EndBlock();
+  }
+
+  StartBlock();
+  Return(EmitOI(Reg(0)));
+  EndBlock();
+
+  Allocate();
+
+  for (int i : {0, 64, kNumRanges - 1}) {
+    EXPECT_EQ(0, GetParallelMoveCount(after_def_indices[i], Instruction::START,
+                                      sequence()));
+    EXPECT_TRUE(IsParallelMovePresent(call_indices[i], Instruction::START,
+                                      sequence(), Reg(0), Slot()));
+  }
+}
+
 namespace {
 
 enum class ParameterType { kFixedSlot, kSlot, kRegister, kFixedRegister };
@@ -966,6 +1010,34 @@ TEST_F(RegisterAllocatorTest, DeferredFixedConflictSplitsAtPrevGap) {
   Allocate();
 }
 
+TEST_F(RegisterAllocatorTest, DeferredFixedConflictRetiresInactiveRange) {
+  const int ret_reg = kReturnRegister0.code();
+
+  StartBlock();  // B0 (non-deferred) -> {B1, B3}
+  VReg v = EmitOI(Reg(ret_reg));
+  EndBlock(Branch(Imm(), 1, 3));
+
+  StartBlock();  // B1 (non-deferred) -> {B2, B4}: `v` is not live here.
+  EndBlock(Branch(Imm(), 1, 3));
+
+  StartBlock(true);  // B2 (deferred): first of two consecutive deferred blocks.
+  EmitNop();
+  EndBlock(Last());
+
+  StartBlock(true);  // B3 (deferred handler): blocks `ret_reg` from Gap::START.
+  current_block()->MarkHandler();
+  VReg ex = EmitOI(Reg(ret_reg));
+  EmitI(Reg(ex), Reg(v));
+  Return(Imm());
+  EndBlock(Last());
+
+  StartBlock();  // B4 (non-deferred)
+  Return(Imm());
+  EndBlock(Last());
+
+  Allocate();
+}
+
 TEST_F(RegisterAllocatorTest,
        OversubscribedUsedAtEndBlockedAtInstructionStart) {
   SetNumRegs(2, 1);
@@ -1004,6 +1076,34 @@ TEST_F(RegisterAllocatorTest,
   // override the r1 hint and spill v_spill in r0 instead of oversubscribing.
   EmitOI(Reg(1), UniqueReg(v_curr), DeoptArg(v_spill));
   Return(Imm());
+  EndBlock(Last());
+
+  Allocate();
+}
+
+TEST_F(RegisterAllocatorTest, EvictInactiveRangeWithRegisterUseInCurrentHole) {
+  SetNumRegs(1, 1);
+
+  StartBlock();  // B0 -> {B1, B3}: keep `a` and `b` spilled at B0 end.
+  VReg b = Parameter(Slot(-1));
+  VReg a = Parameter(Slot(-2));
+  EndBlock(Branch(Imm(), 1, 3));
+
+  StartBlock();  // B1 -> {B2, B4}: reload `b` into Reg(0) for B1/B3/B4.
+  EndBlock(Branch(Reg(b), 1, 3));
+
+  StartBlock();  // B2: `b` has a hole; `a` steals Reg(0) with a hole over B3.
+  VReg d = Define(Reg());
+  EmitI(Reg(a));
+  Return(Slot(d));
+  EndBlock(Last());
+
+  StartBlock();  // B3 (pred B0, `b` spilled): register use inside `a`'s hole.
+  Return(Reg(b));
+  EndBlock(Last());
+
+  StartBlock();  // B4 (pred B1): `a` and `b` intersect at B4_start.
+  EmitI(Slot(a), Slot(b));
   EndBlock(Last());
 
   Allocate();

@@ -4,6 +4,7 @@
 
 #include "src/compiler/js-native-context-specialization.h"
 
+#include <iterator>
 #include <optional>
 
 #include "src/api/api.h"
@@ -302,7 +303,7 @@ Reduction JSNativeContextSpecialization::ReduceJSAsyncFunctionReject(
   Node* parameters[] = {promise};
   frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kAsyncFunctionLazyDeoptContinuation, context,
-      parameters, arraysize(parameters), frame_state,
+      parameters, std::size(parameters), frame_state,
       ContinuationFrameStateMode::LAZY);
 
   // Disable the additional debug event for the rejection since a
@@ -338,7 +339,7 @@ Reduction JSNativeContextSpecialization::ReduceJSAsyncFunctionResolve(
   Node* parameters[] = {promise};
   frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kAsyncFunctionLazyDeoptContinuation, context,
-      parameters, arraysize(parameters), frame_state,
+      parameters, std::size(parameters), frame_state,
       ContinuationFrameStateMode::LAZY);
 
   effect = graph()->NewNode(javascript()->ResolvePromise(), promise, value,
@@ -939,7 +940,7 @@ Reduction JSNativeContextSpecialization::ReduceJSPromiseResolve(Node* node) {
   Node* parameters[] = {promise};
   frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kAsyncFunctionLazyDeoptContinuation, context,
-      parameters, arraysize(parameters), frame_state,
+      parameters, std::size(parameters), frame_state,
       ContinuationFrameStateMode::LAZY);
 
   effect = graph()->NewNode(javascript()->ResolvePromise(), promise, value,
@@ -1979,7 +1980,7 @@ Reduction JSNativeContextSpecialization::ReduceJSGetIterator(Node* node) {
   Node* lazy_deopt_parameters[] = {receiver, call_slot, call_feedback};
   Node* lazy_deopt_frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kGetIteratorWithFeedbackLazyDeoptContinuation,
-      context, lazy_deopt_parameters, arraysize(lazy_deopt_parameters),
+      context, lazy_deopt_parameters, std::size(lazy_deopt_parameters),
       frame_state, ContinuationFrameStateMode::LAZY);
   Node* load_property =
       graph()->NewNode(load_op, receiver, n.feedback_vector(), context,
@@ -2034,7 +2035,7 @@ Reduction JSNativeContextSpecialization::ReduceJSGetIterator(Node* node) {
   Node* parameters[] = {receiver, load_property, call_slot, call_feedback};
   Node* eager_deopt_frame_state = CreateStubBuiltinContinuationFrameState(
       jsgraph(), Builtin::kCallIteratorWithFeedback, context, parameters,
-      arraysize(parameters), frame_state, ContinuationFrameStateMode::EAGER);
+      std::size(parameters), frame_state, ContinuationFrameStateMode::EAGER);
   Node* deopt_checkpoint = graph()->NewNode(
       common()->Checkpoint(), eager_deopt_frame_state, effect, control);
   effect = deopt_checkpoint;
@@ -2879,12 +2880,13 @@ Node* JSNativeContextSpecialization::InlinePropertyGetterCall(
     }
     value = InlineApiCall(receiver, frame_state, nullptr, effect, control,
                           constant.AsFunctionTemplateInfo(), FeedbackSource());
+    if (value == nullptr) return nullptr;
   }
   // Remember to rewire the IfException edge if this is inside a try-block.
   if (if_exceptions != nullptr) {
     // Create the appropriate IfException/IfSuccess projections.
     Node* const if_exception =
-        graph()->NewNode(common()->IfException(), *control, *effect);
+        graph()->NewNode(common()->IfException(), *effect, *control);
     Node* const if_success = graph()->NewNode(common()->IfSuccess(), *control);
     if_exceptions->push_back(if_exception);
     *control = if_success;
@@ -2892,7 +2894,7 @@ Node* JSNativeContextSpecialization::InlinePropertyGetterCall(
   return value;
 }
 
-void JSNativeContextSpecialization::InlinePropertySetterCall(
+bool JSNativeContextSpecialization::InlinePropertySetterCall(
     Node* receiver, Node* value, Node* context, Node* frame_state,
     Node** effect, Node** control, ZoneVector<Node*>* if_exceptions,
     PropertyAccessInfo const& access_info) {
@@ -2908,18 +2910,22 @@ void JSNativeContextSpecialization::InlinePropertySetterCall(
         target, receiver, value, feedback, context, frame_state, *effect,
         *control);
   } else {
-    InlineApiCall(receiver, frame_state, value, effect, control,
-                  constant.AsFunctionTemplateInfo(), FeedbackSource());
+    if (InlineApiCall(receiver, frame_state, value, effect, control,
+                      constant.AsFunctionTemplateInfo(),
+                      FeedbackSource()) == nullptr) {
+      return false;
+    }
   }
   // Remember to rewire the IfException edge if this is inside a try-block.
   if (if_exceptions != nullptr) {
     // Create the appropriate IfException/IfSuccess projections.
     Node* const if_exception =
-        graph()->NewNode(common()->IfException(), *control, *effect);
+        graph()->NewNode(common()->IfException(), *effect, *control);
     Node* const if_success = graph()->NewNode(common()->IfSuccess(), *control);
     if_exceptions->push_back(if_exception);
     *control = if_success;
   }
+  return true;
 }
 
 namespace {
@@ -2938,24 +2944,12 @@ CallDescriptor* PushRegularApiCallInputs(
                               ? Builtin::kCallApiCallbackOptimizedNoProfiling
                               : Builtin::kCallApiCallbackOptimized);
 
-  const ZoneVector<CFunctionInfoWithDetails> overloads =
-      function_template_info.c_functions_with_signatures(broker);
-  const uint32_t overloads_count = static_cast<uint32_t>(overloads.size());
-  ZoneVector<Address> c_functions(overloads_count, jsgraph->zone());
-  ZoneVector<const CFunctionInfo*> c_signatures(overloads_count,
-                                                jsgraph->zone());
-  for (uint32_t i = 0; i < overloads_count; ++i) {
-    c_functions[i] = overloads[i].address;
-    c_signatures[i] = overloads[i].signature;
-  }
-
   Node* func_templ =
       jsgraph->HeapConstantNoHole(function_template_info.object());
   ApiFunction function(function_template_info.callback(broker));
   Node* function_reference = jsgraph->graph()->NewNode(
       jsgraph->common()->ExternalConstant(ExternalReference::Create(
-          jsgraph->isolate(), &function, ExternalReference::DIRECT_API_CALL,
-          c_functions.data(), c_signatures.data(), overloads_count)));
+          &function, ExternalReference::DIRECT_API_CALL)));
   Node* code = jsgraph->HeapConstantNoHole(call_api_callback.code());
 
   // Add CallApiCallbackStub's register argument as well.
@@ -3007,8 +3001,9 @@ Node* JSNativeContextSpecialization::InlineApiCall(
       broker(), function_template_info, argc);
 
   if (c_function.address) {
-    const int input_count = 14;
-    Node* inputs[input_count];
+    DCHECK_EQ(static_cast<int>(c_function.signature->ArgumentCount()),
+              argc + 1);
+    Node* inputs[7];
 
     int cursor = 0;
     inputs[cursor++] = receiver;
@@ -3017,18 +3012,15 @@ Node* JSNativeContextSpecialization::InlineApiCall(
     }
     inputs[cursor++] =
         jsgraph()->ConstantNoHole(maybe_callback_data.value(), broker());
-
-    auto call_descriptor = PushRegularApiCallInputs(
-        jsgraph(), broker(), receiver, frame_state, value, effect, control,
-        function_template_info, inputs, cursor);
-
-    // The input_count is constant, but getters have less parameters than
-    // setters.
-    DCHECK_LE(cursor, input_count);
+    inputs[cursor++] = jsgraph()->HeapConstantNoHole(
+        broker()->target_native_context().object());
+    inputs[cursor++] = frame_state;
+    DCHECK_EQ(cursor, FastApiCallNode::ArityForArgc(argc + 1));
+    inputs[cursor++] = *effect;
+    inputs[cursor++] = *control;
 
     return *effect = *control = graph()->NewNode(
-               simplified()->FastApiCall(c_function, feedback, call_descriptor),
-               cursor, inputs);
+               simplified()->FastApiCall(c_function, feedback), cursor, inputs);
   }
 
   Node* inputs[11];
@@ -3190,8 +3182,11 @@ JSNativeContextSpecialization::BuildPropertyStore(
 
   // Generate the actual property access.
   if (access_info.IsFastAccessorConstant()) {
-    InlinePropertySetterCall(receiver, value, context, frame_state, &effect,
-                             &control, if_exceptions, access_info);
+    if (!InlinePropertySetterCall(receiver, value, context, frame_state,
+                                  &effect, &control, if_exceptions,
+                                  access_info)) {
+      return {};
+    }
   } else {
     DCHECK(access_info.IsDataField() || access_info.IsFastDataConstant());
     DCHECK(access_mode == AccessMode::kStore ||
@@ -3205,8 +3200,7 @@ JSNativeContextSpecialization::BuildPropertyStore(
     Node* storage = receiver;
     if (!field_index.is_inobject()) {
       storage = effect = graph()->NewNode(
-          simplified()->LoadField(
-              AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer()),
+          simplified()->LoadField(AccessBuilder::ForJSObjectPropertiesOrHash()),
           storage, effect, control);
     }
     // AccessMode::kStoreInLiteral (from DefineNamedOwnPropertyInLiteral and
@@ -3485,7 +3479,7 @@ JSNativeContextSpecialization::BuildPrototypeProxyElementAccess(
     Node* lazy_deopt_parameters[] = {proxy_target, index};
     Node* call_frame_state = CreateStubBuiltinContinuationFrameState(
         jsgraph(), Builtin::kProxyGetPropertyTrapResultLazyDeoptContinuation,
-        context, lazy_deopt_parameters, arraysize(lazy_deopt_parameters),
+        context, lazy_deopt_parameters, std::size(lazy_deopt_parameters),
         frame_state, ContinuationFrameStateMode::LAZY);
     value = effect = control = graph()->NewNode(
         jsgraph()->javascript()->Call(JSCallNode::ArityForArgc(3),
@@ -3504,7 +3498,7 @@ JSNativeContextSpecialization::BuildPrototypeProxyElementAccess(
                                      language_mode_smi};
     Node* call_frame_state = CreateStubBuiltinContinuationFrameState(
         jsgraph(), Builtin::kProxySetPropertyTrapResultLazyDeoptContinuation,
-        context, lazy_deopt_parameters, arraysize(lazy_deopt_parameters),
+        context, lazy_deopt_parameters, std::size(lazy_deopt_parameters),
         frame_state, ContinuationFrameStateMode::LAZY);
     call = effect = control = graph()->NewNode(
         jsgraph()->javascript()->Call(JSCallNode::ArityForArgc(4),

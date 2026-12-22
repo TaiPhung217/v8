@@ -419,10 +419,15 @@ void Isolate::SetEmbeddedBlob(const uint8_t* code, uint32_t code_size,
 
 void Isolate::ClearEmbeddedBlob() {
   CHECK(enable_embedded_blob_refcounting_);
-  CHECK_EQ(embedded_blob_code_, CurrentEmbeddedBlobCode());
-  CHECK_EQ(embedded_blob_code_, StickyEmbeddedBlobCode());
-  CHECK_EQ(embedded_blob_data_, CurrentEmbeddedBlobData());
-  CHECK_EQ(embedded_blob_data_, StickyEmbeddedBlobData());
+  if (!is_short_builtin_calls_enabled()) {
+    // When short builtin calls are enabled,
+    // MaybeRemapEmbeddedBuiltinsIntoCodeRange may point per-Isolate
+    // embedded_blob_{code,data}_ at CodeRange's copy.
+    CHECK_EQ(embedded_blob_code_, StickyEmbeddedBlobCode());
+    CHECK_EQ(embedded_blob_data_, StickyEmbeddedBlobData());
+  }
+  CHECK_EQ(CurrentEmbeddedBlobCode(), StickyEmbeddedBlobCode());
+  CHECK_EQ(CurrentEmbeddedBlobData(), StickyEmbeddedBlobData());
 
   embedded_blob_code_ = nullptr;
   embedded_blob_code_size_ = 0;
@@ -1043,8 +1048,8 @@ class CallSiteBuilder {
       skipped_prev_frame_ = true;
       return;
     }
+    UpdateStrictFramePoisoning(function);
     int flags = CallSiteInfo::kIsAsync;
-    if (IsStrictFrame(function)) flags |= CallSiteInfo::kIsStrict;
 
     DirectHandle<JSAny> receiver(generator_object->receiver(), isolate_);
     DirectHandle<BytecodeArray> code(
@@ -1060,6 +1065,11 @@ class CallSiteBuilder {
       skipped_prev_frame_ = true;
       return;
     }
+    // Intentionally omit UpdateStrictFramePoisoning(combinator): Promise
+    // combinator frames (e.g. Promise.all) are synthetic async stack trace
+    // frames that must remain accessible via CallSite.getFunction() despite
+    // being strict native builtins, while still inheriting
+    // `encountered_strict_function_` in AppendFrame.
     int flags =
         CallSiteInfo::kIsAsync | CallSiteInfo::kIsSourcePositionComputed;
 
@@ -1086,7 +1096,7 @@ class CallSiteBuilder {
 
     int flags = 0;
     DirectHandle<JSFunction> function = summary.function();
-    if (IsStrictFrame(function)) flags |= CallSiteInfo::kIsStrict;
+    UpdateStrictFramePoisoning(function);
     if (summary.is_constructor()) flags |= CallSiteInfo::kIsConstructor;
 
     AppendFrame(Cast<UnionOf<JSAny, Hole>>(summary.receiver()), function,
@@ -1134,6 +1144,10 @@ class CallSiteBuilder {
     DirectHandle<Smi> function(Smi::FromInt(static_cast<int>(builtin)),
                                isolate_);
     int flags = CallSiteInfo::kIsBuiltin;
+    // Builtin frames represent Wasm-inlined native JS builtins (which are
+    // strict), so poison them and all frames below them to match uninlined
+    // builtin calls.
+    encountered_strict_function_ = true;
     AppendFrame(Cast<UnionOf<JSAny, Hole>>(summary.receiver()), function, code,
                 summary.code_offset(), flags);
   }
@@ -1147,25 +1161,43 @@ class CallSiteBuilder {
   }
 
  private:
-  // Poison stack frames below the first strict mode frame.
-  // The stack trace API should not expose receivers and function
-  // objects on frames deeper than the top-most one with a strict mode
-  // function.
-  bool IsStrictFrame(DirectHandle<JSFunction> function) {
+  // Poison stack frames at and below the first strict mode or API frame.
+  // The stack trace API should not expose receivers and function objects on
+  // frames deeper than the top-most one with a strict mode or API function.
+  // API functions are treated like strict native builtins here even though
+  // their SharedFunctionInfo keeps sloppy language mode so CallFunction still
+  // boxes primitive/undefined receivers before entering CallFunctionTemplate.
+  void UpdateStrictFramePoisoning(DirectHandle<JSFunction> function) {
     if (!encountered_strict_function_) {
       encountered_strict_function_ =
           is_strict(function->shared()->language_mode()) ||
           function->shared()->IsApiFunction();
     }
-    return encountered_strict_function_;
   }
 
   // Determines whether the given stack frame should be displayed in a stack
   // trace.
+  // TODO(ishell): Consider poisoning hidden API frames under
+  // --no-experimental-stack-trace-frames if necessary.
   bool IsVisibleInStackTrace(DirectHandle<JSFunction> function) {
+    PoisonIfOpaque(function);
     return ShouldIncludeFrame(function) && IsNotHidden(function) &&
            function->native_context()->HasSameSecurityTokenAs(
                isolate_->raw_native_context());
+  }
+
+  // Opaque scripts run in the embedder's native context, so security token
+  // checks do not hide their frames. Like strict mode frames, poison them and
+  // all deeper frames, even if the opaque frame itself is skipped (e.g. by
+  // Error.captureStackTrace), matching how legacy caller/arguments stop at
+  // opaque frames.
+  void PoisonIfOpaque(DirectHandle<JSFunction> function) {
+    if (encountered_strict_function_) return;
+    Tagged<Object> script = function->shared()->script();
+    if (IsScript(script) &&
+        Cast<Script>(script)->IsOpaqueAndNotSharedCrossOrigin()) {
+      encountered_strict_function_ = true;
+    }
   }
 
   // This mechanism excludes a number of uninteresting frames from the stack
@@ -1221,7 +1253,7 @@ class CallSiteBuilder {
       return true;
     }
     int flags = deferred_flag;
-    if (IsStrictFrame(function)) flags |= CallSiteInfo::kIsStrict;
+    UpdateStrictFramePoisoning(function);
 
     Tagged<Code> code = frame->LookupCode();
     int pc_offset = static_cast<int>(frame->pc() - code->instruction_start());
@@ -1235,6 +1267,7 @@ class CallSiteBuilder {
                    DirectHandle<UnionOf<Smi, JSFunction>> function,
                    DirectHandle<Union<Code, BytecodeArray, Undefined>> code_obj,
                    int offset, int flags) {
+    if (encountered_strict_function_) flags |= CallSiteInfo::kIsStrict;
 #ifdef V8_ENABLE_TDZ_HOLE
     DCHECK(!IsTheHole(*receiver_or_instance));
 #endif
@@ -1282,6 +1315,11 @@ class CallSiteBuilder {
   const Handle<Object> caller_;
   bool skip_next_frame_;
   bool skipped_prev_frame_ = false;
+  // Set once a frame was visited whose function and receiver (and those of all
+  // deeper frames) must not be exposed via CallSite.getFunction()/getThis():
+  // a strict mode or API function, or a function from an opaque script.
+  // TODO(ishell): rename to poison_deeper_frames_ since it's no longer
+  // strict-mode specific.
   bool encountered_strict_function_ = false;
   Handle<FixedArray> elements_;
 };
@@ -1572,7 +1610,9 @@ void CaptureAsyncStackTrace(Isolate* isolate, CallSiteBuilder* builder) {
 template <typename Visitor>
 void VisitStack(Isolate* isolate, Visitor* visitor,
                 StackTrace::StackTraceOptions options = StackTrace::kDetailed,
-                AllowAllocation allow_allocation = AllowAllocation{true}) {
+                AllowAllocation allow_allocation = AllowAllocation{true},
+                CommonFrame::CheckConstructCall check_construct_call =
+                    CommonFrame::CheckConstructCall{false}) {
   DisallowJavascriptExecution no_js(isolate);
   for (StackFrameIterator it(isolate); !it.done(); it.Advance()) {
     StackFrame* frame = it.frame();
@@ -1597,8 +1637,8 @@ void VisitStack(Isolate* isolate, Visitor* visitor,
       {
         // A standard frame may include many summarized frames (due to
         // inlining).
-        FrameSummaries summaries =
-            CommonFrame::cast(frame)->Summarize(allow_allocation);
+        FrameSummaries summaries = CommonFrame::cast(frame)->Summarize(
+            allow_allocation, check_construct_call);
         for (auto& summary : base::Reversed(summaries.frames)) {
           // Skip frames from other origins when asked to do so.
           if (!(options & StackTrace::kExposeFramesAcrossSecurityOrigins) &&
@@ -1986,7 +2026,9 @@ DirectHandle<StackTraceInfo> Isolate::CaptureDetailedStackTrace(
   TRACE_EVENT_BEGIN(TRACE_DISABLED_BY_DEFAULT("v8.stack_trace"),
                     perfetto::StaticString(__func__), "maxFrameCount", limit);
   StackFrameBuilder builder(this, static_cast<uint32_t>(limit));
-  VisitStack(this, &builder, options);
+  // StackFrameInfo records whether each frame is a constructor call.
+  VisitStack(this, &builder, options, AllowAllocation{true},
+             CommonFrame::CheckConstructCall{true});
   auto frames = builder.Build();
   TRACE_EVENT_END(TRACE_DISABLED_BY_DEFAULT("v8.stack_trace"), "frameCount",
                   frames->length().value());
@@ -2987,6 +3029,9 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
         isolate_data_.set_active_stack(active_stack);
         isolate_data()->set_active_suspender(suspender);
       }
+      // Every Active stack (including after unwinding or unstarted
+      // resume_throw*) has no active effect handler slice.
+      DCHECK_NULL(active_stack->effect_handlers());
     }
     // The unwinder is running on the central stack. If the target frame is in a
     // secondary stack, update the central stack flags and the stack limit.
@@ -3176,8 +3221,7 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
         if (!is_catchable_by_wasm(exception)) break;
 
         WasmFrame* wasm_frame = static_cast<WasmFrame*>(frame);
-        wasm::WasmCode* wasm_code =
-            wasm::GetWasmCodeManager()->LookupCode(this, frame->pc());
+        wasm::WasmCode* wasm_code = wasm_frame->wasm_code();
         int offset = wasm_frame->LookupExceptionHandlerInTable();
         if (offset < 0) break;
         // Compute the stack pointer from the frame pointer. This ensures that
@@ -3298,8 +3342,12 @@ Tagged<Object> Isolate::UnwindAndFindHandler() {
         // position of the exception handler. The special builtin below will
         // take care of continuing to dispatch at that position. Also restore
         // the correct context for the handler from the interpreter register.
-        Tagged<Context> context =
-            Cast<Context>(js_frame->ReadInterpreterRegister(context_reg));
+        Tagged<Object> raw_context =
+            js_frame->ReadInterpreterRegister(context_reg);
+        // The context slot of a StandardFrame shares its offset with the frame
+        // type marker of a TypedFrame, so it must never contain a Smi marker.
+        SBXCHECK(IsHeapObject(raw_context));
+        Tagged<Context> context = Cast<Context>(raw_context);
         DCHECK(IsContext(context));
 
         if (frame->is_baseline()) {
@@ -5909,6 +5957,9 @@ void Isolate::MaybeRemapEmbeddedBuiltinsIntoCodeRange() {
     return;
   }
   if (V8_ENABLE_NEAR_CODE_RANGE_BOOL &&
+      heap_.code_range_->embedded_blob_code_copy() == nullptr &&
+      !(V8_ENABLE_BUILTINS_RESHUFFLING_BOOL &&
+        v8_flags.random_reshuffle_builtins) &&
       GetShortBuiltinsCallRegion().contains(heap_.code_region())) {
     // The embedded builtins are within the pc-relative reach from the code
     // range, so there's no need to remap embedded builtins.
@@ -5922,6 +5973,9 @@ void Isolate::MaybeRemapEmbeddedBuiltinsIntoCodeRange() {
   embedded_blob_code_ = heap_.code_range_->RemapEmbeddedBuiltins(
       this, embedded_blob_code_, embedded_blob_code_size_);
   CHECK_NOT_NULL(embedded_blob_code_);
+  if (const uint8_t* data_copy = heap_.code_range_->embedded_blob_data_copy()) {
+    embedded_blob_data_ = data_copy;
+  }
   // The un-embedded code blob is already a part of the registered code range
   // so it's not necessary to register it again.
 }

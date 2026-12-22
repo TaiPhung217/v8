@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include <iomanip>
+#include <iterator>
 #include <memory>
 
 #include "include/v8-function.h"
@@ -36,6 +37,7 @@
 #include "src/heap/heap-write-barrier-inl.h"
 #include "src/heap/local-heap-inl.h"
 #include "src/ic/stub-cache.h"
+#include "src/numbers/conversions-inl.h"
 #include "src/objects/abstract-code-inl.h"
 #include "src/objects/bytecode-array.h"
 #include "src/objects/js-collection-inl.h"
@@ -310,7 +312,7 @@ RUNTIME_FUNCTION(Runtime_LeakHole) {
   uint32_t index = 0;
   if (args.length() == 1 && !IsUndefined(args[0])) {
     CHECK_UNLESS_FUZZING(Object::ToUint32(args[0], &index));
-    CHECK_UNLESS_FUZZING(index < arraysize(kHoleRoots));
+    CHECK_UNLESS_FUZZING(index < std::size(kHoleRoots));
   }
 
   return ReadOnlyRoots(isolate).object_at(kHoleRoots[index]);
@@ -2105,6 +2107,22 @@ RUNTIME_FUNCTION(Runtime_TurbofanStaticAssert) {
   // Always lowered to StaticAssert node in Turbofan, so we never get here in
   // compiled code.
   return ReadOnlyRoots(isolate).undefined_value();
+}
+
+RUNTIME_FUNCTION(Runtime_TurboshaftInt32Constant) {
+  SealHandleScope shs(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  Tagged<Number> num;
+  CHECK_UNLESS_FUZZING(TryCast(args[0], &num));
+  CHECK_UNLESS_FUZZING(IsInt32Double(Object::NumberValue(num)));
+  return num;
+}
+
+RUNTIME_FUNCTION(Runtime_TurboshaftFloat64Constant) {
+  SealHandleScope shs(isolate);
+  CHECK_UNLESS_FUZZING(args.length() == 1);
+  CHECK_UNLESS_FUZZING(IsNumber(args[0]));
+  return args[0];
 }
 
 RUNTIME_FUNCTION(Runtime_AssertPeeled) {

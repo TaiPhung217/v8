@@ -534,13 +534,15 @@ void MacroAssembler::RotateInsertSelectBits(Register dst, Register src,
                                             const Operand& startBit,
                                             const Operand& endBit,
                                             const Operand& shiftAmt,
-                                            bool zeroBits) {
-  if (zeroBits)
-    // High tag the top bit of I4/EndBit to zero out any unselected bits
-    risbg(dst, src, startBit,
-          Operand(static_cast<intptr_t>(endBit.immediate() | 0x80)), shiftAmt);
-  else
-    risbg(dst, src, startBit, endBit, shiftAmt);
+                                            bool zeroBits, RCBit rc) {
+  // High tag the top bit of I4/EndBit to zero out any unselected bits
+  Operand endBitZero(static_cast<intptr_t>(endBit.immediate() | 0x80));
+  const Operand& endBitOrZero = zeroBits ? endBitZero : endBit;
+  if (rc == SetRC) {
+    risbg(dst, src, startBit, endBitOrZero, shiftAmt);
+  } else {
+    risbgn(dst, src, startBit, endBitOrZero, shiftAmt);
+  }
 }
 
 void MacroAssembler::RotateLeft(Register dst, Register src, Register shiftReg,
@@ -2590,6 +2592,15 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   DCHECK(!AreAliased(object, scratch));
   DCHECK(!AreAliased(value, scratch));
 
+#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, ok);
+#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+  // Write barrier can also be removed if value is in read-only space.
+  CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, ne, ok);
+#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
+
+  Label check_in_young;
+
   // The most common case: Static write barrier elimination is allowed on the
   // last young allocation.
   {
@@ -2600,15 +2611,8 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
     LoadU64(scratch1, MemOperand(kRootRegister,
                                  IsolateData::last_young_allocation_offset()));
     CmpU64(scratch, scratch1);
-    b(to_condition(Condition::kEqual), ok);
+    b(to_condition(Condition::kEqual), &check_in_young);
   }
-
-#if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, ok);
-#else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  // Write barier can also be removed if value is in read-only space.
-  CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, ne, ok);
-#endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
 
   Label not_ok;
 
@@ -2638,8 +2642,15 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
     LoadU64(scratch, MemOperand(kRootRegister,
                                 IsolateData::new_allocation_info_top_offset()));
     CmpU64(object, scratch);
-    b(to_condition(Condition::kUnsignedLessThan), ok);
+    b(to_condition(Condition::kUnsignedGreaterThanEqual), &not_ok);
   }
+
+  // Only skip the C++ check if the host is actually on a young-generation page
+  // (when young allocations are routed to old space, last_young_allocation_ or
+  // the new-space LAB may refer to a non-young page and must be checked in
+  // C++).
+  bind(&check_in_young);
+  CheckPageFlag(object, scratch, MemoryChunk::kIsInYoungGenerationMask, ne, ok);
 
   // Slow path: Potentially check more cases in C++.
   bind(&not_ok);
@@ -3585,10 +3596,14 @@ void MacroAssembler::CmpS32(Register dst, const Operand& opnd) {
 // Compare Pointer Sized  Register vs Immediate
 // This helper will set up proper relocation entries if required.
 void MacroAssembler::CmpS64(Register dst, const Operand& opnd) {
-  if (opnd.rmode() == RelocInfo::NO_INFO) {
+  if (opnd.rmode() == RelocInfo::NO_INFO && is_int32(opnd.immediate())) {
     cgfi(dst, opnd);
   } else {
-    mov(r0, opnd);  // Need to generate 64-bit relocation
+    DCHECK(dst != r0);
+
+    // Need to compare against a 64 bit immediate
+    // or a 64 bit relocation needs to be generated
+    mov(r0, opnd);
     cgr(dst, r0);
   }
 }
@@ -5091,9 +5106,10 @@ void MacroAssembler::AtomicCmpExchangeHelper(Register addr, Register output,
   RotateInsertSelectBits(temp1, new_value, Operand(start), Operand(end),
                          Operand(shift_amount), false);
   CmpAndSwap(temp0, temp1, MemOperand(addr, offset));
+  // LeaveRC is required here, callers might branch on the CmpAndSwap CC.
   RotateInsertSelectBits(output, temp0, Operand(start + shift_amount),
                          Operand(end + shift_amount),
-                         Operand(64 - shift_amount), true);
+                         Operand(64 - shift_amount), true, LeaveRC);
 }
 
 void MacroAssembler::AtomicCmpExchangeU8(Register addr, Register output,

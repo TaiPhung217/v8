@@ -56,7 +56,6 @@
 #include "src/maglev/maglev-basic-block.h"
 #include "src/maglev/maglev-compilation-info.h"
 #include "src/maglev/maglev-compilation-unit.h"
-#include "src/maglev/maglev-graph-builder.h"
 #include "src/maglev/maglev-graph-labeller.h"
 #include "src/maglev/maglev-graph-processor.h"
 #include "src/maglev/maglev-graph-verifier.h"
@@ -98,7 +97,9 @@ namespace {
 
 MachineType MachineTypeFor(maglev::ValueRepresentation repr) {
   switch (repr) {
-    case maglev::ValueRepresentation::kTagged:
+    case maglev::ValueRepresentation::kAnyTagged:
+    case maglev::ValueRepresentation::kTaggedSigned:
+    case maglev::ValueRepresentation::kTaggedPointer:
       return MachineType::AnyTagged();
     case maglev::ValueRepresentation::kInt32:
       return MachineType::Int32();
@@ -601,6 +602,7 @@ class GraphBuildingNodeProcessor {
         assembler_(data, graph, graph, temp_zone),
         maglev_compilation_unit_(maglev_compilation_unit),
         node_mapping_(temp_zone),
+        phi_constant_mapping_(temp_zone),
         regs_to_vars_(temp_zone),
         loop_single_edge_predecessors_(temp_zone),
         generator_analyzer_(temp_zone),
@@ -614,8 +616,11 @@ class GraphBuildingNodeProcessor {
       block_mapping_[block->id()] =
           block->is_loop() ? __ NewLoopHeader() : __ NewBlock();
     }
-    // Constants are not in a block in Maglev but are in Turboshaft. We bind the
-    // 1st block now, so that Constants can then be emitted.
+    // Bind the 1st block now so that entry-block setup operations (Parameters,
+    // shared constants like undefined/native_context, and OSR budget reset) can
+    // be emitted before visiting blocks. Maglev constants themselves are
+    // emitted lazily in Map() (and right before Jump for forward Phi inputs)
+    // so they don't stay live from the entry block across the whole function.
     const maglev::BasicBlock* first_maglev_block = graph->blocks().front();
     __ SetMaglevInputBlock(first_maglev_block);
     __ Bind(Map(first_maglev_block));
@@ -718,13 +723,13 @@ class GraphBuildingNodeProcessor {
     Block* turboshaft_block = Map(maglev_block);
 
     if (__ current_block() != nullptr) {
-      // We must be in the first block of the graph, inserted by Turboshaft in
-      // PreProcessGraph so that constants can be bound in a block. No need to
-      // do anything else: we don't emit a Goto so that the actual 1st block of
-      // the Maglev graph gets inlined into this first block of the Turboshaft
-      // graph, which, in addition to saving a Goto, saves the need to clone the
-      // destination into the current block later, and also ensures that
-      // Parameters are always in the 1st block.
+      // We must be in the first block of the graph, bound by Turboshaft in
+      // PreProcessGraph for entry-block setup (Parameters, shared constants,
+      // and OSR budget reset). No need to do anything else: we don't emit a
+      // Goto so that the actual 1st block of the Maglev graph gets inlined into
+      // this first block of the Turboshaft graph, which, in addition to saving
+      // a Goto, saves the need to clone the destination into the current block
+      // later, and also ensures that Parameters are always in the 1st block.
       DCHECK_EQ(__ output_graph().block_count(), 1);
       DCHECK_EQ(maglev_block->id(), 0);
       DCHECK_EQ(__ current_block(), Map(maglev_block));
@@ -896,7 +901,9 @@ class GraphBuildingNodeProcessor {
       DCHECK_NOT_NULL(maglev_value);
       V<Any> ts_idx = Map(maglev_value);
       switch (maglev_value->value_representation()) {
-        case maglev::ValueRepresentation::kTagged:
+        case maglev::ValueRepresentation::kAnyTagged:
+        case maglev::ValueRepresentation::kTaggedSigned:
+        case maglev::ValueRepresentation::kTaggedPointer:
           // Already tagged, we just forward the value into the phi's Variable.
           __ SetVariable(var, ts_idx);
           break;
@@ -908,16 +915,10 @@ class GraphBuildingNodeProcessor {
                          __ ConvertUint32ToNumber(V<Word32>::Cast(ts_idx)));
           break;
         case maglev::ValueRepresentation::kFloat64:
-          __ SetVariable(
-              var,
-              Float64ToTagged(V<Float64>::Cast(ts_idx),
-                              maglev::NumberConversionMode::kCanonicalizeSmi));
+          __ SetVariable(var, Float64ToTagged(V<Float64>::Cast(ts_idx)));
           break;
         case maglev::ValueRepresentation::kHoleyFloat64:
-          __ SetVariable(var,
-                         HoleyFloat64ToTagged(
-                             V<Float64>::Cast(ts_idx),
-                             maglev::NumberConversionMode::kCanonicalizeSmi));
+          __ SetVariable(var, HoleyFloat64ToTagged(V<Float64>::Cast(ts_idx)));
           break;
         case maglev::ValueRepresentation::kIntPtr:
           __ SetVariable(var,
@@ -1043,7 +1044,9 @@ class GraphBuildingNodeProcessor {
         // generator-related predecessor.
         V<Any> additional_input;
         switch (phi->value_representation()) {
-          case maglev::ValueRepresentation::kTagged:
+          case maglev::ValueRepresentation::kAnyTagged:
+          case maglev::ValueRepresentation::kTaggedSigned:
+          case maglev::ValueRepresentation::kTaggedPointer:
             additional_input = dummy_object_input_;
             break;
           case maglev::ValueRepresentation::kInt32:
@@ -1060,8 +1063,8 @@ class GraphBuildingNodeProcessor {
             // Maglev doesn't have IntPtr / RawPtr Phis.
             UNREACHABLE();
         }
-        loop_phis_first_input_.push_back(
-            MakePhiMaybePermuteInputs(phi, input_count, additional_input));
+        loop_phis_first_input_.push_back(MakePhiMaybePermuteInputs(
+            phi, input_count, maglev_loop_header, additional_input));
       }
     }
 
@@ -1177,58 +1180,62 @@ class GraphBuildingNodeProcessor {
     on_generator_switch_loop_ = false;
   }
 
-  maglev::ProcessResult Process(maglev::HeapConstant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ HeapConstant(node->object().object()));
-    return maglev::ProcessResult::kContinue;
+  // NodeProcessorBase::Process skips constant nodes before calling
+  // DispatchNodeBase, because constants are emitted lazily in Map() (and right
+  // before Jump for forward Phi inputs). These overloads are only needed so
+  // that DispatchNodeBase's switch over NODE_BASE_LIST compiles.
+#define CONSTANT_PROCESS(Name)                                    \
+  maglev::ProcessResult Process(maglev::Name* node,               \
+                                const maglev::ProcessingState&) { \
+    UNREACHABLE();                                                \
   }
-  maglev::ProcessResult Process(maglev::RootConstant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ HeapConstant(MakeRef(broker_, node->DoReify(local_isolate_))
-                                     .AsHeapObject()
-                                     .object()));
-    return maglev::ProcessResult::kContinue;
+  CONSTANT_VALUE_NODE_LIST(CONSTANT_PROCESS)
+#undef CONSTANT_PROCESS
+
+  V<Any> EmitConstantNode(const maglev::HeapConstant* node) {
+    return __ HeapConstant(node->object().object());
   }
-  maglev::ProcessResult Process(maglev::Int32Constant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ Word32Constant(node->value()));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::RootConstant* node) {
+    return __ HeapConstant(MakeRef(broker_, node->DoReify(local_isolate_))
+                               .AsHeapObject()
+                               .object());
   }
-  maglev::ProcessResult Process(maglev::Uint32Constant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ Word32Constant(node->value()));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::Int32Constant* node) {
+    return __ Word32Constant(node->value());
   }
-  maglev::ProcessResult Process(maglev::IntPtrConstant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ WordPtrConstant(node->value()));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::Uint32Constant* node) {
+    return __ Word32Constant(node->value());
   }
-  maglev::ProcessResult Process(maglev::Float64Constant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ Float64Constant(node->value()));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::IntPtrConstant* node) {
+    return __ WordPtrConstant(node->value());
   }
-  maglev::ProcessResult Process(maglev::HoleyFloat64Constant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ Float64Constant(node->value()));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::Float64Constant* node) {
+    return __ Float64Constant(node->value());
   }
-  maglev::ProcessResult Process(maglev::SmiConstant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ SmiConstant(node->value()));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::HoleyFloat64Constant* node) {
+    return __ Float64Constant(node->value());
   }
-  maglev::ProcessResult Process(maglev::TaggedIndexConstant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node,
-           __ TaggedIndexConstant(static_cast<int32_t>(node->value().value())));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::SmiConstant* node) {
+    return __ SmiConstant(node->value());
   }
-  maglev::ProcessResult Process(maglev::TrustedConstant* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ TrustedHeapConstant(node->object().object()));
-    return maglev::ProcessResult::kContinue;
+  V<Any> EmitConstantNode(const maglev::TaggedIndexConstant* node) {
+    return __ TaggedIndexConstant(static_cast<int32_t>(node->value().value()));
+  }
+  V<Any> EmitConstantNode(const maglev::TrustedConstant* node) {
+    return __ TrustedHeapConstant(node->object().object());
+  }
+
+  V<Any> EmitConstant(const maglev::NodeBase* node) {
+    DCHECK_NOT_NULL(__ current_block());
+    switch (node->opcode()) {
+#define CASE(Name)              \
+  case maglev::Opcode::k##Name: \
+    return EmitConstantNode(node->Cast<maglev::Name>());
+      CONSTANT_VALUE_NODE_LIST(CASE)
+#undef CASE
+      default:
+        UNREACHABLE();
+    }
   }
   maglev::ProcessResult Process(maglev::InitialValue* node,
                                 const maglev::ProcessingState& state) {
@@ -1343,17 +1350,19 @@ class GraphBuildingNodeProcessor {
         DCHECK_EQ(input_count, 2);
         DCHECK_EQ(state.block()->predecessor_count(), 2);
         DCHECK(loop_phis_first_input_.empty());
-        first_phi_input = Map(node->input(0));
+        first_phi_input =
+            MapPhiInput(node->input(0), state.block()->predecessor_at(0), 0);
       }
       SetMap(node, __ PendingLoopPhi(first_phi_input, rep));
     } else {
-      SetMap(node, MakePhiMaybePermuteInputs(node, input_count));
+      SetMap(node, MakePhiMaybePermuteInputs(node, input_count, state.block()));
     }
     return maglev::ProcessResult::kContinue;
   }
 
   V<Any> MakePhiMaybePermuteInputs(
       maglev::ValueNode* maglev_node, int maglev_input_count,
+      const maglev::BasicBlock* maglev_block,
       OptionalV<Any> additional_input = OptionalV<Any>::Nullopt()) {
     DCHECK(!predecessor_permutation_.empty());
 
@@ -1366,7 +1375,8 @@ class GraphBuildingNodeProcessor {
     for (int i = 0; i < maglev_input_count; ++i) {
       if (predecessor_permutation_[i] != Block::kInvalidPredecessorIndex) {
         inputs[predecessor_permutation_[i]] =
-            MapPhiInput(maglev_node->input(i), predecessor_permutation_[i]);
+            MapPhiInput(maglev_node->input(i), maglev_block->predecessor_at(i),
+                        predecessor_permutation_[i]);
       }
     }
 
@@ -1457,7 +1467,7 @@ class GraphBuildingNodeProcessor {
 
     FeedbackSource feedback = node->feedback_source();
     SpeculationMode speculation_mode =
-        maglev::MaglevGraphBuilder::GetSpeculationMode(broker_, feedback);
+        broker_->GetSpeculationModeForCall(feedback);
     if (speculation_mode != SpeculationMode::kAllowSpeculation) {
       TRACE_WASM_INLINING(
           "- not inlining: feedback says we should be conservative");
@@ -3281,9 +3291,9 @@ class GraphBuildingNodeProcessor {
     IF (__ ObjectIsString(string_or_wrapper)) {
       string = V<String>::Cast(string_or_wrapper);
     } ELSE {
-      string = V<String>::Cast(
-          __ LoadTaggedField(V<JSPrimitiveWrapper>::Cast(string_or_wrapper),
-                             offsetof(JSPrimitiveWrapper, value_)));
+      string =
+          __ LoadField<String>(V<JSPrimitiveWrapper>::Cast(string_or_wrapper),
+                               AccessBuilder::ForJSStringWrapperValue());
     }
     SetMap(node, string);
     return maglev::ProcessResult::kContinue;
@@ -3584,7 +3594,8 @@ class GraphBuildingNodeProcessor {
                                 const maglev::ProcessingState& state) {
     SetMap(node, __ LoadFixedArrayElement(
                      Map(node->ElementsInput()),
-                     __ ChangeUint32ToUintPtr(Map(node->IndexInput()))));
+                     __ ChangeUint32ToUintPtr(Map(node->IndexInput())),
+                     TaggedMemoryRepresentation(node->type())));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::LoadFixedDoubleArrayElement* node,
@@ -3738,10 +3749,13 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::StoreFixedDoubleArrayElement* node,
                                 const maglev::ProcessingState& state) {
+    V<Float64> value = Map(node->ValueInput());
+    if (node->ValueInput().node()->UnwrapAliases()->MayBeHoleOrUndefinedNan()) {
+      value = __ Float64SilenceNaN(value);
+    }
     __ StoreFixedDoubleArrayElement(
         Map(node->ElementsInput()),
-        __ ChangeUint32ToUintPtr(Map(node->IndexInput())),
-        Map(node->ValueInput()));
+        __ ChangeUint32ToUintPtr(Map(node->IndexInput())), value);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::StoreFixedDoubleArrayHole* node,
@@ -3767,15 +3781,6 @@ class GraphBuildingNodeProcessor {
         __ ChangeUint32ToUintPtr(Map(node->IndexInput())), value);
     return maglev::ProcessResult::kContinue;
   }
-  maglev::ProcessResult Process(
-      maglev::InitializeFixedHoleyDoubleArrayElement* node,
-      const maglev::ProcessingState& state) {
-    // Bits are stored as is, so a hole NaN stays a hole.
-    __ Store(Map(node->ObjectInput()), Map(node->ValueInput()),
-             StoreOp::Kind::TaggedBase(), MemoryRepresentation::Float64(),
-             WriteBarrierKind::kNoWriteBarrier, node->offset());
-    return maglev::ProcessResult::kContinue;
-  }
   maglev::ProcessResult Process(maglev::StoreMap* node,
                                 const maglev::ProcessingState& state) {
     __ Store(Map(node->ValueInput()), __ HeapConstant(node->map().object()),
@@ -3786,9 +3791,23 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::StoreFloat64* node,
                                 const maglev::ProcessingState& state) {
+    V<Float64> value = Map(node->ValueInput());
+    if (node->needs_nan_silencing()) {
+      value = __ Float64SilenceNaN(value);
+    }
+    __ Store(Map(node->ObjectInput()), value, StoreOp::Kind::TaggedBase(),
+             MemoryRepresentation::Float64(), WriteBarrierKind::kNoWriteBarrier,
+             node->offset(), node->is_initializing());
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::UnsafeStoreHoleyFloat64* node,
+                                const maglev::ProcessingState& state) {
+    // Store raw bits as is; unlike StoreFixedHoleyDoubleArrayElement, do not
+    // convert hole NaNs to undefined NaNs, so a hole NaN stays a hole.
     __ Store(Map(node->ObjectInput()), Map(node->ValueInput()),
              StoreOp::Kind::TaggedBase(), MemoryRepresentation::Float64(),
-             WriteBarrierKind::kNoWriteBarrier, node->offset());
+             WriteBarrierKind::kNoWriteBarrier, node->offset(),
+             /*maybe_initializing_or_transitioning*/ true);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::StoreInt32* node,
@@ -4008,10 +4027,6 @@ class GraphBuildingNodeProcessor {
   maglev::ProcessResult Process(maglev::LoadInt32DataViewElement* node,
                                 const maglev::ProcessingState& state) {
     V<WordPtr> storage = Map<WordPtr>(node->DataPointerInput());
-    // TODO(dmercadier): Peephole optimize TruncateJSPrimitiveToUntagged(Boolean
-    // -> Bit) in SimplifiedOptimizationReducer, since the
-    // is_little_endian_input will often be a constant True/False boolean in
-    // practice.
     V<Word32> is_little_endian =
         ToBit(node->IsLittleEndianInput(),
               TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kObject);
@@ -4024,10 +4039,6 @@ class GraphBuildingNodeProcessor {
   maglev::ProcessResult Process(maglev::LoadUint32DataViewElement* node,
                                 const maglev::ProcessingState& state) {
     V<WordPtr> storage = Map<WordPtr>(node->DataPointerInput());
-    // TODO(dmercadier): Peephole optimize TruncateJSPrimitiveToUntagged(Boolean
-    // -> Bit) in SimplifiedOptimizationReducer, since the
-    // is_little_endian_input will often be a constant True/False boolean in
-    // practice.
     V<Word32> is_little_endian =
         ToBit(node->IsLittleEndianInput(),
               TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kObject);
@@ -4041,10 +4052,6 @@ class GraphBuildingNodeProcessor {
   maglev::ProcessResult Process(maglev::LoadDoubleDataViewElement* node,
                                 const maglev::ProcessingState& state) {
     V<WordPtr> storage = Map<WordPtr>(node->DataPointerInput());
-    // TODO(dmercadier): Peephole optimize TruncateJSPrimitiveToUntagged(Boolean
-    // -> Bit) in SimplifiedOptimizationReducer, since the
-    // is_little_endian_input will often be a constant True/False boolean in
-    // practice.
     V<Word32> is_little_endian =
         ToBit(node->IsLittleEndianInput(),
               TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kObject);
@@ -4060,10 +4067,6 @@ class GraphBuildingNodeProcessor {
   maglev::ProcessResult Process(maglev::StoreInt32DataViewElement* node,
                                 const maglev::ProcessingState& state) {
     V<WordPtr> storage = Map<WordPtr>(node->DataPointerInput());
-    // TODO(dmercadier): Peephole optimize TruncateJSPrimitiveToUntagged(Boolean
-    // -> Bit) in SimplifiedOptimizationReducer, since the
-    // is_little_endian_input will often be a constant True/False boolean in
-    // practice.
     V<Word32> is_little_endian =
         ToBit(node->IsLittleEndianInput(),
               TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kObject);
@@ -4078,10 +4081,6 @@ class GraphBuildingNodeProcessor {
   maglev::ProcessResult Process(maglev::StoreDoubleDataViewElement* node,
                                 const maglev::ProcessingState& state) {
     V<WordPtr> storage = Map<WordPtr>(node->DataPointerInput());
-    // TODO(dmercadier): Peephole optimize TruncateJSPrimitiveToUntagged(Boolean
-    // -> Bit) in SimplifiedOptimizationReducer, since the
-    // is_little_endian_input will often be a constant True/False boolean in
-    // practice.
     V<Word32> is_little_endian =
         ToBit(node->IsLittleEndianInput(),
               TruncateJSPrimitiveToUntaggedOp::InputAssumptions::kObject);
@@ -4127,7 +4126,25 @@ class GraphBuildingNodeProcessor {
 
   maglev::ProcessResult Process(maglev::Jump* node,
                                 const maglev::ProcessingState& state) {
-    BuildJump(node->target());
+    maglev::BasicBlock* target = node->target();
+    if (target->has_phi()) {
+      const maglev::BasicBlock* pred = state.block();
+      int predecessor_id = node->predecessor_id();
+      DCHECK(!target->is_exception_handler_block());
+      DCHECK_EQ(target->predecessor_at(predecessor_id), pred);
+      for (const maglev::Phi* phi : *target->phis()) {
+        const maglev::ValueNode* in = phi->input(predecessor_id).node();
+        DCHECK_NOT_NULL(in);
+        if (maglev::IsConstantNode(in->opcode())) {
+          auto [it, inserted] =
+              phi_constant_mapping_.try_emplace({pred, in}, V<Any>::Invalid());
+          if (inserted) {
+            it->second = EmitConstant(in);
+          }
+        }
+      }
+    }
+    BuildJump(target);
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::CheckpointedJump* node,
@@ -4140,8 +4157,11 @@ class GraphBuildingNodeProcessor {
     if (header_switch_input_.valid()) {
       __ SetVariable(header_switch_input_, loop_default_generator_value_);
     }
-    __ Goto(Map(node->target()));
+    // Fix loop phis before emitting the backedge Goto so the backedge block
+    // stays open for Map() to emit constant backedge inputs directly into it
+    // (matching CopyingPhase::AssembleOutputGraphGoto).
     FixLoopPhis(node->target());
+    __ Goto(Map(node->target()));
     return maglev::ProcessResult::kContinue;
   }
 
@@ -5224,16 +5244,12 @@ class GraphBuildingNodeProcessor {
   }
   maglev::ProcessResult Process(maglev::Int32ToNumber* node,
                                 const maglev::ProcessingState& state) {
-    V<Number> number;
-    switch (node->conversion_mode()) {
-      case maglev::NumberConversionMode::kCanonicalizeSmi:
-        number = __ ConvertInt32ToNumber(Map(node->ValueInput()));
-        break;
-      case maglev::NumberConversionMode::kForceHeapNumber:
-        number = __ ConvertInt32ToHeapNumber(Map(node->ValueInput()));
-        break;
-    }
-    SetMap(node, number);
+    SetMap(node, __ ConvertInt32ToNumber(Map(node->ValueInput())));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Int32ToHeapNumber* node,
+                                const maglev::ProcessingState& state) {
+    SetMap(node, __ ConvertInt32ToHeapNumber(Map(node->ValueInput())));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::Uint32ToNumber* node,
@@ -5250,14 +5266,23 @@ class GraphBuildingNodeProcessor {
 
   maglev::ProcessResult Process(maglev::Float64ToTagged* node,
                                 const maglev::ProcessingState& state) {
-    SetMap(node,
-           Float64ToTagged(Map(node->ValueInput()), node->conversion_mode()));
+    SetMap(node, Float64ToTagged(Map(node->ValueInput())));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(maglev::Float64ToHeapNumber* node,
+                                const maglev::ProcessingState& state) {
+    SetMap(node, Float64ToHeapNumber(Map(node->ValueInput())));
     return maglev::ProcessResult::kContinue;
   }
   maglev::ProcessResult Process(maglev::HoleyFloat64ToTagged* node,
                                 const maglev::ProcessingState& state) {
-    SetMap(node, HoleyFloat64ToTagged(Map(node->ValueInput()),
-                                      node->conversion_mode()));
+    SetMap(node, HoleyFloat64ToTagged(Map(node->ValueInput())));
+    return maglev::ProcessResult::kContinue;
+  }
+  maglev::ProcessResult Process(
+      maglev::HoleyFloat64ToHeapNumberOrUndefined* node,
+      const maglev::ProcessingState& state) {
+    SetMap(node, HoleyFloat64ToHeapNumberOrUndefined(Map(node->ValueInput())));
     return maglev::ProcessResult::kContinue;
   }
 
@@ -5666,12 +5691,6 @@ class GraphBuildingNodeProcessor {
     return maglev::ProcessResult::kContinue;
   }
 
-  maglev::ProcessResult Process(maglev::Float64ToSilencedFloat64* node,
-                                const maglev::ProcessingState& state) {
-    SetMap(node, __ Float64SilenceNaN(Map(node->ValueInput())));
-    return maglev::ProcessResult::kContinue;
-  }
-
   maglev::ProcessResult Process(maglev::ChangeFloat64ToHoleyFloat64* node,
                                 const maglev::ProcessingState& state) {
     SetMap(node, __ Float64SilenceNaN(Map(node->ValueInput())));
@@ -5948,6 +5967,18 @@ class GraphBuildingNodeProcessor {
     return maglev::ProcessResult::kContinue;
   }
 
+  maglev::ProcessResult Process(maglev::TurboshaftInt32Constant* node,
+                                const maglev::ProcessingState&) {
+    SetMap(node, __ Word32Constant(node->value()));
+    return maglev::ProcessResult::kContinue;
+  }
+
+  maglev::ProcessResult Process(maglev::TurboshaftFloat64Constant* node,
+                                const maglev::ProcessingState&) {
+    SetMap(node, __ Float64Constant(node->value()));
+    return maglev::ProcessResult::kContinue;
+  }
+
   maglev::ProcessResult Process(maglev::AssertPeeled* node,
                                 const maglev::ProcessingState&) {
     // The loop peeler removes this marker when it peels the surrounding loop,
@@ -6081,6 +6112,45 @@ class GraphBuildingNodeProcessor {
     __ RuntimeAbort(node->reason());
 
     BIND(end);
+    return maglev::ProcessResult::kContinue;
+  }
+
+  maglev::ProcessResult Process(maglev::AssertTaggedSigned* node,
+                                const maglev::ProcessingState&) {
+    V<Object> value = Map(node->ValueInput());
+    IF_NOT (LIKELY(__ IsSmi(value))) {
+#ifdef DEBUG
+      if (v8_flags.turboshaft_enable_debug_features &&
+          maglev::GetCurrentGraphLabeller() != nullptr) {
+        __ DebugPrint("n" +
+                          std::to_string(
+                              maglev::GetCurrentGraphLabeller()->NodeId(node)) +
+                          ": AssertTaggedSigned: expected Smi, got value ",
+                      value);
+      }
+#endif  // DEBUG
+      __ RuntimeAbort(AbortReason::kOperandIsNotASmi);
+    }
+    return maglev::ProcessResult::kContinue;
+  }
+
+  maglev::ProcessResult Process(maglev::AssertTaggedPointer* node,
+                                const maglev::ProcessingState&) {
+    V<Object> value = Map(node->ValueInput());
+    IF (UNLIKELY(__ IsSmi(value))) {
+#ifdef DEBUG
+      if (v8_flags.turboshaft_enable_debug_features &&
+          maglev::GetCurrentGraphLabeller() != nullptr) {
+        __ DebugPrint(
+            "n" +
+                std::to_string(
+                    maglev::GetCurrentGraphLabeller()->NodeId(node)) +
+                ": AssertTaggedPointer: expected HeapObject, got value ",
+            value);
+      }
+#endif  // DEBUG
+      __ RuntimeAbort(AbortReason::kOperandIsASmi);
+    }
     return maglev::ProcessResult::kContinue;
   }
 
@@ -6882,10 +6952,14 @@ class GraphBuildingNodeProcessor {
     V<Float64> as_float64 = __ ChangeInt32ToFloat64(as_int32);
     __ Assert(__ Float64Equal(value, as_float64));
 
-    // 2. Verify Smi range bounds
-    V<Tuple<Word32, Word32>> add = __ Int32AddCheckOverflow(as_int32, as_int32);
-    V<Word32> overflow = __ template Projection<1>(add);
-    __ Assert(__ Word32Equal(overflow, 0));
+    // 2. Verify Smi range bounds (on 32-bit Smi architectures, step 1 already
+    // guarantees the value fits in a Smi).
+    if constexpr (SmiValuesAre31Bits()) {
+      V<Tuple<Word32, Word32>> add =
+          __ Int32AddCheckOverflow(as_int32, as_int32);
+      V<Word32> overflow = __ template Projection<1>(add);
+      __ Assert(__ Word32Equal(overflow, 0));
+    }
 
     // 3. Verify not minus zero
     __ Assert(__ Word32Equal(__ Float64Is(value, NumericKind::kMinusZero), 0));
@@ -7060,80 +7134,66 @@ class GraphBuildingNodeProcessor {
                                          GetArrayTypeFromElementsKind(kind));
   }
 
-  V<Number> Float64ToTagged(V<Float64> input,
-                            maglev::NumberConversionMode conversion_mode) {
-    // Float64ToTagged's conversion mode is used to control whether integer
-    // floats should be converted to Smis or to HeapNumbers: kCanonicalizeSmi
-    // means that they can be converted to Smis, and otherwise they should
-    // remain HeapNumbers.
-    ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind kind =
-        conversion_mode == maglev::NumberConversionMode::kCanonicalizeSmi
-            ? ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kNumber
-            : ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kHeapNumber;
-    return V<Number>::Cast(__ ConvertUntaggedToJSPrimitive(
-        input, kind, RegisterRepresentation::Float64(),
+  V<Number> Float64ToTagged(V<Float64> input) {
+    return __ ConvertFloat64ToNumber(input,
+                                     CheckForMinusZeroMode::kCheckForMinusZero);
+  }
+
+  V<HeapNumber> Float64ToHeapNumber(V<Float64> input) {
+    return V<HeapNumber>::Cast(__ ConvertUntaggedToJSPrimitive(
+        input, ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kHeapNumber,
+        RegisterRepresentation::Float64(),
         ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kDouble,
         CheckForMinusZeroMode::kCheckForMinusZero));
   }
 
-  V<NumberOrUndefined> HoleyFloat64ToTagged(
-      V<Float64> input, maglev::NumberConversionMode conversion_mode) {
-    Label<NumberOrUndefined> done(this);
-    if (conversion_mode == maglev::NumberConversionMode::kCanonicalizeSmi) {
-      // ConvertUntaggedToJSPrimitive cannot at the same time canonicalize smis
-      // and handle holes. We thus manually insert a smi check when the
-      // conversion_mode is CanonicalizeSmi.
-      IF (__ Float64IsSmi(input)) {
-        V<Word32> as_int32 = __ TruncateFloat64ToInt32OverflowUndefined(input);
-        V<Smi> as_smi = V<Smi>::Cast(__ ConvertUntaggedToJSPrimitive(
-            as_int32, ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kSmi,
-            RegisterRepresentation::Word32(),
-            ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kSigned,
-            CheckForMinusZeroMode::kDontCheckForMinusZero));
-        GOTO(done, as_smi);
-      }
-    }
-    V<NumberOrUndefined> as_obj =
-        V<NumberOrUndefined>::Cast(__ ConvertUntaggedToJSPrimitive(
-            input,
-            ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::
-                kHeapNumberOrUndefined,
-            RegisterRepresentation::Float64(),
+  V<HeapNumberOrUndefined> HoleyFloat64ToHeapNumberOrUndefined(
+      V<Float64> input) {
+    return V<HeapNumberOrUndefined>::Cast(__ ConvertUntaggedToJSPrimitive(
+        input,
+        ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kHeapNumberOrUndefined,
+        RegisterRepresentation::Float64(),
 #ifdef V8_ENABLE_UNDEFINED_DOUBLE
-            ConvertUntaggedToJSPrimitiveOp::InputInterpretation::
-                kDoubleOrUndefinedOrHole,
+        ConvertUntaggedToJSPrimitiveOp::InputInterpretation::
+            kDoubleOrUndefinedOrHole,
 #else
-            ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kDoubleOrHole,
+        ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kDoubleOrHole,
 #endif  // V8_ENABLE_UNDEFINED_DOUBLE
-            CheckForMinusZeroMode::kCheckForMinusZero));
-    if (done.has_incoming_jump()) {
-      GOTO(done, as_obj);
-      BIND(done, result);
-      return result;
-    } else {
-      // Avoid creating a new block if {as_obj} is the only possible return
-      // value.
-      return as_obj;
+        CheckForMinusZeroMode::kCheckForMinusZero));
+  }
+
+  V<NumberOrUndefined> HoleyFloat64ToTagged(V<Float64> input) {
+    Label<NumberOrUndefined> done(this);
+    // ConvertUntaggedToJSPrimitive cannot at the same time canonicalize smis
+    // and handle holes. We thus manually insert a smi check here.
+    IF (__ Float64IsSmi(input)) {
+      V<Word32> as_int32 = __ TruncateFloat64ToInt32OverflowUndefined(input);
+      V<Smi> as_smi = V<Smi>::Cast(__ ConvertUntaggedToJSPrimitive(
+          as_int32, ConvertUntaggedToJSPrimitiveOp::JSPrimitiveKind::kSmi,
+          RegisterRepresentation::Word32(),
+          ConvertUntaggedToJSPrimitiveOp::InputInterpretation::kSigned,
+          CheckForMinusZeroMode::kDontCheckForMinusZero));
+      GOTO(done, as_smi);
     }
+    V<NumberOrUndefined> as_obj = HoleyFloat64ToHeapNumberOrUndefined(input);
+    GOTO(done, as_obj);
+    BIND(done, result);
+    return result;
   }
 
   void FixLoopPhis(maglev::BasicBlock* loop) {
     DCHECK(loop->is_loop());
+    DCHECK(!__ generating_unreachable_operations());
     if (!loop->has_phi()) return;
     for (maglev::Phi* maglev_phi : *loop->phis()) {
-      // Note that we've already emitted the backedge Goto, which means that
-      // we're currently not in a block, which means that we need to pass
-      // can_be_invalid=false to `Map`, otherwise it will think that we're
-      // currently emitting unreachable operations and return
-      // OpIndex::Invalid().
-      constexpr bool kIndexCanBeInvalid = false;
-      OpIndex phi_index = Map(maglev_phi, kIndexCanBeInvalid);
+      OpIndex phi_index = Map(maglev_phi);
+      // Evaluate the backedge input before taking a reference to the
+      // PendingLoopPhiOp, as emitting a constant may grow OperationBuffer.
+      OpIndex backedge_input = Map(maglev_phi->backedge());
       PendingLoopPhiOp& pending_phi =
           __ output_graph().Get(phi_index).Cast<PendingLoopPhiOp>();
       __ output_graph().Replace<PhiOp>(
-          phi_index,
-          base::VectorOf({pending_phi.first(),
-                          Map(maglev_phi->backedge(), kIndexCanBeInvalid)}),
+          phi_index, base::VectorOf({pending_phi.first(), backedge_input}),
           pending_phi.rep);
     }
   }
@@ -7141,7 +7201,9 @@ class GraphBuildingNodeProcessor {
   RegisterRepresentation RegisterRepresentationFor(
       maglev::ValueRepresentation value_rep) {
     switch (value_rep) {
-      case maglev::ValueRepresentation::kTagged:
+      case maglev::ValueRepresentation::kAnyTagged:
+      case maglev::ValueRepresentation::kTaggedSigned:
+      case maglev::ValueRepresentation::kTaggedPointer:
         return RegisterRepresentation::Tagged();
       case maglev::ValueRepresentation::kInt32:
       case maglev::ValueRepresentation::kUint32:
@@ -7360,10 +7422,20 @@ class GraphBuildingNodeProcessor {
     }
   }
 
-  OpIndex MapPhiInput(const maglev::Input input, int input_index) {
-    return MapPhiInput(input.node(), input_index);
+  V<Any> MapPhiConstantInput(const maglev::BasicBlock* pred,
+                             const maglev::NodeBase* node) {
+    DCHECK(maglev::IsConstantNode(node->opcode()));
+    V<Any> result = phi_constant_mapping_.at({pred, node});
+    CHECK(result.valid());
+    return result;
   }
-  OpIndex MapPhiInput(const maglev::NodeBase* node, int input_index) {
+
+  OpIndex MapPhiInput(const maglev::Input input, const maglev::BasicBlock* pred,
+                      int input_index) {
+    return MapPhiInput(input.node(), pred, input_index);
+  }
+  OpIndex MapPhiInput(const maglev::NodeBase* node,
+                      const maglev::BasicBlock* pred, int input_index) {
     if (V8_UNLIKELY(node == maglev_generator_context_node_)) {
       OpIndex generator_context = __ GetVariable(generator_context_);
       if (__ current_block()->Contains(generator_context)) {
@@ -7377,27 +7449,26 @@ class GraphBuildingNodeProcessor {
       }
       return generator_context;
     }
+    if (maglev::IsConstantNode(node->opcode())) {
+      return MapPhiConstantInput(pred, node);
+    }
     return Map(node);
   }
 
   template <typename T>
-  V<T> Map(const maglev::Input input, bool can_be_invalid = true) {
-    return V<T>::Cast(Map(input.node(), can_be_invalid));
+  V<T> Map(const maglev::Input input) {
+    return V<T>::Cast(Map(input.node()));
   }
-  OpIndex Map(const maglev::Input input, bool can_be_invalid = true) {
-    return Map(input.node(), can_be_invalid);
-  }
-  OpIndex Map(const maglev::NodeBase* node, bool can_be_invalid = true) {
-    // If {can_be_invalid} is true (which it should be in most cases) and we're
-    // currently in unreachable code, then `OpIndex::Invalid` is returned. The
-    // only case where `can_be_invalid` is false is FixLoopPhis: this is called
-    // after having emitted the backedge Goto, which means that we are in
-    // unreachable code, but we know that the mappings should still exist.
-    if (can_be_invalid && __ generating_unreachable_operations()) {
+  OpIndex Map(const maglev::Input input) { return Map(input.node()); }
+  OpIndex Map(const maglev::NodeBase* node) {
+    if (__ generating_unreachable_operations()) {
       return OpIndex::Invalid();
     }
     if (V8_UNLIKELY(node == maglev_generator_context_node_)) {
       return __ GetVariable(generator_context_);
+    }
+    if (maglev::IsConstantNode(node->opcode())) {
+      return EmitConstant(node);
     }
     auto it = node_mapping_.find(node);
     CHECK(it != node_mapping_.end() && it->second.valid());
@@ -7447,6 +7518,9 @@ class GraphBuildingNodeProcessor {
   AssemblerT assembler_;
   maglev::MaglevCompilationUnit* maglev_compilation_unit_;
   ZoneAbslFlatHashMap<const maglev::NodeBase*, OpIndex> node_mapping_;
+  ZoneAbslFlatHashMap<
+      std::pair<const maglev::BasicBlock*, const maglev::NodeBase*>, V<Any>>
+      phi_constant_mapping_;
   base::Vector<Block*> block_mapping_;
   ZoneAbslFlatHashMap<int, Variable> regs_to_vars_;
 
@@ -7564,6 +7638,11 @@ class NodeProcessorBase : public GraphBuildingNodeProcessor {
 
   maglev::ProcessResult Process(maglev::NodeBase* node,
                                 const maglev::ProcessingState& state) {
+    if (maglev::IsConstantNode(node->opcode())) {
+      // Constants are emitted lazily at their use sites in Map() (and right
+      // before Jump for forward Phi inputs).
+      return maglev::ProcessResult::kContinue;
+    }
     TRACE("> " << maglev::PrintNodeLabel(node) << " : "
                << maglev::PrintNode(node));
 

@@ -836,7 +836,8 @@ struct LoopLabelForHelper<std::tuple<V<Ts>...>> {
 template <typename T>
 using LoopLabelFor = detail::LoopLabelForHelper<T>::type;
 
-Handle<Code> BuiltinCodeHandle(Builtin builtin, Isolate* isolate);
+V8_EXPORT_PRIVATE Handle<Code> BuiltinCodeHandle(Builtin builtin,
+                                                 Isolate* isolate);
 V8_EXPORT_PRIVATE void CanonicalizeEmbeddedBuiltinsConstantIfNeededImpl(
     Isolate* isolate, Handle<HeapObject> object);
 
@@ -2639,11 +2640,6 @@ class AssemblerOpInterface : public Next {
         ConstantOp::Kind::kRelocatableWasmIndirectCallTarget, function_index);
   }
 
-  V<WordPtr> RelocatableWasmCodePointer() {
-    return ReduceIfReachableConstant(
-        ConstantOp::Kind::kRelocatableWasmCodePointer, uint64_t{0});
-  }
-
   V<Context> NoContextConstant() {
     return V<Context>::Cast(SmiConstant(Smi::FromInt(Context::kNoContext)));
   }
@@ -3009,33 +3005,40 @@ class AssemblerOpInterface : public Next {
   OpIndex Load(OpIndex base, OptionalOpIndex index, LoadOp::Kind kind,
                MemoryRepresentation loaded_rep,
                RegisterRepresentation result_rep, int32_t offset = 0,
-               uint8_t element_size_log2 = 0) {
+               uint8_t element_size_log2 = 0,
+               GCReordering gc_reordering = GCReordering::kAllowed) {
     return ReduceIfReachableLoad(base, index, kind, loaded_rep, result_rep,
-                                 offset, element_size_log2);
+                                 offset, element_size_log2, gc_reordering);
   }
 
   OpIndex Load(OpIndex base, OptionalOpIndex index, LoadOp::Kind kind,
                MemoryRepresentation loaded_rep, int32_t offset = 0,
-               uint8_t element_size_log2 = 0) {
+               uint8_t element_size_log2 = 0,
+               GCReordering gc_reordering = GCReordering::kAllowed) {
     return Load(base, index, kind, loaded_rep,
                 loaded_rep.ToRegisterRepresentation(), offset,
-                element_size_log2);
+                element_size_log2, gc_reordering);
   }
   OpIndex Load(OpIndex base, LoadOp::Kind kind, MemoryRepresentation loaded_rep,
-               int32_t offset = 0) {
-    return Load(base, OpIndex::Invalid(), kind, loaded_rep, offset);
+               int32_t offset = 0,
+               GCReordering gc_reordering = GCReordering::kAllowed) {
+    return Load(base, OpIndex::Invalid(), kind, loaded_rep, offset, 0,
+                gc_reordering);
   }
-  OpIndex LoadOffHeap(OpIndex address, MemoryRepresentation rep) {
-    return LoadOffHeap(address, 0, rep);
+  OpIndex LoadOffHeap(OpIndex address, MemoryRepresentation rep,
+                      GCReordering gc_reordering = GCReordering::kAllowed) {
+    return LoadOffHeap(address, 0, rep, gc_reordering);
   }
-  OpIndex LoadOffHeap(OpIndex address, int32_t offset,
-                      MemoryRepresentation rep) {
-    return Load(address, LoadOp::Kind::RawAligned(), rep, offset);
+  OpIndex LoadOffHeap(OpIndex address, int32_t offset, MemoryRepresentation rep,
+                      GCReordering gc_reordering = GCReordering::kAllowed) {
+    return Load(address, LoadOp::Kind::RawAligned(), rep, offset,
+                gc_reordering);
   }
   OpIndex LoadOffHeap(OpIndex address, OptionalOpIndex index, int32_t offset,
-                      MemoryRepresentation rep) {
+                      MemoryRepresentation rep,
+                      GCReordering gc_reordering = GCReordering::kAllowed) {
     return Load(address, index, LoadOp::Kind::RawAligned(), rep, offset,
-                rep.SizeInBytesLog2());
+                rep.SizeInBytesLog2(), gc_reordering);
   }
 
   // Loads the value stored in the given IsolateData field (as opposed to
@@ -3111,14 +3114,18 @@ class AssemblerOpInterface : public Next {
 #endif  // V8_COMPRESS_POINTERS
   }
 
-  V<Object> LoadFixedArrayElement(V<FixedArray> array, int index) {
-    return Load(array, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::AnyTagged(),
+  V<Object> LoadFixedArrayElement(
+      V<FixedArray> array, int index,
+      MemoryRepresentation rep = MemoryRepresentation::AnyTagged()) {
+    DCHECK(rep.IsCompressibleTagged());
+    return Load(array, LoadOp::Kind::TaggedBase(), rep,
                 FixedArray::OffsetOfElementAt(index));
   }
-  V<Object> LoadFixedArrayElement(V<FixedArray> array, V<WordPtr> index) {
-    return Load(array, index, LoadOp::Kind::TaggedBase(),
-                MemoryRepresentation::AnyTagged(),
+  V<Object> LoadFixedArrayElement(
+      V<FixedArray> array, V<WordPtr> index,
+      MemoryRepresentation rep = MemoryRepresentation::AnyTagged()) {
+    DCHECK(rep.IsCompressibleTagged());
+    return Load(array, index, LoadOp::Kind::TaggedBase(), rep,
                 FixedArray::OffsetOfElementAt(0), kTaggedSizeLog2);
   }
 
@@ -3239,14 +3246,18 @@ class AssemblerOpInterface : public Next {
   }
 
   void StoreOffHeap(OpIndex address, OpIndex value, MemoryRepresentation rep,
-                    int32_t offset = 0) {
+                    int32_t offset = 0,
+                    GCReordering gc_reordering = GCReordering::kAllowed) {
     Store(address, value, StoreOp::Kind::RawAligned(), rep,
-          WriteBarrierKind::kNoWriteBarrier, offset);
+          WriteBarrierKind::kNoWriteBarrier, offset,
+          gc_reordering == GCReordering::kDisallowed);
   }
   void StoreOffHeap(OpIndex address, OptionalOpIndex index, OpIndex value,
-                    MemoryRepresentation rep, int32_t offset) {
+                    MemoryRepresentation rep, int32_t offset,
+                    GCReordering gc_reordering = GCReordering::kAllowed) {
     Store(address, index, value, StoreOp::Kind::RawAligned(), rep,
-          WriteBarrierKind::kNoWriteBarrier, offset, rep.SizeInBytesLog2());
+          WriteBarrierKind::kNoWriteBarrier, offset, rep.SizeInBytesLog2(),
+          gc_reordering == GCReordering::kDisallowed);
   }
 
   template <typename Rep = Any>
@@ -3302,7 +3313,10 @@ class AssemblerOpInterface : public Next {
       kind = kind.Immutable();
     }
     if (access.shared_base) kind = kind.SharedBase();
-    V<Rep> value = Load(object, kind, rep, access.offset);
+    GCReordering gc_reordering = access.mutable_by_gc
+                                     ? GCReordering::kDisallowed
+                                     : GCReordering::kAllowed;
+    V<Rep> value = Load(object, kind, rep, access.offset, gc_reordering);
 #ifdef V8_COMPRESS_POINTERS
     if (is_external_pointer_handle) {
       value = V<Rep>::CastIfNeeded(LoadExternalPointer(
@@ -5261,7 +5275,13 @@ class AssemblerOpInterface : public Next {
   V<root_type_t<index>> LoadRoot() {
     using RootObjectType = root_type_t<index>;
     Isolate* isolate = __ data()->isolate();
-    if (RootsTable::IsImmortalImmovable(index)) {
+    constexpr MemoryRepresentation rep =
+        is_subtype_v<RootObjectType, HeapObject>
+            ? MemoryRepresentation::UncompressedTaggedPointer()
+        : std::is_same_v<RootObjectType, Smi>
+            ? MemoryRepresentation::UncompressedTaggedSigned()
+            : MemoryRepresentation::AnyUncompressedTagged();
+    if constexpr (RootsTable::IsImmortalImmovable(index)) {
       if (isolate != nullptr) {
         Handle<Object> root = isolate->root_handle(index);
         const bool is_smi = i::IsSmi(*root);
@@ -5276,11 +5296,9 @@ class AssemblerOpInterface : public Next {
         return HeapConstantMaybeHole(i::Cast<RootObjectType>(root));
       }
       return Load(LoadRootRegister(), LoadOp::Kind::RawAligned().Immutable(),
-                  MemoryRepresentation::AnyUncompressedTagged(),
-                  IsolateData::root_slot_offset(index));
+                  rep, IsolateData::root_slot_offset(index));
     } else {
-      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned(),
-                  MemoryRepresentation::AnyUncompressedTagged(),
+      return Load(LoadRootRegister(), LoadOp::Kind::RawAligned(), rep,
                   IsolateData::root_slot_offset(index));
     }
   }

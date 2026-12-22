@@ -288,6 +288,11 @@ v8_flag(
 )
 
 v8_flag(
+    name = "v8_enable_icu4x_normalizer",
+    default = False,
+)
+
+v8_flag(
     name = "v8_enable_ecma402_icu4x",
     default = False,
 )
@@ -304,7 +309,7 @@ v8_flag(
 
 v8_flag(
     name = "v8_dict_property_const_tracking",
-    default = False,
+    default = True,
 )
 
 v8_flag(
@@ -601,12 +606,68 @@ selects.config_setting_group(
     ],
 )
 
+# Enable support for randomly reshuffling remapped builtins in the code range.
+v8_string(
+    name = "v8_enable_builtins_reshuffling",
+    default = "none",
+)
+
+config_setting(
+    name = "v8_enable_builtins_reshuffling_is_none",
+    flag_values = {
+        ":v8_enable_builtins_reshuffling": "none",
+    },
+)
+
+config_setting(
+    name = "v8_enable_builtins_reshuffling_is_true",
+    flag_values = {
+        ":v8_enable_builtins_reshuffling": "True",
+    },
+)
+
+selects.config_setting_group(
+    name = "v8_default_builtins_reshuffling",
+    match_all = [
+        ":v8_enable_builtins_reshuffling_is_none",
+        ":is_v8_enable_short_builtin_calls",
+        ":is_not_v8_jitless",
+        "@v8//bazel/config:v8_target_is_not_android",
+    ],
+)
+
+selects.config_setting_group(
+    name = "v8_explicit_builtins_reshuffling",
+    match_all = [
+        ":v8_enable_builtins_reshuffling_is_true",
+        ":is_v8_enable_short_builtin_calls",
+    ],
+)
+
+selects.config_setting_group(
+    name = "enable_builtins_reshuffling",
+    match_any = [
+        ":v8_explicit_builtins_reshuffling",
+        ":v8_default_builtins_reshuffling",
+    ],
+)
+
 # Enable -rdynamic.
 selects.config_setting_group(
     name = "should_add_rdynamic",
     match_all = [
         "@v8//bazel/config:is_linux",
         ":is_v8_enable_backtrace",
+    ],
+)
+
+# Link Android liblog only when logging to logcat rather than stdout, since the
+# NDK does not ship a static liblog.a for statically linked binaries.
+selects.config_setting_group(
+    name = "is_android_with_liblog",
+    match_all = [
+        "@v8//bazel/config:is_android",
+        ":is_not_v8_android_log_stdout",
     ],
 )
 
@@ -650,6 +711,7 @@ v8_config(
         "v8_use_host_cpu_arm_features": "V8_USE_HOST_CPU_ARM_FEATURES",
         "v8_x64_16byte_stack_alignment": "V8_X64_16BYTE_STACK_ALIGNMENT",
         "v8_support_la57": "V8_SUPPORT_LA57",
+        "v8_enable_icu4x_normalizer": "V8_ENABLE_ICU4X_NORMALIZER",
         "v8_enable_ecma402_icu4x": "V8_ENABLE_ECMA402_ICU4X",
         "v8_add_descriptor_array_lookup_table": "V8_ADD_DESCRIPTOR_ARRAY_LOOKUP_TABLE",
         "v8_enable_descriptor_array_lookup_table": "V8_ENABLE_DESCRIPTOR_ARRAY_LOOKUP_TABLE",
@@ -729,6 +791,10 @@ v8_config(
                 "V8_HAVE_TARGET_OS",
                 "V8_TARGET_OS_ANDROID",
             ],
+            "@v8//bazel/config:v8_target_ios": [
+                "V8_HAVE_TARGET_OS",
+                "V8_TARGET_OS_IOS",
+            ],
             "@v8//bazel/config:v8_target_linux": [
                 "V8_HAVE_TARGET_OS",
                 "V8_TARGET_OS_LINUX",
@@ -770,6 +836,11 @@ v8_config(
     }) + select({
         ":is_v8_enable_short_builtin_calls": [
             "V8_SHORT_BUILTIN_CALLS",
+        ],
+        "//conditions:default": [],
+    }) + select({
+        ":enable_builtins_reshuffling": [
+            "V8_ENABLE_BUILTINS_RESHUFFLING",
         ],
         "//conditions:default": [],
     }) + select({
@@ -1144,6 +1215,11 @@ filegroup(
             "src/base/platform/platform-linux.cc",
             "src/base/platform/platform-linux.h",
         ],
+        "@v8//bazel/config:is_ios": [
+            "src/base/debug/stack_trace_posix.cc",
+            "src/base/ios-headers.h",
+            "src/base/platform/platform-darwin.cc",
+        ],
         "@v8//bazel/config:is_macos": [
             "src/base/debug/stack_trace_posix.cc",
             "src/base/platform/platform-darwin.cc",
@@ -1292,6 +1368,7 @@ filegroup(
         "src/builtins/promise-abstract-operations.tq",
         "src/builtins/promise-all.tq",
         "src/builtins/promise-all-element-closure.tq",
+        "src/builtins/promise-all-keyed.tq",
         "src/builtins/promise-any.tq",
         "src/builtins/promise-constructor.tq",
         "src/builtins/promise-finally.tq",
@@ -3426,6 +3503,7 @@ filegroup(
         "src/maglev/hamt.h",
         "src/maglev/maglev-basic-block.cc",
         "src/maglev/maglev-basic-block.h",
+        "src/maglev/maglev-call-site-info.h",
         "src/maglev/maglev-code-gen-state-inl.h",
         "src/maglev/maglev-code-gen-state.h",
         "src/maglev/maglev-compilation-info.cc",
@@ -3463,6 +3541,8 @@ filegroup(
         "src/maglev/maglev-loop-peeler.cc",
         "src/maglev/maglev-loop-peeler.h",
         "src/maglev/maglev-map-inference.h",
+        "src/maglev/maglev-node-cloning.cc",
+        "src/maglev/maglev-node-cloning.h",
         "src/maglev/maglev-node-type.cc",
         "src/maglev/maglev-node-type.h",
         "src/maglev/maglev-phase.h",
@@ -3477,6 +3557,8 @@ filegroup(
         "src/maglev/maglev-reducer.h",
         "src/maglev/maglev-regalloc-node-info.h",
         "src/maglev/maglev-register-frame-array.h",
+        "src/maglev/maglev-representation-verifier.cc",
+        "src/maglev/maglev-representation-verifier.h",
         "src/maglev/maglev-tracer.h",
         "src/maglev/maglev-truncation.cc",
         "src/maglev/maglev-truncation.h",
@@ -4423,14 +4505,11 @@ filegroup(
     srcs = [
         "src/init/setup-isolate-deserialize.cc",
     ] + select({
-        "@v8//bazel/config:v8_target_arm": [
-            "google3/snapshots/arm/noicu/embedded.S",
-            "google3/snapshots/arm/noicu/snapshot.cc",
-        ],
-        "@v8//bazel/config:v8_target_ia32": [
-            "google3/snapshots/ia32/noicu/embedded.S",
-            "google3/snapshots/ia32/noicu/snapshot.cc",
-        ],
+        # 32-bit mksnapshot requires a 32-bit binary (e.g. run under emulation);
+        # embedders targeting 32-bit architectures supply snapshot files via a
+        # separate library.
+        "@v8//bazel/config:v8_target_arm": [],
+        "@v8//bazel/config:v8_target_ia32": [],
         "//conditions:default": [":noicu/generated_snapshot_files"],
     }),
 )
@@ -4440,14 +4519,8 @@ filegroup(
     srcs = [
         "src/init/setup-isolate-deserialize.cc",
     ] + select({
-        "@v8//bazel/config:v8_target_arm": [
-            "google3/snapshots/arm/icu/embedded.S",
-            "google3/snapshots/arm/icu/snapshot.cc",
-        ],
-        "@v8//bazel/config:v8_target_ia32": [
-            "google3/snapshots/ia32/icu/embedded.S",
-            "google3/snapshots/ia32/icu/snapshot.cc",
-        ],
+        "@v8//bazel/config:v8_target_arm": [],
+        "@v8//bazel/config:v8_target_ia32": [],
         "//conditions:default": [":icu/generated_snapshot_files"],
     }),
 )
@@ -4940,9 +5013,18 @@ cc_library(
     srcs = ["third_party/simdutf/simdutf.cpp"],
     hdrs = ["third_party/simdutf/simdutf.h"],
     strip_include_prefix = "third_party/simdutf",
+    # TODO(crbug.com/483020951): Remove -Wno-array-bounds once simdutf is
+    # patched upstream (https://github.com/simdutf/simdutf/issues/938); matches
+    # third_party/simdutf/BUILD.gn.
     copts = select({
-        "@v8//bazel/config:is_clang": ["-std=c++20"],
-        "@v8//bazel/config:is_gcc": ["-std=c++20"],
+        "@v8//bazel/config:is_clang": [
+            "-std=c++20",
+            "-Wno-array-bounds",
+        ],
+        "@v8//bazel/config:is_gcc": [
+            "-std=c++20",
+            "-Wno-array-bounds",
+        ],
         "@v8//bazel/config:is_windows": ["/std:c++20"],
         "//conditions:default": [],
     }),
@@ -5125,7 +5207,7 @@ v8_binary(
     features = ["-use_header_modules"],
     icu_defines = ["V8_INTL_SUPPORT"],
     linkopts = select({
-        "@v8//bazel/config:is_android": ["-llog"],
+        ":is_android_with_liblog": ["-llog"],
         "//conditions:default": [],
     }),
     deps = [
@@ -5154,7 +5236,7 @@ v8_binary(
         ":icu/v8_initializers_files",
     ],
     linkopts = select({
-        "@v8//bazel/config:is_android": ["-llog"],
+        ":is_android_with_liblog": ["-llog"],
         "//conditions:default": [],
     }),
     noicu_deps = [":v8_libshared_noicu"],

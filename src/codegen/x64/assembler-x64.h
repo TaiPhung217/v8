@@ -37,12 +37,17 @@
 #ifndef V8_CODEGEN_X64_ASSEMBLER_X64_H_
 #define V8_CODEGEN_X64_ASSEMBLER_X64_H_
 
+#include <bit>
+#include <cstddef>
+#include <cstring>
 #include <deque>
-#include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
+#include "absl/container/flat_hash_map.h"
 #include "src/base/export-template.h"
+#include "src/base/small-map.h"
 #include "src/codegen/assembler.h"
 #include "src/codegen/cpu-features.h"
 #include "src/codegen/jump-table-info.h"
@@ -481,15 +486,29 @@ class V8_EXPORT_PRIVATE Operand {
   V8_INLINE constexpr void set_disp8(int disp) {
     V8_ASSUME(memory_.len == 1 || memory_.len == 2);
     DCHECK(is_int8(disp));
-    memory_.buf[memory_.len] = disp;
-    memory_.len += sizeof(int8_t);
+    // Use constant offsets into {memory_.buf} so LLVM can scalarize the Operand
+    // into registers even when the base register is not constant.
+    if (memory_.len == 1) {
+      memory_.buf[1] = disp;
+      memory_.len = 2;
+    } else {
+      memory_.buf[2] = disp;
+      memory_.len = 3;
+    }
   }
 
   V8_INLINE void set_disp32(int disp) {
     V8_ASSUME(memory_.len == 1 || memory_.len == 2);
-    Address p = reinterpret_cast<Address>(&memory_.buf[memory_.len]);
-    WriteUnalignedValue(p, disp);
-    memory_.len += sizeof(int32_t);
+    // Use constant offsets into {memory_.buf} so _FORTIFY_SOURCE can prove the
+    // 4-byte copy is in bounds instead of emitting __memcpy_chk and spilling
+    // the Operand to the stack when the base register is not constant.
+    if (memory_.len == 1) {
+      memcpy(&memory_.buf[1], &disp, sizeof(disp));
+      memory_.len = 5;
+    } else {
+      memcpy(&memory_.buf[2], &disp, sizeof(disp));
+      memory_.len = 6;
+    }
   }
 
   union {
@@ -577,64 +596,47 @@ inline bool operator!=(Operand op, XMMRegister r) { return true; }
 
 #define ASSEMBLER_CMOV_INSTRUCTION_LIST(V) V(cfcmov)
 
-// Partial Constant Pool
-// Different from complete constant pool (like arm does), partial constant pool
-// only takes effects for shareable constants in order to reduce code size.
-// Partial constant pool does not emit constant pool entries at the end of each
-// code object. Instead, it keeps the first shareable constant inlined in the
-// instructions and uses rip-relative memory loadings for the same constants in
-// subsequent instructions. These rip-relative memory loadings will target at
-// the position of the first inlined constant. For example:
+// Partial constant pool for x64.
+// Unlike a full constant pool (as on Arm), which emits entries out of line,
+// x64 keeps the first load of a shareable 64-bit constant inline. Subsequent
+// loads with the same value and RelocInfo::Mode emit a 7-byte RIP-relative
+// load that reads from that first inline immediate. For example:
 //
-//  REX.W movq r10,0x7f9f75a32c20   ; 10 bytes
-//  …
-//  REX.W movq r10,0x7f9f75a32c20   ; 10 bytes
-//  …
+//   movq r10, 0x7f9f75a32c20      ; 10 bytes
+//   ...
+//   movq r10, 0x7f9f75a32c20      ; 10 bytes
 //
-// turns into
+// turns into:
 //
-//  REX.W movq r10,0x7f9f75a32c20   ; 10 bytes
-//  …
-//  REX.W movq r10,[rip+0xffffff96] ; 7 bytes
-//  …
-
+//   movq r10, 0x7f9f75a32c20      ; 10 bytes
+//   ...
+//   movq r10, [rip + 0xffffff96]  ; 7 bytes
 class ConstPool {
  public:
-  explicit ConstPool(Assembler* assm) : assm_(assm) {}
-  // Returns true when partial constant pool is valid for this entry.
-  bool TryRecordEntry(intptr_t data, RelocInfo::Mode mode);
-  bool IsEmpty() const { return entries_.empty(); }
-
-  void PatchEntries();
-  // Discard any pending pool entries.
-  void Clear();
+  // Returns the Label for the constant {data, mode}, or nullptr if the pool is
+  // disabled or does not handle {mode}. On the first occurrence, the returned
+  // Label is unbound and must be bound immediately (never linked). Subsequent
+  // calls may move entries and invalidate earlier pointers.
+  Label* TryGetOrCreateLabel(int64_t data,
+                             RelocInfo::Mode mode) V8_LIFETIME_BOUND;
 
  private:
-  // Adds a shared entry to entries_. Returns true if this is not the first time
-  // we add this entry, false otherwise.
-  bool AddSharedEntry(uint64_t data, int offset);
+  // Key entries by both bit pattern and relocation mode so a shared inline
+  // immediate slot's relocation is neither dropped nor applied to unrelated
+  // loads (such as raw integer literals sharing bits with an external ref).
+  struct EntryKey {
+    int64_t data;
+    RelocInfo::Mode mode;
 
-  // Check if the instruction is a rip-relative move.
-  bool IsMoveRipRelative(Address instr);
+    bool operator==(const EntryKey&) const = default;
 
-  Assembler* assm_;
+    template <typename H>
+    friend H AbslHashValue(H h, const EntryKey& key) {
+      return H::combine(std::move(h), key.data, key.mode);
+    }
+  };
 
-  // Values, pc offsets of entries.
-  std::multimap<uint64_t, int> entries_;
-
-  // Number of bytes taken up by the displacement of rip-relative addressing.
-  static constexpr int kRipRelativeDispSize = 4;  // 32-bit displacement.
-  // Distance between the address of the displacement in the rip-relative move
-  // instruction and the head address of the instruction.
-  static constexpr int kMoveRipRelativeDispOffset =
-      3;  // REX Opcode ModRM Displacement
-  // Distance between the address of the imm64 in the 'movq reg, imm64'
-  // instruction and the head address of the instruction.
-  static constexpr int kMoveImm64Offset = 2;  // REX Opcode imm64
-  // A mask for rip-relative move instruction.
-  static constexpr uint32_t kMoveRipRelativeMask = 0x00C7FFFB;
-  // The bits for a rip-relative move instruction after mask.
-  static constexpr uint32_t kMoveRipRelativeInstr = 0x00058B48;
+  base::SmallMap<absl::flat_hash_map<EntryKey, Label>, 8> entries_;
 };
 
 namespace regexp {
@@ -648,9 +650,11 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // The relocation writer's position must be kGap bytes above the end of
   // the generated instructions. This leaves enough space for the
   // longest possible x64 instruction, 15 bytes, and the longest possible
-  // relocation information encoding, RelocInfoWriter::kMaxLength == 16.
+  // relocation information encoding, RelocInfoWriter::kMaxSize == 15.
   // (There is a 15 byte limit on x64 instruction length that rules out some
-  // otherwise valid instructions.)
+  // otherwise valid instructions.) It also covers fixed-width 8-byte stores
+  // starting at the ModR/M byte in emit_operand when the buffer allows writes
+  // past pc_ (ModR/M offset + 8 <= kGap - RelocInfoWriter::kMaxSize).
   // This allows for a single, fast space check per instruction.
   static constexpr int kGap = 32;
   static_assert(AssemblerBase::kMinimalBufferSize >= 2 * kGap);
@@ -810,20 +814,20 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // - Instructions on 64-bit (quadword) operands/registers use 'q'.
   // - Instructions on operands/registers with pointer size use 'p'.
 
-#define DECLARE_INSTRUCTION(instruction)    \
-  template <typename... Ps>                 \
-  void instruction##_tagged(Ps... ps) {     \
-    emit_##instruction(ps..., kTaggedSize); \
-  }                                         \
-                                            \
-  template <typename... Ps>                 \
-  void instruction##l(Ps... ps) {           \
-    emit_##instruction(ps..., kInt32Size);  \
-  }                                         \
-                                            \
-  template <typename... Ps>                 \
-  void instruction##q(Ps... ps) {           \
-    emit_##instruction(ps..., kInt64Size);  \
+#define DECLARE_INSTRUCTION(instruction)          \
+  template <typename... Ps>                       \
+  V8_INLINE void instruction##_tagged(Ps... ps) { \
+    emit_##instruction(ps..., kTaggedSize);       \
+  }                                               \
+                                                  \
+  template <typename... Ps>                       \
+  V8_INLINE void instruction##l(Ps... ps) {       \
+    emit_##instruction(ps..., kInt32Size);        \
+  }                                               \
+                                                  \
+  template <typename... Ps>                       \
+  V8_INLINE void instruction##q(Ps... ps) {       \
+    emit_##instruction(ps..., kInt64Size);        \
   }
   ASSEMBLER_INSTRUCTION_LIST(DECLARE_INSTRUCTION)
 #undef DECLARE_INSTRUCTION
@@ -953,8 +957,6 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   //    |   pc_offset + inst_size
   //    pc_offset
   void AlignForJCCErratum(int inst_size);
-
-  void emit_trace_instruction(Immediate markid);
 
   // Aligns code to something that's optimal for a jump target for the platform.
   void CodeTargetAlign();
@@ -3201,12 +3203,6 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
   void WriteBuiltinJumpTableEntry(Label* label, int table_pos);
 
-  // Patch entries for partial constant pool.
-  void PatchConstPool();
-
-  // Check if use partial constant pool for this rmode.
-  static bool UseConstPoolFor(RelocInfo::Mode rmode);
-
   // Check if there is less than kGap bytes available in the buffer.
   // If this is the case, we need to grow the buffer before emitting
   // an instruction or relocation information.
@@ -3280,7 +3276,14 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // The high bit of reg is used for REX.R, the high bit of op's base
   // register is used for REX.B, and the high bit of op's index register
   // is used for REX.X.  REX.W is set.
-  inline void emit_rex_64(Register reg, Operand op);
+  // The five {Register, Operand} REX helpers below are defined here rather than
+  // in assembler-x64-inl.h because inline {emit_mov} calls them from callers
+  // that omit assembler-x64-inl.h (e.g. macro-assembler-x64.cc).
+  inline void emit_rex_64(Register reg, Operand op) {
+    DCheckNotExtendedGpr(reg);
+    DCheckNotExtendedGpr(op);
+    emit(0x48 | reg.high_bit() << 2 | op.rex());
+  }
   inline void emit_rex_64(XMMRegister reg, Operand op);
 
   // Emits a REX prefix that encodes a 64-bit operand size and
@@ -3324,7 +3327,12 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // register is used for REX.B, and the high bit of op's index register
   // is used for REX.X.  REX.W is cleared.  If no REX bits are set, nothing
   // is emitted.
-  inline void emit_optional_rex_32(Register reg, Operand op);
+  inline void emit_optional_rex_32(Register reg, Operand op) {
+    DCheckNotExtendedGpr(reg);
+    DCheckNotExtendedGpr(op);
+    uint8_t rex_bits = reg.high_bit() << 2 | op.rex();
+    if (rex_bits != 0) emit(0x40 | rex_bits);
+  }
 
   // As for emit_optional_rex_32(Register, Register), except that
   // the registers are XMM registers.
@@ -3366,12 +3374,18 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
                                Rex2W w);
   // As emit_rex2_prefix(Register, Register, Rex2MapID, Rex2W), but encodes
   // the REX2.X3/B3/X4/B4 extension bits from an Operand.
-  inline void emit_rex2_prefix(Register reg, Operand op, Rex2MapID m, Rex2W w);
+  inline void emit_rex2_prefix(Register reg, Operand op, Rex2MapID m, Rex2W w) {
+    emit(0xD5);
+    emit(m | reg.bit4() << 6 | op.rex2() << 4 | w | reg.high_bit() << 2 |
+         op.rex());
+  }
 
   // Emits a REX2 prefix with W=1 (64-bit operand size).
   // High bit of reg goes to REX2.R3/R4, high bit of rm_reg goes to REX2.B3/B4.
   inline void emit_rex2_64(Register reg, Register rm_reg, Rex2MapID m);
-  inline void emit_rex2_64(Register reg, Operand op, Rex2MapID m);
+  inline void emit_rex2_64(Register reg, Operand op, Rex2MapID m) {
+    emit_rex2_prefix(reg, op, m, kRex2W1);
+  }
   // As emit_rex2_64(Register, Register, Rex2MapID), but encodes a single
   // register in the rm field (reg field uses rax as an unused placeholder).
   inline void emit_rex2_64(Register reg, Rex2MapID m);
@@ -3380,7 +3394,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // Emits a REX2 prefix with W=0 (32-bit operand size).
   // High bit of reg goes to REX2.R3/R4, high bit of rm_reg goes to REX2.B3/B4.
   inline void emit_rex2_32(Register reg, Register rm_reg, Rex2MapID m);
-  inline void emit_rex2_32(Register reg, Operand op, Rex2MapID m);
+  inline void emit_rex2_32(Register reg, Operand op, Rex2MapID m) {
+    emit_rex2_prefix(reg, op, m, kRex2W0);
+  }
   // As emit_rex2_32(Register, Register, Rex2MapID), but encodes a single
   // register in the rm field (reg field uses rax as an unused placeholder).
   inline void emit_rex2_32(Register reg, Rex2MapID m);
@@ -3730,18 +3746,25 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
   // 1- or 4-byte offset for a memory operand.  Also encodes
   // the second operand of the operation, a register or operation
   // subcode, into the reg field of the ModR/M byte.
-  void emit_operand(Register reg, Operand adr) {
+  inline void emit_operand(Register reg, Operand adr) {
     emit_operand(reg.low_bits(), adr);
   }
 
   // Emit the ModR/M byte, and optionally the SIB byte and
   // 1- or 4-byte offset for a memory operand.
   // Also used to encode a three-bit opcode extension into the ModR/M byte.
-  void emit_operand(int rm, Operand adr);
+  inline void emit_operand(int code, Operand adr);
+
+  // Exact-length slow path used for buffers that disallow writes past {pc_}
+  // (e.g., external patching buffers) where writing past {pc_ + length} could
+  // clobber live bytes.
+  V8_NOINLINE V8_PRESERVE_MOST void emit_operand_exact(uint64_t bytes,
+                                                       size_t length);
 
   // Emit a RIP-relative operand.
   // Also used to encode a three-bit opcode extension into the ModR/M byte.
-  V8_NOINLINE void emit_label_operand(int rm, Label* label, int addend = 0);
+  V8_NOINLINE V8_PRESERVE_MOST void emit_label_operand(int rm, Label* label,
+                                                       int addend = 0);
 
   // Emit a ModR/M byte with registers coded in the reg and rm_reg fields.
   void emit_modrm(Register reg, Register rm_reg) {
@@ -4219,9 +4242,9 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
   void emit_lea(Register V8_REG_OUT dst, Operand src, int size);
 
-  void emit_mov(Register V8_REG_OUT dst, Operand src, int size);
+  V8_INLINE void emit_mov(Register V8_REG_OUT dst, Operand src, int size);
   void emit_mov(Register V8_REG_OUT dst, Register src, int size);
-  void emit_mov(Operand dst, Register src, int size);
+  V8_INLINE void emit_mov(Operand dst, Register src, int size);
   void emit_mov(Register V8_REG_OUT dst, Immediate value, int size);
   void emit_mov(Operand dst, Immediate value, int size);
   void emit_mov(Register V8_REG_OUT dst, Immediate64 value, int size);
@@ -4422,8 +4445,6 @@ class V8_EXPORT_PRIVATE Assembler : public AssemblerBase {
 
   ConstPool constpool_;
 
-  friend class ConstPool;
-
   JumpTableInfoWriter builtin_jump_table_info_writer_;
 
 #if defined(V8_OS_WIN_X64)
@@ -4522,6 +4543,58 @@ class EnsureSpace {
   int space_before_;
 #endif
 };
+
+inline void Assembler::emit_operand(int code, Operand adr) {
+  // Redirect to {emit_label_operand} if {adr} contains a label.
+  if (V8_UNLIKELY(adr.is_label_operand())) {
+    emit_label_operand(code, adr.label().label, adr.label().addend);
+    return;
+  }
+
+  const size_t length = adr.memory().len;
+  V8_ASSUME(1 <= length && length <= 6);
+  V8_ASSUME(0 <= code && code <= 7);
+  DCHECK_EQ((adr.memory().buf[0] & 0x38), 0);
+
+  // Load the first 8 bytes of {MemoryOperand} into a register and shift past
+  // {is_label_operand} and {rex} so {buf[0..5]} sits in the low 48 bits,
+  // avoiding stack spills and store-to-load forwarding stalls.
+  static_assert(std::endian::native == std::endian::little);
+  static_assert(offsetof(Operand::MemoryOperand, buf) == 2);
+  static_assert(sizeof(Operand::MemoryOperand::buf) == 6);
+  static_assert(offsetof(Operand::MemoryOperand, len) == 8);
+  uint64_t raw;
+  memcpy(&raw, &adr.memory(), sizeof(raw));
+  uint64_t bytes = (raw >> 16) | static_cast<uint64_t>(code << 3);
+
+  uint8_t* dst = pc_;
+  // When the buffer allows scratch writes past pc_, EnsureSpace guarantees at
+  // least kGap == 32 unused bytes before reloc_info_writer.pos(), so a single
+  // 8-byte unaligned store avoids branching on {length}. External/patching
+  // buffers take the exact-length path to avoid clobbering live bytes past
+  // {dst + length}.
+  if (V8_LIKELY(buffer_allows_writes_past_pc())) {
+    DCHECK_GE(available_space(), static_cast<int>(sizeof(bytes)));
+    WriteUnalignedValue<uint64_t>(reinterpret_cast<Address>(dst), bytes);
+    pc_ = dst + length;
+  } else {
+    emit_operand_exact(bytes, length);
+  }
+}
+
+V8_INLINE void Assembler::emit_mov(Register dst, Operand src, int size) {
+  EnsureSpace ensure_space(this);
+  emit_rex2_or_rex(dst, src, size);
+  emit(0x8B);
+  emit_operand(dst, src);
+}
+
+V8_INLINE void Assembler::emit_mov(Operand dst, Register src, int size) {
+  EnsureSpace ensure_space(this);
+  emit_rex2_or_rex(src, dst, size);
+  emit(0x89);
+  emit_operand(src, dst);
+}
 
 }  // namespace internal
 }  // namespace v8

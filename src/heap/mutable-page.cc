@@ -49,12 +49,14 @@ MutablePage::MutablePage(Heap* heap, BaseSpace* space, size_t chunk_size,
   static constexpr auto kOffsetOfLastFastField =
       offsetof(MutablePage, slot_set_) +
       sizeof(SlotSet*) * RememberedSetType::OLD_TO_NEW;
-  // This assert is merely necessary but not sufficient to guarantee that the
-  // fields sit on the same cacheline as the metadata object itself is
-  // dynamically allocated without alignment restrictions.
-  static_assert(
-      kOffsetOfFirstFastField / std::hardware_destructive_interference_size ==
-      kOffsetOfLastFastField / std::hardware_destructive_interference_size);
+  // The fast fields can span multiple blocks for interference sizes below 64.
+  // Even when the check passes, the metadata object's allocation does not
+  // guarantee cache-line alignment.
+  static constexpr size_t kInterferenceSize =
+      std::hardware_destructive_interference_size;
+  static_assert(kInterferenceSize < 64 ||
+                kOffsetOfFirstFastField / kInterferenceSize ==
+                    kOffsetOfLastFastField / kInterferenceSize);
 }
 
 // static
@@ -97,8 +99,7 @@ MemoryChunk::MainThreadFlags MutablePage::ComputeInitialFlags(
   } else {
     flags |= OldGenerationPageFlags(is_marking, space);
     if (!IsAnyLargeSpace(space) &&
-        heap()->incremental_marking()->black_allocation() &&
-        v8_flags.black_allocated_pages) {
+        heap()->incremental_marking()->black_allocation()) {
       // Disable the write barrier for objects pointing to this page. We don't
       // need to trigger the barrier for pointers to old black-allocated pages,
       // since those are never considered for evacuation. However, we have to
@@ -246,7 +247,7 @@ int MutablePage::ComputeFreeListsLength() {
 }
 
 void MutablePage::ClearLiveness() {
-  marking_bitmap()->Clear<AccessMode::NON_ATOMIC>();
+  marking_bitmap()->Clear();
   SetLiveBytes(0);
 }
 

@@ -29,6 +29,7 @@
 #include "src/interpreter/bytecodes.h"
 #include "src/interpreter/interpreter-intrinsics.h"
 #include "src/maglev/maglev-basic-block.h"
+#include "src/maglev/maglev-call-site-info.h"
 #include "src/maglev/maglev-compilation-info.h"
 #include "src/maglev/maglev-compilation-unit.h"
 #include "src/maglev/maglev-graph-labeller.h"
@@ -52,52 +53,6 @@ class MaglevGraphBuilder;
 
 template <typename ReducerT>
 class MapInference;
-
-struct CatchBlockDetails {
-  BasicBlockRef* ref = nullptr;
-  MaglevGraphBuilder* handler_builder = nullptr;
-  bool exception_handler_was_used = false;
-  bool block_already_exists = false;
-  int deopt_frame_distance = 0;
-};
-
-struct MaglevCallerDetails {
-  base::Vector<ValueNode*> arguments;
-  DeoptFrame* deopt_frame;
-  KnownNodeAspects::Ptr known_node_aspects;
-  LoopEffects* loop_effects;
-  ZoneUnorderedMap<KnownNodeAspects::LoadedContextSlotsKey, Node*>
-      unobserved_context_slot_stores;
-  CatchBlockDetails catch_block;
-  int loop_depth;
-  int peeled_iteration_count;
-  bool is_eager_inline;
-  bool is_small_function;
-  float call_frequency;
-  InliningTreeDebugInfo* parent_inlining_tree_debug_info;
-
-  void UnwrapArguments() {
-    for (ValueNode*& arg : arguments) {
-      arg = arg->Unwrap();
-    }
-  }
-
-  void CheckArgumentsAreUnwrapped() const {
-#ifdef DEBUG
-    for (ValueNode* arg : arguments) {
-      DCHECK(!arg->is_conversion() && !arg->Is<Identity>());
-    }
-#endif
-  }
-};
-
-struct MaglevCallSiteInfo {
-  MaglevCallerDetails caller_details;
-  CallKnownJSFunction* generic_call_node;
-  compiler::FeedbackCellRef feedback_cell;
-  float score;
-  int bytecode_length;
-};
 
 class MaglevGraphBuilder {
  public:
@@ -300,9 +255,6 @@ class MaglevGraphBuilder {
 
   template <bool is_possible_map_change = true>
   void ResetBuilderCachedState();
-
-  static SpeculationMode GetSpeculationMode(
-      compiler::JSHeapBroker* broker, compiler::FeedbackSource feedback_source);
 
  private:
   friend class Subgraph<MaglevGraphBuilder>;
@@ -695,7 +647,6 @@ class MaglevGraphBuilder {
   std::optional<uint32_t> TryGetUint32Constant(ValueNode* value);
   std::optional<Float64> TryGetFloat64Constant(ValueNode* value,
                                                NodeType assumed_input_type);
-  MaybeHandle<String> TryGetStringConstant(ValueNode* value);
 
   // Get an Int32 representation node whose value is equivalent to the given
   // node.
@@ -946,18 +897,6 @@ class MaglevGraphBuilder {
                                     CallArguments& args);
   MAGLEV_GRAPH_BUILDER_REDUCED_BUILTINS(DEFINE_BUILTIN_REDUCER)
 #undef DEFINE_BUILTIN_REDUCER
-
-  static constexpr bool IsReducibleBuiltin(Builtin builtin) {
-    switch (builtin) {
-#define CASE(Name, ...) case Builtin::k##Name:
-      MAGLEV_REDUCER_BUILTIN(CASE)
-      MAGLEV_GRAPH_BUILDER_REDUCED_BUILTINS(CASE)
-#undef CASE
-      return true;
-      default:
-        return false;
-    }
-  }
 
   using InitialCallback = base::FunctionRef<ReduceResult(ValueNode*)>;
   using ProcessElementCallback =
@@ -1496,6 +1435,9 @@ class MaglevGraphBuilder {
       compiler::FeedbackSource const& feedback_source,
       compiler::AccessMode access_mode,
       GenericAccessFunc&& build_generic_access);
+  MaybeReduceResult TryBuildHomomorphicLoadWithKnownMaps(
+      ValueNode* receiver, ValueNode* lookup_start_object,
+      compiler::NameRef name, compiler::FeedbackSource const& feedback_source);
   template <typename GenericAccessFunc>
   MaybeReduceResult TryBuildHomomorphicNamedAccess(
       ValueNode* receiver, ValueNode* lookup_start_object,
@@ -1615,11 +1557,8 @@ class MaglevGraphBuilder {
   ReduceResult ConvertForStoring(ValueNode* node, ElementsKind kind);
 
   bool IsEscaping(Allocation* allocation);
-
-  void AddDeoptUse(ValueNode* node);
-  void AddMaterializedDeoptUse(ValueNode* node);
-
-  void AddDeoptUseToScopeData(const DeoptFrame::FrameData& data);
+  void MarkSloppyDeoptParametersEscaped(const DeoptFrame& top_frame);
+  void ForceEscapeInlinedArguments();
 
   DeoptFrame* RecursivelyWrapDeoptFrameWithContinuations(
       const DeoptFrame& frame,
@@ -1910,6 +1849,8 @@ class MaglevGraphBuilder {
   LocalIsolate* const local_isolate_;
   MaglevCompilationUnit* const compilation_unit_;
   MaglevCallerDetails* caller_details_;
+  // Whether MarkSloppyDeoptParametersEscaped has walked the caller's frames.
+  bool caller_deopt_frames_marked_escaped_ = false;
   InliningTreeDebugInfo* current_inlining_tree_debug_info_ = nullptr;
 
   // Cache the heap broker since we access it a bunch.
@@ -2121,6 +2062,8 @@ class MaglevGraphBuilder {
   bool is_resumable_function_ = false;
   // True if a resumable function may change its current context.
   bool resumable_context_may_change_ = true;
+  // The context that the function is entered with.
+  ValueNode* initial_context_ = nullptr;
   // True if suspends after the initial yield of a generator may skip storing
   // parameters that are never assigned.
   bool can_skip_unassigned_param_stores_ = false;
@@ -2166,6 +2109,13 @@ void MaglevGraphBuilder::MarkPossibleSideEffect(NodeT* node) {
 
   // Don't do anything for nodes without side effects.
   if constexpr (!NodeT::kProperties.can_write()) return;
+
+  // Only nodes that can call user JS matter here, and those can throw.
+  if constexpr (NodeT::kProperties.can_throw()) {
+    if (graph_->has_allocations()) {
+      MarkSloppyDeoptParametersEscaped(node->lazy_deopt_info()->top_frame());
+    }
+  }
 
   if (is_loop_effect_tracking()) {
     if constexpr (IsElementsArrayWrite(Node::opcode_of<NodeT>)) {

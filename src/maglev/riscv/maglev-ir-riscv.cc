@@ -173,22 +173,15 @@ void BuiltinStringFromCharCode::GenerateCode(MaglevAssembler* masm,
   }
 }
 
-void InlinedAllocation::SetValueLocationConstraints() {
-  UseRegister(AllocationBlockInput());
-  if (offset() == 0) {
-    DefineSameAsFirst(this);
-  } else {
-    DefineAsRegister(this);
-  }
+void SubAllocation::SetValueLocationConstraints() {
+  UseRegister(BaseAllocationInput());
+  DefineAsRegister(this);
 }
 
-void InlinedAllocation::GenerateCode(MaglevAssembler* masm,
-                                     const ProcessingState& state) {
-  Register out = ToRegister(result());
-  Register value = ToRegister(AllocationBlockInput());
-  if (offset() != 0) {
-    __ AddWord(out, value, Operand(offset()));
-  }
+void SubAllocation::GenerateCode(MaglevAssembler* masm,
+                                 const ProcessingState& state) {
+  __ AddWord(ToRegister(result()), ToRegister(BaseAllocationInput()),
+             Operand(offset()));
 }
 
 void ArgumentsLength::SetValueLocationConstraints() { DefineAsRegister(this); }
@@ -1101,19 +1094,6 @@ void ChangeFloat64ToHoleyFloat64::GenerateCode(MaglevAssembler* masm,
   // interpretation in the HoleyFloat64 representation, so we need to canicalize
   // those before changing representation.
   __ FPUCanonicalizeNaN(ToDoubleRegister(result()),
-                        ToDoubleRegister(ValueInput()));
-}
-
-void Float64ToSilencedFloat64::SetValueLocationConstraints() {
-  UseRegister(ValueInput());
-  DefineSameAsFirst(this);
-}
-
-void Float64ToSilencedFloat64::GenerateCode(MaglevAssembler* masm,
-                                            const ProcessingState& state) {
-  // The hole value is a signalling NaN, so just silence it to get the
-  // float64 value.
-  __ FPUCanonicalizeNaN(ToDoubleRegister(this->result()),
                         ToDoubleRegister(ValueInput()));
 }
 

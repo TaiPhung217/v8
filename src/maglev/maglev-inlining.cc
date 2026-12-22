@@ -9,6 +9,8 @@
 
 #include "src/base/logging.h"
 #include "src/execution/local-isolate.h"
+#include "src/maglev/maglev-call-site-info.h"
+#include "src/maglev/maglev-graph-builder.h"
 #include "src/maglev/maglev-graph-optimizer.h"
 #include "src/maglev/maglev-graph-processor.h"
 #include "src/maglev/maglev-ir.h"
@@ -190,9 +192,6 @@ bool MaglevInliner::Run() {
     ChooseNextCallSite()->caller_details.known_node_aspects.reset();
   }
   if (!result) return false;
-
-  // Clear conversion, identities and ReturnedValues uses from deopt frames.
-  graph_->UnwrapDeoptFrames();
   return true;
 }
 
@@ -335,10 +334,6 @@ MaglevInliner::InliningResult MaglevInliner::BuildInlineFunction(
   // Set the inner graph builder to build in the truncated call block.
   inner_graph_builder.set_current_block(call_block);
 
-  // TODO(victorgomes): Fix use count. BuildInlineFunction uses the nodes from
-  // caller_details.arguments as input instead of the call_node inputs. But we
-  // remove the uses from the call node_inputs when overwriting the returned
-  // value.
   ReduceResult result = inner_graph_builder.BuildInlineFunction(
       caller_deopt_frame->GetSourcePosition(), context, function,
       call_node->NewTargetInput().node()->Unwrap());
@@ -481,41 +476,27 @@ void MaglevInliner::UpdatePredecessorsOf(BasicBlock* block,
 
 ProcessResult ReturnedValueRepresentationSelector::Process(
     ReturnedValue* node, const ProcessingState& state) {
-  if (!node->is_used()) {
-    return ProcessResult::kRemove;
-  }
   // TODO(victorgomes): Use KNA to create better conversion nodes?
   ValueNode* input = node->input(0).node()->UnwrapAliases();
   switch (input->value_representation()) {
     case ValueRepresentation::kInt32:
-      node->OverwriteWith<Int32ToNumber>()->SetMode(
-          NumberConversionMode::kCanonicalizeSmi);
+      node->OverwriteWith<Int32ToNumber>();
       break;
     case ValueRepresentation::kUint32:
       node->OverwriteWith<Uint32ToNumber>();
       break;
     case ValueRepresentation::kFloat64:
       node->OverwriteWith<Float64ToTagged>();
-      // Note: it's important to use kCanonicalizeSmi here so that CheckSmis can
-      // be replaced by CheckSmiSizedInt32 while having the guarantee that
-      // re-tagged version of this node will indeed be Smis (and not Smi-sized
-      // HeapNumbers).
-      node->Cast<Float64ToTagged>()->SetMode(
-          NumberConversionMode::kCanonicalizeSmi);
       break;
     case ValueRepresentation::kHoleyFloat64:
       node->OverwriteWith<HoleyFloat64ToTagged>();
-      // Note: it's important to use kCanonicalizeSmi here so that CheckSmis can
-      // be replaced by CheckSmiSizedInt32 while having the guarantee that
-      // re-tagged version of this node will indeed be Smis (and not Smi-sized
-      // HeapNumbers).
-      node->Cast<HoleyFloat64ToTagged>()->SetMode(
-          NumberConversionMode::kCanonicalizeSmi);
       break;
     case ValueRepresentation::kIntPtr:
       node->OverwriteWith<IntPtrToNumber>();
       break;
-    case ValueRepresentation::kTagged:
+    case ValueRepresentation::kAnyTagged:
+    case ValueRepresentation::kTaggedSigned:
+    case ValueRepresentation::kTaggedPointer:
     case ValueRepresentation::kRawPtr:
     case ValueRepresentation::kNone:
       UNREACHABLE();

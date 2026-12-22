@@ -5,6 +5,7 @@
 #ifndef V8_MAGLEV_MAGLEV_KNA_PROCESSOR_H_
 #define V8_MAGLEV_MAGLEV_KNA_PROCESSOR_H_
 
+#include <algorithm>
 #include <type_traits>
 
 #include "src/base/base-export.h"
@@ -180,6 +181,11 @@ class RecomputeKnownNodeAspectsProcessor {
   void PostPhiProcessing() {}
 
   void ProcessThrowingNode(NodeBase* node, bool mark_handler_reachable = true) {
+    ProcessThrowingNode(node, mark_handler_reachable, known_node_aspects());
+  }
+
+  void ProcessThrowingNode(NodeBase* node, bool mark_handler_reachable,
+                           KnownNodeAspects& kna) {
     DCHECK(node->properties().can_throw());
     ExceptionHandlerInfo* info = node->exception_handler_info();
     if (info->HasExceptionHandler() && !info->ShouldLazyDeopt()) {
@@ -201,7 +207,7 @@ class RecomputeKnownNodeAspectsProcessor {
         ValueNode* value = throw_if_hole->ValueInput().node();
         if (auto* load = value->TryCast<LoadContextSlotNoCells>();
             load && load->maybe_assigned() == kNotAssigned) {
-          ValueNode*& slot = known_node_aspects().GetContextCachedValue(
+          ValueNode*& slot = kna.GetContextCachedValue(
               load->input(0).node(), load->offset(), kNotAssigned);
           if (slot == value) {
             cached_load = load;
@@ -209,10 +215,10 @@ class RecomputeKnownNodeAspectsProcessor {
           }
         }
       }
-      Merge(/*pred=*/nullptr, exception_handler);
+      Merge(/*pred=*/nullptr, exception_handler, kna);
       if (cached_load) {
-        known_node_aspects().GetContextCachedValue(
-            cached_load->input(0).node(), cached_load->offset(), kNotAssigned) =
+        kna.GetContextCachedValue(cached_load->input(0).node(),
+                                  cached_load->offset(), kNotAssigned) =
             cached_load;
       }
     }
@@ -220,9 +226,12 @@ class RecomputeKnownNodeAspectsProcessor {
 
   template <IsNodeT NodeT>
   ProcessResult Process(NodeT* node, const ProcessingState& state) {
-    if (IsDead(node)) return ProcessResult::kContinue;
     current_node_ = node;
-    MarkPossibleSideEffect(node);
+    if constexpr (!std::is_same_v<NodeT, TransitionElementsKind>) {
+      MarkPossibleSideEffect(node);
+    } else {
+      static_assert(!TransitionElementsKind::kProperties.can_throw());
+    }
     if constexpr (NodeT::kProperties.can_throw()) {
       ProcessThrowingNode(node);
     }
@@ -240,6 +249,24 @@ class RecomputeKnownNodeAspectsProcessor {
     return ProcessResult::kContinue;
   }
 
+  ProcessResult Process(BranchIfSmi* node, const ProcessingState& state) {
+    // Mirror the graph builder's edge refinements so post-peeling merge phis
+    // preserve !Smi when CheckHeapObject was elided on the false path.
+    // MaglevGraphOptimizer::VisitBranchIfSmi folds contradictory branches
+    // first, so neither EnsureType can contradict here.
+    ValueNode* input = node->ConditionInput().node();
+    return ProcessBranch(
+        node, state,
+        [&](KnownNodeAspects& kna) {
+          CHECK_NE(kna.EnsureType(broker(), input, NodeType::kSmi),
+                   EnsureTypeResult::kContradiction);
+        },
+        [&](KnownNodeAspects& kna) {
+          CHECK_NE(kna.EnsureType(broker(), input, NodeType::kAnyHeapObject),
+                   EnsureTypeResult::kContradiction);
+        });
+  }
+
   ProcessResult Process(BranchControlNode* node, const ProcessingState& state) {
     BasicBlock* pred = state.block();
     Merge(pred, node->if_true());
@@ -248,12 +275,12 @@ class RecomputeKnownNodeAspectsProcessor {
   }
 
   ProcessResult Process(Jump* node, const ProcessingState& state) {
-    MergeFromDeadSource(state.block(), node->target());
+    MergeFromDeadSource(state, node->target());
     return ProcessResult::kContinue;
   }
 
   ProcessResult Process(CheckpointedJump* node, const ProcessingState& state) {
-    MergeFromDeadSource(state.block(), node->target());
+    MergeFromDeadSource(state, node->target());
     return ProcessResult::kContinue;
   }
 
@@ -328,7 +355,8 @@ class RecomputeKnownNodeAspectsProcessor {
   // Records each non-loop phi input's type in its predecessor's outgoing KNA
   // before KnownNodeAspects::Merge destructively intersects node_infos_ across
   // predecessors.
-  void RecordIncomingPhiTypes(BasicBlock* pred, BasicBlock* block) {
+  void RecordIncomingPhiTypes(BasicBlock* pred, BasicBlock* block,
+                              const KnownNodeAspects& kna) {
     if (block->is_loop() || block->is_exception_handler_block() ||
         !block->has_phi() || block->predecessor_count() <= 1) {
       return;
@@ -342,8 +370,7 @@ class RecomputeKnownNodeAspectsProcessor {
     CHECK_EQ(block->predecessor_at(pred_id), pred);
     for (Phi* phi : *block->state()->phis()) {
       ValueNode* input = phi->input_node(pred_id)->UnwrapAliases();
-      NodeType input_type =
-          known_node_aspects_->GetTypeUnchecked(broker(), input);
+      NodeType input_type = kna.GetTypeUnchecked(broker(), input);
       auto [it, inserted] = incoming_phi_types_.emplace(phi, input_type);
       if (!inserted) {
         it->second = UnionType(it->second, input_type);
@@ -351,29 +378,65 @@ class RecomputeKnownNodeAspectsProcessor {
     }
   }
 
-  template <bool kFromDeadSource = false>
-  void Merge(BasicBlock* pred, BasicBlock* block) {
+  // Consuming merge: moves `kna` into `block` (or installs it as the active
+  // KNA when `block` is the stateless fallthrough block processed next).
+  void Merge(const ProcessingState& state, BasicBlock* block,
+             KnownNodeAspects::Ptr kna) {
+    BasicBlock* pred = state.block();
     if (block->is_edge_split_block()) {
       DCHECK_EQ(block->predecessor(), pred);
-      KnownNodeAspects::Ptr kna = kFromDeadSource
-                                      ? std::move(known_node_aspects_)
-                                      : known_node_aspects_->Clone();
-      CHECK(edge_split_kna_.emplace(block, std::move(kna)).second);
+      bool inserted = edge_split_kna_.emplace(block, std::move(kna)).second;
+      CHECK(inserted);
+      return;
+    }
+    // If we don't have state, this must be the fallthrough basic block.
+    if (!block->has_state()) {
+      DCHECK_EQ(block, state.next_block());
+      DCHECK_NULL(known_node_aspects_);
+      known_node_aspects_ = std::move(kna);
+      return;
+    }
+    RecordIncomingPhiTypes(pred, block, *kna);
+    block->state()->MergeNodeAspects(zone(), std::move(kna));
+  }
+
+  void Merge(BasicBlock* pred, BasicBlock* block) {
+    Merge(pred, block, *known_node_aspects_);
+  }
+
+  void Merge(BasicBlock* pred, BasicBlock* block, const KnownNodeAspects& kna) {
+    if (block->is_edge_split_block()) {
+      DCHECK_EQ(block->predecessor(), pred);
+      bool inserted = edge_split_kna_.emplace(block, kna.Clone()).second;
+      CHECK(inserted);
       return;
     }
     // If we don't have state, this must be a fallthrough basic block.
     if (!block->has_state()) return;
-    RecordIncomingPhiTypes(pred, block);
-    if constexpr (kFromDeadSource) {
-      block->state()->MergeNodeAspects(zone(), std::move(known_node_aspects_));
-    } else {
-      block->state()->MergeNodeAspects(zone(), *known_node_aspects_);
-    }
+    RecordIncomingPhiTypes(pred, block, kna);
+    block->state()->MergeNodeAspects(zone(), kna);
   }
 
   // Like Merge, but consume known_node_aspects_ instead of copying it.
-  void MergeFromDeadSource(BasicBlock* pred, BasicBlock* block) {
-    Merge</*kFromDeadSource=*/true>(pred, block);
+  void MergeFromDeadSource(const ProcessingState& state, BasicBlock* block) {
+    Merge(state, block, std::move(known_node_aspects_));
+  }
+
+  template <typename RefineTrue, typename RefineFalse>
+  ProcessResult ProcessBranch(BranchControlNode* node,
+                              const ProcessingState& state,
+                              RefineTrue&& refine_true,
+                              RefineFalse&& refine_false) {
+    BasicBlock* if_true = node->if_true();
+    BasicBlock* if_false = node->if_false();
+    DCHECK_NE(if_true, if_false);
+    KnownNodeAspects::Ptr true_kna = known_node_aspects_->Clone();
+    KnownNodeAspects::Ptr false_kna = std::move(known_node_aspects_);
+    refine_true(*true_kna);
+    refine_false(*false_kna);
+    Merge(state, if_true, std::move(true_kna));
+    Merge(state, if_false, std::move(false_kna));
+    return ProcessResult::kContinue;
   }
 
   template <typename NodeT>
@@ -524,15 +587,8 @@ class RecomputeKnownNodeAspectsProcessor {
   // alternative of its input, so a later tagging use can reuse it.
   template <typename NodeT>
   void RegisterTaggedAlternative(NodeT* tagged) {
-    if constexpr (requires { tagged->conversion_mode(); }) {
-      // GetTaggedValue only creates Smi-canonicalizing taggings, so a
-      // kForceHeapNumber tagging must not become the tagged alternative.
-      // TODO(b/496266449): This might need revisiting if we encode Sminess in
-      // the representation rather than in the type.
-      if (tagged->conversion_mode() == NumberConversionMode::kForceHeapNumber) {
-        return;
-      }
-    }
+    static_assert(NodeT::kProperties.value_representation() !=
+                  ValueRepresentation::kTaggedPointer);
     // Like in GetTaggedValue, an existing tagged alternative is kept, even if
     // the input later gets a Smi type and an UnsafeSmiTag would be possible.
     NodeInfo* info = GetOrCreateInfoFor(tagged->input_node(0));
@@ -541,6 +597,12 @@ class RecomputeKnownNodeAspectsProcessor {
     }
   }
 
+// Int32ToHeapNumber, Float64ToHeapNumber, and
+// HoleyFloat64ToHeapNumberOrUndefined are intentionally omitted because
+// GetTaggedValue / GetSmiValue assume alternative().tagged() is
+// Smi-canonicalizing.
+// TODO(496266449): Cache kTaggedPointer conversions once alternative() tracks
+// them separately.
 #define PROCESS_TAGGING_CONV(Node)        \
   ProcessResult ProcessNode(Node* node) { \
     RegisterTaggedAlternative(node);      \
@@ -573,6 +635,14 @@ class RecomputeKnownNodeAspectsProcessor {
     return RecordMaps(node->ReceiverInput().node(), node->maps());
   }
 
+  ProcessResult ProcessNode(CheckHomomorphicMap* node) {
+    // Homomorphic IC caches reject Smis and all instance types <=
+    // LAST_SPECIAL_RECEIVER_TYPE, so a passing check guarantees a JSReceiver.
+    static_assert(FIRST_JS_RECEIVER_TYPE <= LAST_SPECIAL_RECEIVER_TYPE);
+    static_assert(LAST_JS_RECEIVER_TYPE == LAST_HEAP_OBJECT_TYPE);
+    return RecordType(node->ObjectInput().node(), NodeType::kJSReceiver);
+  }
+
   ProcessResult ProcessNode(StoreMap* node) {
     compiler::MapRef map = node->map();
     ValueNode* object = node->ValueInput().node();
@@ -582,6 +652,62 @@ class RecomputeKnownNodeAspectsProcessor {
       return OnContradiction();
     }
     if (!map.is_stable()) {
+      known_node_aspects().MarkSideEffectsRequireInvalidation();
+    }
+    return ProcessResult::kContinue;
+  }
+
+  ProcessResult ProcessNode(TransitionElementsKind* node) {
+    ValueNode* object = node->ObjectInput().node();
+    // Capture {object}'s fresh possible maps before MarkPossibleSideEffect
+    // marks source-map aliases stale. Only refresh {object}'s maps if they
+    // were already fresh and matched at least one transition source; otherwise
+    // keep the existing unknown/stale state.
+    PossibleMaps updated_maps;
+    bool matched_source = false;
+    bool any_map_is_unstable = false;
+    NodeType updated_type = NodeType::kNone;
+    if (const NodeInfo* info =
+            known_node_aspects().TryGetInfoWithFreshMaps(object)) {
+      compiler::MapRef target = node->transition_target();
+      for (compiler::MapRef map : info->possible_maps()) {
+        compiler::MapRef next = map;
+        if (std::ranges::any_of(
+                node->transition_sources(),
+                [&](compiler::MapRef source) { return source.equals(map); })) {
+          next = target;
+          matched_source = true;
+        }
+        updated_maps.insert(next, zone());
+        any_map_is_unstable |= !next.is_stable();
+        updated_type =
+            UnionType(updated_type, StaticTypeForMap(next, broker()));
+      }
+    }
+    MarkPossibleSideEffect(node);
+    if (matched_source) {
+      if (!GetOrCreateInfoFor(object)->SetPossibleMaps(
+              updated_maps, any_map_is_unstable, updated_type, broker(),
+              known_node_aspects())) {
+        return OnContradiction();
+      }
+      if (any_map_is_unstable) {
+        known_node_aspects().MarkSideEffectsRequireInvalidation();
+      }
+    }
+    return ProcessResult::kContinue;
+  }
+
+  ProcessResult ProcessNode(TransitionElementsKindOrCheckMap* node) {
+    compiler::MapRef target = node->transition_target();
+    ValueNode* object = node->ObjectInput().node();
+    if (!GetOrCreateInfoFor(object)->SetPossibleMaps(
+            PossibleMaps{target}, !target.is_stable(),
+            StaticTypeForMap(target, broker()), broker(),
+            known_node_aspects())) {
+      return OnContradiction();
+    }
+    if (!target.is_stable()) {
       known_node_aspects().MarkSideEffectsRequireInvalidation();
     }
     return ProcessResult::kContinue;

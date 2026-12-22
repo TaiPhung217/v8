@@ -5,6 +5,7 @@
 #ifndef V8_WASM_BASELINE_ARM_LIFTOFF_ASSEMBLER_ARM_INL_H_
 #define V8_WASM_BASELINE_ARM_LIFTOFF_ASSEMBLER_ARM_INL_H_
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/logging.h"
@@ -238,7 +239,12 @@ inline Register EnsureNoAlias(Assembler* assm, Register reg,
 inline void S128NarrowOp(LiftoffAssembler* assm, NeonDataType dt,
                          NeonDataType sdt, LiftoffRegister dst,
                          LiftoffRegister lhs, LiftoffRegister rhs) {
-  if (dst == lhs) {
+  if (lhs == rhs) {
+    // Narrow once and duplicate the low half; this also avoids clobbering rhs
+    // when dst == lhs == rhs.
+    assm->vqmovn(dt, sdt, dst.low_fp(), liftoff::GetSimd128Register(lhs));
+    assm->vmov(dst.high_fp(), dst.low_fp());
+  } else if (dst == lhs) {
     assm->vqmovn(dt, sdt, dst.low_fp(), liftoff::GetSimd128Register(lhs));
     assm->vqmovn(dt, sdt, dst.high_fp(), liftoff::GetSimd128Register(rhs));
   } else {
@@ -1540,13 +1546,6 @@ void LiftoffAssembler::AtomicCompareExchange(
     case StoreType::kI32Store8:
       load = &Assembler::ldrexb;
       store = &Assembler::strexb;
-      // We have to clear the high bits of {expected}, as we can only do a
-      // 32-bit comparison. If the {expected} register is used, we spill it
-      // first.
-      if (cache_state()->is_used(expected)) {
-        SpillRegister(expected);
-      }
-      uxtb(expected.gp(), expected.gp());
       break;
     case StoreType::kI64Store16:
       result_high = result.high_gp();
@@ -1557,13 +1556,6 @@ void LiftoffAssembler::AtomicCompareExchange(
     case StoreType::kI32Store16:
       load = &Assembler::ldrexh;
       store = &Assembler::strexh;
-      // We have to clear the high bits of {expected}, as we can only do a
-      // 32-bit comparison. If the {expected} register is used, we spill it
-      // first.
-      if (cache_state()->is_used(expected)) {
-        SpillRegister(expected);
-      }
-      uxth(expected.gp(), expected.gp());
       break;
     case StoreType::kI64Store32:
       result_high = result.high_gp();
@@ -1579,13 +1571,27 @@ void LiftoffAssembler::AtomicCompareExchange(
       UNREACHABLE();
   }
   pinned.set(new_value);
+  DCHECK(!pinned.has(result));
+  DCHECK_NE(result, expected);
+  pinned.set(result);
+
+  // For 8-bit and 16-bit CAS we have to clear the high bits of {expected}, as
+  // we can only do a 32-bit comparison against the zero-extended loaded value.
+  // Allocate a register disjoint from {pinned} and live {cache_state()} uses;
+  // omitting {expected} from {pinned} lets {GetUnusedRegister} reuse it (if
+  // free or after spilling) while keeping its physical value intact for
+  // uxtb/uxth.
+  if (type.size() == 1 || type.size() == 2) {
+    Register expected_reg = GetUnusedRegister(kGpReg, pinned).gp();
+    if (type.size() == 1) {
+      uxtb(expected_reg, expected.gp());
+    } else {
+      uxth(expected_reg, expected.gp());
+    }
+    expected = LiftoffRegister(expected_reg);
+  }
   pinned.set(expected);
 
-  Register result_reg = result.gp();
-  if (pinned.has(result)) {
-    result_reg = GetUnusedRegister(kGpReg, pinned).gp();
-  }
-  pinned.set(LiftoffRegister(result));
   Register store_result = GetUnusedRegister(kGpReg, pinned).gp();
 
   UseScratchRegisterScope temps(this);
@@ -1605,9 +1611,6 @@ void LiftoffAssembler::AtomicCompareExchange(
   dmb(ISH);
   bind(&done);
 
-  if (result.gp() != result_reg) {
-    mov(result.gp(), result_reg);
-  }
   if (result_high != no_reg) {
     LoadConstant(LiftoffRegister(result_high), WasmValue(0));
   }
@@ -5007,7 +5010,7 @@ void LiftoffAssembler::CallC(const std::initializer_list<VarState> args,
   for (const VarState& arg : args) {
     if (needs_gp_reg_pair(arg.kind())) {
       // All i64 arguments (currently) fully fit in the register parameters.
-      DCHECK_LE(reg_args + 2, arraysize(kCArgRegs));
+      DCHECK_LE(reg_args + 2, std::size(kCArgRegs));
       parallel_move.LoadIntoRegister(
           LiftoffRegister::ForPair(kCArgRegs[reg_args],
                                    kCArgRegs[reg_args + 1]),
@@ -5015,7 +5018,7 @@ void LiftoffAssembler::CallC(const std::initializer_list<VarState> args,
       reg_args += 2;
       continue;
     }
-    if (reg_args < int{arraysize(kCArgRegs)}) {
+    if (reg_args < int{std::size(kCArgRegs)}) {
       parallel_move.LoadIntoRegister(LiftoffRegister{kCArgRegs[reg_args]}, arg);
       ++reg_args;
       continue;

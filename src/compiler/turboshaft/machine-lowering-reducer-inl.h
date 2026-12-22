@@ -2133,7 +2133,7 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
       IF (__ IntPtrLessThan(index, 0)) {
         // The field is located in the properties backing store of {object}.
         // The {index} is equal to the negated out of property index plus 1.
-        V<Object> properties = __ template LoadField<Object>(
+        V<HeapObject> properties = __ template LoadField<HeapObject>(
             object, AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer());
 
         V<WordPtr> out_of_object_index = __ WordPtrSub(0, index);
@@ -2162,7 +2162,7 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
 
       // Check if field is in-object or out-of-object.
       IF (__ IntPtrLessThan(double_index, 0)) {
-        V<Object> properties = __ template LoadField<Object>(
+        V<HeapObject> properties = __ template LoadField<HeapObject>(
             object, AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer());
 
         V<WordPtr> out_of_object_index = __ WordPtrSub(0, double_index);
@@ -3795,18 +3795,17 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
       V<Object> heap_object, V<EagerFrameState> frame_state, NameRef name,
       WeakHomomorphicFixedArrayRef homomorphic_array, int handler_value,
       bool check_heap_object, const FeedbackSource& feedback) {
-    Label<Map> done(this);
+    // Smis can deopt directly without loading heap_number_map because
+    // UpdateHomomorphicIC only caches own-field Smi handlers and never caches
+    // heap_number_map (number receivers never get own-field handlers).
+    static_assert(HEAP_NUMBER_TYPE <= LAST_SPECIAL_RECEIVER_TYPE);
     if (check_heap_object) {
-      IF_NOT (__ IsSmi(heap_object)) {
-        GOTO(done, __ LoadMapField(heap_object));
-      } ELSE {
-        GOTO(done, __ HeapConstant(factory_->heap_number_map()));
-      }
+      __ DeoptimizeIf(__ IsSmi(heap_object), frame_state,
+                      DeoptimizeReason::kWrongMap, feedback);
     } else {
       // TODO(leszeks): Assert that the object is not a Smi.
-      GOTO(done, __ LoadMapField(heap_object));
     }
-    BIND(done, map);
+    V<Map> map = __ LoadMapField(heap_object);
 
     int handler = handler_value;
     int descriptor_index = LoadHandler::DescriptorIndexBits::decode(handler);
@@ -4234,7 +4233,6 @@ class MachineLoweringReducer : public StringMapChecksReducer<Next> {
   V<Word32> REDUCE(Float64SameValue)(V<Float64> left, V<Float64> right) {
     Label<Word32> done(this);
 
-    // TODO(dmercadier): Optimize if one of the sides is a constant.
     IF (__ Float64Equal(left, right)) {
       // Even if the values are float64-equal, we still need to distinguish
       // zero and minus zero.

@@ -39,6 +39,7 @@
 #include "test/common/assembler-tester.h"
 #include "test/common/value-helper.h"
 #include "test/unittests/assembler/test-helper-riscv64.h"
+#include "test/unittests/assembler/write-barrier-test-helper.h"
 #include "test/unittests/test-utils.h"
 
 namespace v8 {
@@ -139,6 +140,30 @@ TEST_F(MacroAssemblerTest, TestCheck) {
       { f.Call(17); }, v8_flags.debug_code ? "abort: no reason" : "");
 }
 
+TEST_F(MacroAssemblerTest, PreCheckSkippedWriteBarrier) {
+  auto buffer = AllocateAssemblerBuffer();
+  MacroAssembler masm(isolate(), AssemblerOptions{}, CodeObjectRequired{false},
+                      buffer->CreateView());
+  Label ok, done;
+  __ Push(kRootRegister, ra);
+  __ Move(kRootRegister, a2);
+  __ PreCheckSkippedWriteBarrier(a0, a1, a3, &ok);
+  __ li(a0, 0);
+  __ Branch(&done);
+  __ bind(&ok);
+  __ li(a0, 1);
+  __ bind(&done);
+  __ Pop(kRootRegister, ra);
+  __ Ret();
+
+  CodeDesc desc;
+  masm.GetCode(isolate(), &desc);
+  buffer->MakeExecutable();
+  auto f = GeneratedCode<int, Address, Address, Address>::FromBuffer(
+      isolate(), buffer->start());
+  TestPreCheckSkippedWriteBarrier(isolate(), f);
+}
+
 // The outer range check treats -1 MiB as out of range, but the long-call
 // helper accepts it as a JAL displacement. Exercise that exact boundary.
 TEST_F(MacroAssemblerTest, BranchAndLinkLongBackwardJalBoundary) {
@@ -155,9 +180,14 @@ TEST_F(MacroAssemblerTest, BranchAndLinkLongBackwardJalBoundary) {
 
     const int padding = kJalBackwardRange - (masm.pc_offset() - target.pos());
     CHECK_GE(padding, 0);
-    CHECK_EQ(0, padding % kInstrSize);
+    // Instructions may be compressed to 2 bytes (e.g. Ret() -> c.jr), so the
+    // distance to the target is only guaranteed to be a multiple of 2.
+    CHECK_EQ(0, padding % kShortInstrSize);
     for (int i = 0; i < padding / kInstrSize; ++i) {
       masm.addi(zero_reg, zero_reg, 0);  // addi x0, x0, 0
+    }
+    if (padding % kInstrSize == kShortInstrSize) {
+      masm.c_nop();  // Fill the 2-byte gap left by a compressed instruction.
     }
     CHECK_EQ(target.pos() + kJalBackwardRange, masm.pc_offset());
 

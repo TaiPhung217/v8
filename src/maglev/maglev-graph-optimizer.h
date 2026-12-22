@@ -115,10 +115,6 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
   // the narrowed ranges for the rest of the current block.
   ZoneMap<ValueNode*, Range> block_range_refinements_;
 
-  // Identities removed from the graph, whose forwarding use is dropped in
-  // PostProcessGraph. See VisitIdentity.
-  ZoneVector<Identity*> removed_identities_;
-
   NodeBase* current_node_;
 
   NodeBase* current_node() const {
@@ -129,7 +125,7 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
   compiler::JSHeapBroker* broker() const;
 
   std::optional<Range> GetRange(ValueNode* node);
-  bool IsRangeLessEqual(ValueNode* lhs, ValueNode* rhs);
+  bool IsRangeLessThan(ValueNode* lhs, ValueNode* rhs);
   void RecordBoundsCheckRefinement(AssertCondition condition, ValueNode* index,
                                    ValueNode* length);
 
@@ -181,6 +177,8 @@ class V8_EXPORT_PRIVATE MaglevGraphOptimizer {
   template <typename NodeT, typename... Args>
   ProcessResult ReplaceWith(std::initializer_list<ValueNode*> inputs,
                             Args&&...);
+
+  ProcessResult ReplaceWithIfType(ValueNode* input, NodeType type);
 
   ProcessResult RemoveCurrentNode();
 

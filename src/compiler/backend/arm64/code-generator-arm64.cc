@@ -994,7 +994,8 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
       } else if (arch_opcode == kArchCallWasmFunctionIndirect) {
         __ CallWasmCodePointer(
             i.InputRegister(0),
-            i.InputInt64(instr->WasmSignatureHashInputIndex()));
+            i.InputInt64(instr->WasmSignatureHashInputIndex()),
+            CallJumpMode::kCall, WasmSignatureMismatchLabel());
       } else {
         __ Call(i.InputRegister(0));
       }
@@ -1017,7 +1018,7 @@ CodeGenerator::CodeGenResult CodeGenerator::AssembleArchInstruction(
         if (arch_opcode == kArchTailCallWasmIndirect) {
           __ CallWasmCodePointer(
               x17, i.InputInt64(instr->WasmSignatureHashInputIndex()),
-              CallJumpMode::kTailCall);
+              CallJumpMode::kTailCall, WasmSignatureMismatchLabel());
         } else {
           __ Jump(x17);
         }
@@ -4347,6 +4348,11 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
   __ B(fallthrough, hs);
 
   Label* const jump_table = AddJumpTable(cases);
+  // Prevent constant or veneer pool emission inside the dispatch sequence so
+  // the generated code validator can match it contiguously.
+  MacroAssembler::BlockPoolsScope no_pool_inbetween(
+      masm(), (PatchingAssembler::kAdrFarPatchableNInstrs + 3) * kInstrSize);
+  // LINT.IfChange(TableSwitch)
   Register addr = scope.AcquireX();
   __ Adr(addr, jump_table, MacroAssembler::kAdrFar);
   Register offset = scope.AcquireX();
@@ -4356,6 +4362,10 @@ void CodeGenerator::AssembleArchTableSwitch(Instruction* instr) {
   // to 'addr' to reconstruct the absolute address.
   __ Add(addr, addr, offset);
   __ Br(addr);
+  // clang-format off
+  // LINT.ThenChange(
+  //   /src/sandbox/generated-code-validator-arm64.cc:TryMatchJumpTable)
+  // clang-format on
 }
 
 void CodeGenerator::AssembleJumpTable(base::Vector<Label*> targets) {
@@ -4717,10 +4727,14 @@ void CodeGenerator::PrepareForDeoptimizationExits(
       static_cast<int>(exits->size()) * Deoptimizer::kLazyDeoptExitSize);
 
   // Check which deopt kinds exist in this InstructionStream object, to avoid
-  // emitting jumps to unused entries.
+  // emitting jumps to unused entries. The exits of a kind call its jump, which
+  // therefore runs in their unwinding state.
   bool saw_deopt_kind[kDeoptimizeKindCount] = {false};
+  UnwindingInfoWriter::State unwinding_states[kDeoptimizeKindCount];
   for (auto exit : *exits) {
-    saw_deopt_kind[static_cast<int>(exit->kind())] = true;
+    int kind = static_cast<int>(exit->kind());
+    saw_deopt_kind[kind] = true;
+    unwinding_states[kind] = exit->unwinding_state();
   }
 
   // Emit the jumps to deoptimization entries.
@@ -4730,6 +4744,7 @@ void CodeGenerator::PrepareForDeoptimizationExits(
   for (int i = 0; i < kDeoptimizeKindCount; i++) {
     if (!saw_deopt_kind[i]) continue;
     DeoptimizeKind kind = static_cast<DeoptimizeKind>(i);
+    unwinding_info_writer_.RestoreState(__ pc_offset(), unwinding_states[i]);
     __ bind(&jump_deoptimization_entry_labels_[i]);
     __ LoadEntryFromBuiltin(Deoptimizer::GetDeoptimizationEntry(kind), scratch);
     __ Jump(scratch);
@@ -5076,14 +5091,15 @@ void CodeGenerator::AssembleSwap(InstructionOperand* source,
       if (source->IsRegister()) {
         __ Swap(g.ToRegister(source), g.ToRegister(destination));
       } else {
-        VRegister src = g.ToDoubleRegister(source);
-        VRegister dst = g.ToDoubleRegister(destination);
-        if (source->IsFloatRegister() || source->IsDoubleRegister()) {
-          __ Swap(src, dst);
-        } else {
-          DCHECK(source->IsSimd128Register());
-          __ Swap(src.Q(), dst.Q());
-        }
+        DCHECK(source->IsSimd128Register() || source->IsFloatRegister() ||
+               source->IsDoubleRegister());
+        // Always swap the full Q register (matching AssembleMove) so
+        // Assembler::mov emits `mov vD.16b, vN.16b` instead of `mov vD.8b,
+        // vN.8b`; the 128-bit form is eligible for move elimination on ARM64
+        // cores such as Apple Silicon, whereas `.8b` clears the upper 64 bits
+        // and executes on an FP/SIMD pipe.
+        __ Swap(g.ToDoubleRegister(source).Q(),
+                g.ToDoubleRegister(destination).Q());
       }
       return;
     case MoveType::kRegisterToStack: {
@@ -5100,7 +5116,7 @@ void CodeGenerator::AssembleSwap(InstructionOperand* source,
         VRegister src = g.ToDoubleRegister(source);
         if (source->IsFloatRegister() || source->IsDoubleRegister()) {
           VRegister temp = scope.AcquireD();
-          __ Mov(temp, src);
+          __ Mov(temp.Q(), src.Q());
           __ Ldr(src, dst);
           __ Str(temp, dst);
         } else {

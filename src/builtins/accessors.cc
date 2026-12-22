@@ -25,6 +25,7 @@
 #include "src/objects/object-conversions-inl.h"
 #include "src/objects/property-details.h"
 #include "src/objects/prototype.h"
+#include "src/objects/script-inl.h"
 
 namespace v8 {
 namespace internal {
@@ -379,6 +380,14 @@ DirectHandle<AccessorInfo> Accessors::MakeFunctionNameInfo(Isolate* isolate) {
 
 namespace {
 
+// Parameter values may be unavailable, e.g. generators pass dummy arguments
+// when resuming, and optimized code may elide unused parameters. Report those
+// as undefined.
+Tagged<Object> SanitizeArgument(Isolate* isolate, Tagged<Object> value) {
+  if (IsAnyHole(value)) return ReadOnlyRoots(isolate).undefined_value();
+  return value;
+}
+
 Handle<JSObject> ArgumentsFromDeoptInfo(JavaScriptFrame* frame,
                                         int inlined_frame_index) {
   Isolate* isolate = frame->isolate();
@@ -409,8 +418,8 @@ Handle<JSObject> ArgumentsFromDeoptInfo(JavaScriptFrame* frame,
     // If we materialize any object, we should deoptimize the frame because we
     // might alias an object that was eliminated by escape analysis.
     should_deoptimize = should_deoptimize || iter->IsMaterializedObject();
-    DirectHandle<Object> value = iter->GetValue();
-    array->set(i, *value);
+    Tagged<Object> value = SanitizeArgument(isolate, *iter->GetValue());
+    array->set(i, value);
     iter++;
   }
   arguments->set_elements(*array);
@@ -448,13 +457,10 @@ Handle<JSObject> GetFrameArguments(Isolate* isolate,
   DCHECK_EQ(array->length().value(), length);
   for (uint32_t i = 0; i < length; i++) {
     Tagged<Object> value = frame->GetParameter(i);
-    if (IsTheHole(value)) {
-      // Generators currently use holes as dummy arguments when resuming.  We
-      // must not leak those.
-      DCHECK(IsResumableFunction(function->shared()->kind()));
-      value = ReadOnlyRoots(isolate).undefined_value();
-    }
-    array->set(i, value);
+    // Generators currently use holes as dummy arguments when resuming.
+    DCHECK_IMPLIES(IsTheHole(value),
+                   IsResumableFunction(function->shared()->kind()));
+    array->set(i, SanitizeArgument(isolate, value));
   }
   arguments->set_elements(*array);
 
@@ -494,8 +500,16 @@ Handle<JSObject> Accessors::FunctionGetArguments(JavaScriptFrame* frame,
 
 static inline bool AllowAccessToFunction(Tagged<Context> current_context,
                                          Tagged<JSFunction> function) {
-  return current_context->native_context()->HasSameSecurityTokenAs(
-      function->context()->native_context());
+  if (!current_context->native_context()->HasSameSecurityTokenAs(
+          function->context()->native_context())) {
+    return false;
+  }
+  // Opaque scripts run in the embedder's native context, so the security token
+  // check above passes. Treat their functions as inaccessible to avoid leaking
+  // them or their arguments via legacy caller/arguments.
+  Tagged<Object> script = function->shared()->script();
+  return !IsScript(script) ||
+         !Cast<Script>(script)->IsOpaqueAndNotSharedCrossOrigin();
 }
 
 // static

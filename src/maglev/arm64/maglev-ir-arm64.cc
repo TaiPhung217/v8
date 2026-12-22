@@ -221,12 +221,9 @@ void CheckedIntPtrToInt32::SetValueLocationConstraints() {
 void CheckedIntPtrToInt32::GenerateCode(MaglevAssembler* masm,
                                         const ProcessingState& state) {
   Register input_reg = ToRegister(ValueInput());
-  __ CompareAndBranch(input_reg.X(),
-                      Immediate(std::numeric_limits<int32_t>::max()), gt,
-                      __ GetDeoptLabel(this, DeoptimizeReason::kNotInt32));
-  __ CompareAndBranch(input_reg.X(),
-                      Immediate(std::numeric_limits<int32_t>::min()), lt,
-                      __ GetDeoptLabel(this, DeoptimizeReason::kNotInt32));
+  // The input fits in an Int32 if it equals its sign-extended low word.
+  __ Cmp(input_reg.X(), Operand(input_reg.W(), SXTW));
+  __ EmitEagerDeoptIf(ne, DeoptimizeReason::kNotInt32, this);
 }
 
 void CheckFloat64SameValue::SetValueLocationConstraints() {
@@ -1075,9 +1072,8 @@ void CheckJSDataViewBounds::GenerateCode(MaglevAssembler* masm,
     __ Subs(limit, byte_length, Immediate(element_size - 1));
     __ EmitEagerDeoptIf(mi, DeoptimizeReason::kOutOfBounds, this);
   }
-  __ SignExtend32To64Bits(index, index);
-  __ Cmp(index, limit);
-  __ EmitEagerDeoptIf(hs, DeoptimizeReason::kOutOfBounds, this);
+  __ JumpIfInt32IndexOutOfBounds(
+      index, limit, __ GetDeoptLabel(this, DeoptimizeReason::kOutOfBounds));
 }
 
 void ChangeFloat64ToHoleyFloat64::SetValueLocationConstraints() {
@@ -1090,18 +1086,6 @@ void ChangeFloat64ToHoleyFloat64::GenerateCode(MaglevAssembler* masm,
   // interpretation in the HoleyFloat64 representation, so we need to canicalize
   // those before changing representation.
   __ CanonicalizeNaN(ToDoubleRegister(result()),
-                     ToDoubleRegister(ValueInput()));
-}
-
-void Float64ToSilencedFloat64::SetValueLocationConstraints() {
-  UseRegister(ValueInput());
-  DefineSameAsFirst(this);
-}
-void Float64ToSilencedFloat64::GenerateCode(MaglevAssembler* masm,
-                                            const ProcessingState& state) {
-  // The hole value is a signalling NaN, so just silence it to get the
-  // float64 value.
-  __ CanonicalizeNaN(ToDoubleRegister(this->result()),
                      ToDoubleRegister(ValueInput()));
 }
 

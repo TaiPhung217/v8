@@ -208,21 +208,15 @@ void BuiltinStringFromCharCode::GenerateCode(MaglevAssembler* masm,
   }
 }
 
-void InlinedAllocation::SetValueLocationConstraints() {
-  UseRegister(AllocationBlockInput());
-  if (offset() == 0) {
-    DefineSameAsFirst(this);
-  } else {
-    DefineAsRegister(this);
-  }
+void SubAllocation::SetValueLocationConstraints() {
+  UseRegister(BaseAllocationInput());
+  DefineAsRegister(this);
 }
 
-void InlinedAllocation::GenerateCode(MaglevAssembler* masm,
-                                     const ProcessingState& state) {
-  if (offset() != 0) {
-    __ Add_d(ToRegister(result()), ToRegister(AllocationBlockInput()),
-             Operand(offset()));
-  }
+void SubAllocation::GenerateCode(MaglevAssembler* masm,
+                                 const ProcessingState& state) {
+  __ Add_d(ToRegister(result()), ToRegister(BaseAllocationInput()),
+           Operand(offset()));
 }
 
 void ArgumentsLength::SetValueLocationConstraints() { DefineAsRegister(this); }
@@ -1092,18 +1086,6 @@ void ChangeFloat64ToHoleyFloat64::GenerateCode(MaglevAssembler* masm,
                         ToDoubleRegister(ValueInput()));
 }
 
-void Float64ToSilencedFloat64::SetValueLocationConstraints() {
-  UseRegister(ValueInput());
-  DefineSameAsFirst(this);
-}
-void Float64ToSilencedFloat64::GenerateCode(MaglevAssembler* masm,
-                                            const ProcessingState& state) {
-  // The hole value is a signalling NaN, so just silence it to get the
-  // float64 value.
-  __ FPUCanonicalizeNaN(ToDoubleRegister(this->result()),
-                        ToDoubleRegister(ValueInput()));
-}
-
 void UnsafeFloat64ToHoleyFloat64::SetValueLocationConstraints() {
   UseRegister(ValueInput());
   DefineSameAsFirst(this);
@@ -1312,8 +1294,8 @@ void LoadDictionaryField::GenerateCode(MaglevAssembler* masm,
   int key_offset = NameDictionary::OffsetOfElementAt(
       entry_index + NameDictionary::kEntryKeyIndex);
   __ LoadTaggedField(scratch, properties, key_offset);
-  __ CompareTaggedAndBranch(deferred_fallback, kNotEqual, scratch,
-                            Operand(name().object()));
+  __ CompareTaggedAndJumpIf(scratch, name().object(), kNotEqual,
+                            deferred_fallback);
 
   __ LoadTaggedField(scratch, properties,
                      NameDictionary::OffsetOfElementAt(

@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <iterator>
 #include <optional>
 
 #include "src/base/bits.h"
@@ -32,6 +33,7 @@
 #include "src/sandbox/check.h"
 #include "src/strings/unicode-inl.h"
 #include "src/trap-handler/trap-handler.h"
+#include "src/wasm/function-compiler.h"
 #include "src/wasm/module-compiler.h"
 #include "src/wasm/module-instantiate.h"
 #include "src/wasm/signature-hashing.h"
@@ -198,7 +200,11 @@ MessageTemplate DetermineTrapHandlerMessage(Isolate* isolate) {
   if (op == wasm::kGCPrefix || op == wasm::kExprRefAsNonNull ||
       op == wasm::kExprCallRef || op == wasm::kExprReturnCallRef ||
       // Calling imported string function with null can trigger a signal.
-      op == wasm::kExprCallFunction || op == wasm::kExprReturnCall) {
+      op == wasm::kExprCallFunction || op == wasm::kExprReturnCall ||
+      // WasmFX implicit null checks.
+      op == wasm::kExprContNew || op == wasm::kExprContBind ||
+      op == wasm::kExprResume || op == wasm::kExprResumeThrow ||
+      op == wasm::kExprResumeThrowRef || op == wasm::kExprSwitch) {
     message = MessageTemplate::kWasmTrapNullDereference;
   } else if (op == wasm::kAtomicPrefix) {
     op = wasm::Decoder{wire_bytes}
@@ -321,8 +327,7 @@ RUNTIME_FUNCTION(Runtime_WasmThrow) {
   isolate->set_context(context);
   DirectHandle<WasmExceptionTag> tag(Cast<WasmExceptionTag>(args[0]), isolate);
   DirectHandle<FixedArray> values(Cast<FixedArray>(args[1]), isolate);
-  auto js_tag = Cast<WasmTagObject>(context->wasm_js_tag());
-  if (*tag == js_tag->tag()) {
+  if (*tag == ReadOnlyRoots(isolate).wasm_js_exception_tag()) {
     return isolate->Throw(values->get(0));
   } else {
     DirectHandle<WasmExceptionPackage> exception =
@@ -531,8 +536,7 @@ RUNTIME_FUNCTION(Runtime_TierUpJSToWasmWrapper) {
     DirectHandle<WasmTrustedInstanceData> trusted_data_handle{trusted_data,
                                                               isolate};
     DirectHandle<Code> new_wrapper_code =
-        wasm::JSToWasmWrapperCompilationUnit::CompileJSToWasmWrapper(isolate,
-                                                                     sig);
+        wasm::CompileJSToWasmWrapper(isolate, sig);
 
     // Compilation must have installed the wrapper into the cache.
     DCHECK_EQ(*new_wrapper_code,
@@ -2971,11 +2975,11 @@ RUNTIME_FUNCTION(Runtime_WasmStringFromCodePoint) {
   };
   DirectHandle<SeqTwoByteString> result =
       (shared ? isolate->factory()->NewRawSharedTwoByteString(
-                    arraysize(char_buffer))
-              : isolate->factory()->NewRawTwoByteString(arraysize(char_buffer)))
+                    std::size(char_buffer))
+              : isolate->factory()->NewRawTwoByteString(std::size(char_buffer)))
           .ToHandleChecked();
   DisallowGarbageCollection no_gc;
-  CopyChars(result->GetChars(no_gc), char_buffer, arraysize(char_buffer));
+  CopyChars(result->GetChars(no_gc), char_buffer, std::size(char_buffer));
   return *result;
 }
 

@@ -190,8 +190,8 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<ConcreteVisitor> {
     return false;
   }
 
-  V8_INLINE static constexpr bool IsTrivialWeakReferenceValue(
-      Tagged<HeapObject> host, Tagged<HeapObject> heap_object);
+  V8_INLINE static bool MayHaveNonTrivialWeakReferences(
+      Tagged<HeapObject> host);
 
   void SetKeyToValues(KeyToValues* key_to_values) {
     DCHECK_NULL(key_to_values_);
@@ -228,7 +228,10 @@ class MarkingVisitorBase : public ConcurrentHeapVisitor<ConcreteVisitor> {
   bool ShouldFlushCode(Tagged<SharedFunctionInfo> sfi) const;
   bool ShouldFlushBaselineCode(Tagged<JSFunction> js_function) const;
 
-  bool HasBytecodeArrayForFlushing(Tagged<SharedFunctionInfo> sfi) const;
+  // Returns the SFI's flushable BytecodeArray or baseline Code, or null if it
+  // cannot be flushed.
+  Tagged<UnionOf<BytecodeArray, Code>> GetDataForFlushing(
+      Tagged<SharedFunctionInfo> sfi) const;
   bool IsOld(Tagged<SharedFunctionInfo> sfi) const;
   void MakeOlder(Tagged<SharedFunctionInfo> sfi) const;
 

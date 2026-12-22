@@ -378,11 +378,10 @@ class ReadStringVisitor : public TqObjectVisitor {
 #ifdef V8_ENABLE_SANDBOX
       uint32_t metadata_index = GetOrFinish(ReadValue<uint32_t>(
           memory_chunk + MemoryChunk::MetadataIndexOffset()));
-      auto metadata_entry =
-          GetOrFinish(ReadValue<IsolateGroup::BasePageTableEntry>(
-              heap_addresses_.metadata_pointer_table, metadata_index));
-      Address metadata_address =
-          reinterpret_cast<uintptr_t>(metadata_entry.metadata());
+      Address metadata_address = GetOrFinish(ReadValue<Address>(
+          heap_addresses_.metadata_pointer_table +
+          metadata_index * sizeof(IsolateGroup::BasePageTableEntry) +
+          IsolateGroup::BasePageTableEntry::MetadataOffset()));
 #else
       Address metadata_address = GetOrFinish(
           ReadValue<Address>(memory_chunk + MemoryChunk::MetadataOffset()));
@@ -394,19 +393,18 @@ class ReadStringVisitor : public TqObjectVisitor {
       // of this field is provided by the debugger (from PDB symbols). If the
       // offset is not available (zero), fall back to using Isolate::FromHeap()
       // which may fail if the offset differs between builds.
-      Isolate* isolate;
+      Address isolate_address;
       if (heap_addresses_.isolate_heap_member_offset != 0) {
         // Read the Isolate* pointer from Heap::isolate_ field.
-        Address isolate_address = GetOrFinish(ReadValue<Address>(
+        isolate_address = GetOrFinish(ReadValue<Address>(
             heap + heap_addresses_.isolate_heap_member_offset));
-        isolate = reinterpret_cast<Isolate*>(isolate_address);
       } else {
-        isolate = Isolate::FromHeap(reinterpret_cast<Heap*>(heap));
+        isolate_address = reinterpret_cast<Address>(
+            Isolate::FromHeap(reinterpret_cast<Heap*>(heap)));
       }
-      Address external_pointer_table_address_address =
-          isolate->shared_external_pointer_table_address_address();
-      Address external_pointer_table_address = GetOrFinish(
-          ReadValue<Address>(external_pointer_table_address_address));
+      Address external_pointer_table_address =
+          isolate_address + Internals::kIsolateExternalPointerTableOffset +
+          Internals::kExternalEntityTableBasePointerOffset;
       Address external_pointer_table =
           GetOrFinish(ReadValue<Address>(external_pointer_table_address));
       int32_t index =

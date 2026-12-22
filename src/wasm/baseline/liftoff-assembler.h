@@ -6,6 +6,7 @@
 #define V8_WASM_BASELINE_LIFTOFF_ASSEMBLER_H_
 
 #include <iosfwd>
+#include <iterator>
 #include <memory>
 
 #include "src/base/bits.h"
@@ -347,7 +348,7 @@ class LiftoffAssembler : public MacroAssembler {
                   register_use_count[reg.high().liftoff_code()]);
         reg = reg.low();
       }
-      DCHECK_GT(arraysize(register_use_count), reg.liftoff_code());
+      DCHECK_GT(std::size(register_use_count), reg.liftoff_code());
       return register_use_count[reg.liftoff_code()];
     }
 
@@ -887,8 +888,6 @@ class LiftoffAssembler : public MacroAssembler {
   inline void SpillDivRegisters() {}
 #endif
 
-  inline void emit_trace_instruction(uint32_t markid);
-
   // i32 binops.
   inline void emit_i32_add(Register dst, Register lhs, Register rhs);
   inline void emit_i32_addi(Register dst, Register lhs, int32_t imm);
@@ -998,6 +997,13 @@ class LiftoffAssembler : public MacroAssembler {
   inline void emit_i64_mul_wide_u();
 
   inline void emit_u32_to_uintptr(Register dst, Register src);
+  // Jumps to {label} if the 32-bit {index}, zero-extended, is greater than or
+  // equal to {size}. On arm64, memory accesses zero-extend a 32-bit index
+  // themselves, so {index} is left as is; elsewhere it is zero-extended in
+  // place.
+  inline void emit_u32_index_bounds_check(Register index, Register size,
+                                          Label* label,
+                                          const FreezeCacheState& frozen);
   // For security hardening: unconditionally clear {dst}'s high word.
   inline void clear_i32_upper_half(Register dst);
 

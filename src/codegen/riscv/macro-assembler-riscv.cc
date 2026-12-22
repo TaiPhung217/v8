@@ -610,44 +610,46 @@ void MacroAssembler::PreCheckSkippedWriteBarrier(Register object,
   DCHECK(!AreAliased(object, scratch));
   DCHECK(!AreAliased(value, scratch));
 
-  // The most common case: Static write barrier elimination is allowed on the
-  // last young allocation.
-  {
-    UseScratchRegisterScope temps(this);
-    Register scratch1 = temps.Acquire();
-    addi(scratch, object, -kHeapObjectTag);
-    LoadWord(scratch1, MemOperand(kRootRegister,
-                                  IsolateData::last_young_allocation_offset()));
-    Branch(ok, eq, scratch, Operand(scratch1));
-  }
-
 #if CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  JumpIfUnsignedLessThan(value, kContiguousReadOnlyReservationSize, ok);
+  // The value may already be decompressed. Ignore the cage base.
+  And(scratch, value, Operand(kContiguousReadOnlySpaceMask));
+  Branch(ok, eq, scratch, Operand(zero_reg));
 #else   // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
-  // Write barier can also be removed if value is in read-only space.
+  // Write barrier can also be removed if value is in read-only space.
   CheckPageFlag(value, scratch, MemoryChunk::kIsInReadOnlyHeapMask, not_equal,
                 ok);
 #endif  // !CONTIGUOUS_COMPRESSED_READ_ONLY_SPACE_BOOL
 
-  Label not_ok;
-
-  // Handle allocation folding: Allow write barrier removal if LAB start <=
-  // object < LAB top.
-  // Recompute the object address here because scratch was clobbered by
-  // CheckPageFlag.
+  Label check_in_young, not_ok;
   {
     UseScratchRegisterScope temps(this);
-    Register scratch1 = temps.Acquire();
+    Register last = temps.Acquire();
     addi(scratch, object, -kHeapObjectTag);
-    LoadWord(scratch1,
+    LoadWord(last, MemOperand(kRootRegister,
+                              IsolateData::last_young_allocation_offset()));
+    Branch(&check_in_young, eq, scratch, Operand(last));
+
+    // A folded object must belong to the most recent allocation:
+    // LAB start <= last < tagged object < LAB top. Use the tagged pointer
+    // for both bounds since object - kHeapObjectTag wraps for a zero host.
+    Branch(&not_ok, uge, last, Operand(object));
+    LoadWord(scratch,
              MemOperand(kRootRegister,
                         IsolateData::new_allocation_info_start_offset()));
-    Branch(&not_ok, ult, scratch, Operand(scratch1));
-    LoadWord(scratch1,
+    Branch(&not_ok, ult, last, Operand(scratch));
+    LoadWord(scratch,
              MemOperand(kRootRegister,
                         IsolateData::new_allocation_info_top_offset()));
-    Branch(ok, ult, scratch, Operand(scratch1));
+    Branch(&not_ok, uge, object, Operand(scratch));
   }
+
+  // Only skip the C++ check if the host is actually on a young-generation page
+  // (when young allocations are routed to old space, last_young_allocation_ or
+  // the new-space LAB may refer to a non-young page and must be checked in
+  // C++).
+  bind(&check_in_young);
+  CheckPageFlag(object, scratch, MemoryChunk::kIsInYoungGenerationMask,
+                not_equal, ok);
 
   // Slow path: Potentially check more cases in C++.
   bind(&not_ok);
@@ -3178,19 +3180,38 @@ void MacroAssembler::InsertBits(Register dest, Register source, Register pos,
   Register mask = temps.Acquire();
   BlockPoolsScope block_pools(this);
   Register source_ = temps.Acquire();
-  // Create a mask of the length=size.
-  li(mask, 1);
-  SllWord(mask, mask, size);
-  AddWord(mask, mask, -1);
-  And(source_, mask, source);
-  SllWord(source_, source_, pos);
-  // Make a mask containing 0's. 0's start at "pos" with length=size.
-  SllWord(mask, mask, pos);
-  not_(mask, mask);
+  PrepareInsertBits(mask, source_, source, pos, size);
   // cut area for insertion of source.
   And(dest, mask, dest);
   // insert source
   Or(dest, dest, source_);
+}
+
+void MacroAssembler::InsertBitsMask(Register mask, Register pos, int size) {
+  DCHECK_NE(mask, pos);
+  // Create a mask of the length=size.
+  li(mask, 1);
+  SllWord(mask, mask, size);
+  AddWord(mask, mask, -1);
+  // Make a mask containing 0's. 0's start at "pos" with length=size.
+  SllWord(mask, mask, pos);
+  not_(mask, mask);
+}
+
+void MacroAssembler::PrepareInsertBits(Register mask, Register value,
+                                       Register source, Register pos,
+                                       int size) {
+  DCHECK(!AreAliased(mask, value, pos));
+  DCHECK_NE(mask, source);
+  // Create a mask of the length=size.
+  li(mask, 1);
+  SllWord(mask, mask, size);
+  AddWord(mask, mask, -1);
+  And(value, mask, source);
+  SllWord(value, value, pos);
+  // Make a mask containing 0's. 0's start at "pos" with length=size.
+  SllWord(mask, mask, pos);
+  not_(mask, mask);
 }
 
 void MacroAssembler::Neg_s(FPURegister fd, FPURegister fs) { fneg_s(fd, fs); }
@@ -5038,7 +5059,11 @@ void MacroAssembler::Jump(Register target, Condition cond, Register rs,
   DCHECK_WITH_MSG(t0 != target,
                   "don't use x5 as target for jumps to avoid RAS pollution");
   if (cond == cc_always) {
+#if V8_TARGET_ARCH_RISCV64
+    TryCJr(target);
+#else
     jr(target);
+#endif
   } else {
     BlockPoolsScope block_pools(this);
     BRANCH_ARGS_CHECK(cond, rs, rt);
@@ -8074,6 +8099,15 @@ void MacroAssembler::DecompressTagged(const Register& destination,
 void MacroAssembler::DecompressTagged(const Register& destination,
                                       const Register& source) {
   ASM_CODE_COMMENT(this);
+  if (CpuFeatures::IsSupported(ZBA)) {
+    // The low 32 bits of the cage base are zero, so adding the zero-extended
+    // value to it is the same as or-ing it in.
+#ifdef V8_COMPRESS_POINTERS
+    static_assert(kPtrComprCageBaseAlignment == size_t{4} * GB);
+#endif
+    adduw(destination, source, kPtrComprCageBaseRegister);
+    return;
+  }
   ZeroExtendWord(destination, source);
   Or(destination, kPtrComprCageBaseRegister, destination);
 }

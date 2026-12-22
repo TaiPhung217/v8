@@ -771,13 +771,42 @@ class DummySourceStream : public CompileSourceStream {
   bool done_;
 };
 
+namespace {
+
+// Returns the byte size of a seekable regular file, or std::nullopt if the
+// size cannot be determined (e.g. non-seekable streams or ftell overflow).
+std::optional<size_t> GetSeekableFileSize(FILE* file) {
+  if (fseek(file, 0, SEEK_END) != 0) {
+    clearerr(file);
+    return std::nullopt;
+  }
+  long size_hint = ftell(file);  // NOLINT(runtime/int)
+  rewind(file);
+  if (size_hint < 0) return std::nullopt;
+  return static_cast<size_t>(size_hint);
+}
+
+}  // namespace
+
 class FileSourceStream : public CompileSourceStream {
  public:
   FileSourceStream(Isolate* isolate, const char* filename) {
-    file_ = base::Fopen(filename, "rb");
+    file_ = base::OS::FOpen(filename, "rb");
     if (file_ == nullptr) {
       std::ostringstream oss;
       oss << "Error loading file for streaming: " << TruncateForError(filename);
+      ThrowError(isolate, oss.view());
+      return;
+    }
+    // Reject oversized seekable files upfront to avoid spawning StreamerThread
+    // and reading up to String::kMaxLength bytes; files that grow concurrently
+    // or overflow ftell() are caught incrementally in GetMoreData().
+    std::optional<size_t> size_hint = GetSeekableFileSize(file_);
+    if (size_hint && *size_hint > size_t{String::kMaxLength}) {
+      base::Fclose(file_);
+      file_ = nullptr;
+      std::ostringstream oss;
+      oss << "Input file too large (" << *size_hint << " bytes)";
       ThrowError(isolate, oss.view());
     }
   }
@@ -789,7 +818,7 @@ class FileSourceStream : public CompileSourceStream {
   }
 
   size_t GetMoreData(const uint8_t** src) override {
-    if (file_ == nullptr) return 0;
+    if (file_ == nullptr || too_large_) return 0;
 
     auto buffer = std::make_unique<uint8_t[]>(kChunkSize);
     size_t bytes_read = fread(buffer.get(), 1, kChunkSize, file_);
@@ -797,8 +826,11 @@ class FileSourceStream : public CompileSourceStream {
       return 0;
     }
 
-    if (data_.size() + bytes_read > size_t{String::kMaxLength}) {
-      FATAL("Input file too large (> %d bytes)", String::kMaxLength);
+    if (bytes_read > size_t{String::kMaxLength} - data_.size()) {
+      too_large_ = true;
+      data_.clear();
+      data_.shrink_to_fit();
+      return 0;
     }
     data_.append(reinterpret_cast<const char*>(buffer.get()), bytes_read);
 
@@ -809,12 +841,22 @@ class FileSourceStream : public CompileSourceStream {
   bool IsValid() const { return file_ != nullptr; }
 
   MaybeLocal<String> GetSourceString(Isolate* isolate) override {
+    if (too_large_) {
+      std::ostringstream oss;
+      oss << "Input file too large (> " << String::kMaxLength << " bytes)";
+      ThrowError(isolate, oss.view());
+      return MaybeLocal<String>();
+    }
     return CreateStringFromExternalData(isolate, data_);
   }
 
  private:
   static constexpr size_t kChunkSize = 4096;
   FILE* file_ = nullptr;
+  // Set on the background StreamerThread if the file exceeds
+  // String::kMaxLength; read on the main thread in GetSourceString() after
+  // joining to throw the JS error.
+  bool too_large_ = false;
   std::string data_;
 };
 
@@ -937,6 +979,10 @@ MaybeLocal<T> Shell::CompileSource(Isolate* isolate, Local<Context> context,
           streamed_source.impl()->source_stream.get());
       Local<String> source_string;
       if (!stream->GetSourceString(isolate).ToLocal(&source_string)) {
+        i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(isolate);
+        if (i_isolate->has_pending_message()) {
+          i_isolate->ReportPendingMessages();
+        }
         return MaybeLocal<T>();
       }
       update_script_size(source_string->Length());
@@ -3828,6 +3874,7 @@ void Shell::ResetIsolateStateForReprl(Isolate* isolate) {
   v8::debug::SetDebugDelegate(isolate, nullptr);
 #if V8_ENABLE_WEBASSEMBLY
   v8::debug::LeaveDebuggingForIsolate(isolate);
+  i::wasm::GetWasmEngine()->ClearNativeModuleCacheForTesting();
 #endif  // V8_ENABLE_WEBASSEMBLY
 #ifdef V8_ENABLE_SPARKPLUG
   i_isolate->baseline_batch_compiler()->FlushForTesting();
@@ -3836,6 +3883,11 @@ void Shell::ResetIsolateStateForReprl(Isolate* isolate) {
   // Discard leftover concurrent TurboFan/Maglev jobs (e.g. started while
   // reporting unhandled rejections, or left unfinalized).
   i_isolate->AbortConcurrentOptimization(i::BlockingBehavior::kBlock);
+  // Re-enable optimization finalization in case a testcase called
+  // %DisableOptimizationFinalization() without %FinalizeOptimization().
+  if (i_isolate->concurrent_recompilation_enabled()) {
+    i_isolate->optimizing_compile_dispatcher()->set_finalize(true);
+  }
   // Clear code-install interrupts set by the discarded jobs.
   i_isolate->stack_guard()->ClearInstallCode();
   i_isolate->stack_guard()->ClearInstallMaglevCode();
@@ -6230,31 +6282,31 @@ V8_NOINLINE void FuzzerMonitor::UseOfUninitializedValue() {
 
 namespace {
 
-std::optional<std::string> ReadFileFromDisk(
-    const char* name, std::optional<size_t> max_size = std::nullopt) {
+struct ReadFileResult {
+  std::optional<std::string> data;
+  std::string error_message;
+};
+
+ReadFileResult ReadFileFromDisk(const char* name,
+                                std::optional<size_t> max_size = std::nullopt) {
   FILE* file = base::OS::FOpen(name, "rb");
-  if (file == nullptr) return std::nullopt;
+  if (file == nullptr) return {};
 
   constexpr size_t kDefaultChunkSize = 4 * i::KB;
   constexpr size_t kMaxChunkSize = 1 * i::MB;
   size_t next_chunk_size = kDefaultChunkSize;
 
-  if (fseek(file, 0, SEEK_END) == 0) {
-    long size_hint = ftell(file);  // NOLINT(runtime/int)
-    rewind(file);
-    if (size_hint > 0) {
-      size_t unsigned_hint = static_cast<size_t>(size_hint);
-      if (max_size && unsigned_hint > *max_size) {
-        base::Fclose(file);
-        FATAL("Input file too large (%zu bytes)", unsigned_hint);
-      }
-      // Read `unsigned_hint + 1` (capped) so unmodified regular files hit
-      // EOF in a single fread() without a second read syscall.
-      next_chunk_size =
-          std::clamp(unsigned_hint + 1, kDefaultChunkSize, kMaxChunkSize);
+  std::optional<size_t> size_hint = GetSeekableFileSize(file);
+  if (size_hint && *size_hint > 0) {
+    if (max_size && *size_hint > *max_size) {
+      base::Fclose(file);
+      std::ostringstream oss;
+      oss << "Input file too large (" << *size_hint << " bytes)";
+      return {std::nullopt, oss.str()};
     }
-  } else {
-    clearerr(file);
+    // Read `*size_hint + 1` in one go, so unmodified regular files need
+    // a single allocation and hit EOF in a single fread().
+    next_chunk_size = *size_hint + 1;
   }
 
   std::string result;
@@ -6268,16 +6320,43 @@ std::optional<std::string> ReadFileFromDisk(
     result.resize(offset + bytes_read);
     if (max_size && result.size() > *max_size) {
       base::Fclose(file);
-      FATAL("Input file too large (> %zu bytes)", *max_size);
+      std::ostringstream oss;
+      oss << "Input file too large (> " << *max_size << " bytes)";
+      return {std::nullopt, oss.str()};
     }
     if (bytes_read < next_chunk_size) {
       if (ferror(file)) {
         base::Fclose(file);
-        return std::nullopt;
+        return {};
       }
       break;
     }
     next_chunk_size = kMaxChunkSize;
+  }
+  base::Fclose(file);
+  return {std::move(result), {}};
+}
+
+// Fast path for readbuffer(): reads a file of known size directly into a new
+// uninitialized ArrayBuffer, avoiding intermediate buffers and copies. Returns
+// an empty handle if the size is not known up front (e.g. /proc files) or does
+// not match the file contents (concurrent resize); callers then fall back to
+// the chunked reader.
+MaybeLocal<v8::ArrayBuffer> TryReadFileIntoArrayBuffer(Isolate* isolate,
+                                                       const char* name) {
+  FILE* file = base::OS::FOpen(name, "rb");
+  if (file == nullptr) return {};
+  std::optional<size_t> size_hint = GetSeekableFileSize(file);
+  MaybeLocal<v8::ArrayBuffer> result;
+  if (size_hint && *size_hint > 0) {
+    size_t size = *size_hint;
+    Local<v8::ArrayBuffer> buffer = v8::ArrayBuffer::New(
+        isolate, size, BackingStoreInitializationMode::kUninitialized);
+    // The fgetc() detects files that grew since the size was determined.
+    if (fread(buffer->Data(), 1, size, file) == size && fgetc(file) == EOF &&
+        !ferror(file)) {
+      result = buffer;
+    }
   }
   base::Fclose(file);
   return result;
@@ -6289,7 +6368,7 @@ std::optional<base::UniqueArray<char>> Shell::ReadChars(const char* name) {
   if (options.read_from_tcp_port >= 0) {
     return ReadCharsFromTcpPort(name);
   }
-  std::optional<std::string> content = ReadFileFromDisk(name);
+  std::optional<std::string> content = ReadFileFromDisk(name).data;
   if (!content) return std::nullopt;
   auto chars = base::UniqueArray<char>::NewForOverwrite(content->size());
   if (!content->empty()) {
@@ -6336,6 +6415,13 @@ void Shell::ReadBuffer(const v8::FunctionCallbackInfo<v8::Value>& info) {
   SafeUtf8Value filename(isolate, info[0]);
   if (!filename) return;
 
+  if (Local<v8::ArrayBuffer> buffer;
+      options.read_from_tcp_port < 0 &&
+      TryReadFileIntoArrayBuffer(isolate, *filename).ToLocal(&buffer)) {
+    info.GetReturnValue().Set(buffer);
+    return;
+  }
+
   std::optional<base::UniqueArray<char>> data = ReadChars(*filename);
   if (!data) {
     std::ostringstream error_msg;
@@ -6368,16 +6454,20 @@ std::optional<std::string> Shell::ReadFileData(Isolate* isolate,
                                                const char* name,
                                                bool should_throw,
                                                std::optional<size_t> max_size) {
-  std::optional<std::string> data = ReadFileFromDisk(name, max_size);
-  if (!data) {
+  ReadFileResult result = ReadFileFromDisk(name, max_size);
+  if (!result.data) {
     if (should_throw) {
-      std::ostringstream oss;
-      oss << "Error loading file: " << TruncateForError(name);
-      ThrowError(isolate, oss.view());
+      if (!result.error_message.empty()) {
+        ThrowError(isolate, result.error_message);
+      } else {
+        std::ostringstream oss;
+        oss << "Error loading file: " << TruncateForError(name);
+        ThrowError(isolate, oss.view());
+      }
     }
     return std::nullopt;
   }
-  return data;
+  return std::move(result.data);
 }
 
 // Reads a file into a v8 string.
@@ -6394,7 +6484,7 @@ MaybeLocal<String> Shell::ReadFile(Isolate* isolate, const char* name,
 
 // Reads a file into a std::string.
 std::optional<std::string> Shell::ReadFileToString(const char* name) {
-  return ReadFileFromDisk(name);
+  return ReadFileFromDisk(name).data;
 }
 
 void Shell::WriteChars(const char* name, uint8_t* buffer, size_t buffer_size) {

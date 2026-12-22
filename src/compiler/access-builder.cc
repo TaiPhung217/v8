@@ -159,10 +159,10 @@ FieldAccess AccessBuilder::ForJSObjectPropertiesOrHash() {
 // static
 FieldAccess AccessBuilder::ForJSObjectPropertiesOrHashKnownPointer() {
   FieldAccess access = {
-      kTaggedBase,         offsetof(JSObject, properties_or_hash_),
-      MaybeHandle<Name>(), OptionalMapRef(),
-      Type::Any(),         MachineType::AnyTagged(),
-      kFullWriteBarrier,   "JSObjectPropertiesOrHashKnownPointer"};
+      kTaggedBase,          offsetof(JSObject, properties_or_hash_),
+      MaybeHandle<Name>(),  OptionalMapRef(),
+      Type::Any(),          MachineType::TaggedPointer(),
+      kPointerWriteBarrier, "JSObjectPropertiesOrHashKnownPointer"};
   return access;
 }
 
@@ -719,6 +719,16 @@ FieldAccess AccessBuilder::ForJSPrimitiveWrapperValue() {
   return access;
 }
 
+// static
+FieldAccess AccessBuilder::ForJSStringWrapperValue() {
+  FieldAccess access = {
+      kTaggedBase,          offsetof(JSPrimitiveWrapper, value_),
+      MaybeHandle<Name>(),  OptionalMapRef(),
+      Type::String(),       MachineType::TaggedPointer(),
+      kPointerWriteBarrier, "JSStringWrapperValue"};
+  return access;
+}
+
 #ifdef V8_ENABLE_SANDBOX
 // static
 FieldAccess AccessBuilder::ForJSRegExpData() {
@@ -927,6 +937,10 @@ FieldAccess AccessBuilder::ForMapBitField3() {
                         MachineType::Int32(),
                         kNoWriteBarrier,
                         "MapBitField3"};
+  // GC can mutate bit_field3 in-place during allocations (e.g.
+  // TrimDescriptorArray sets owns_descriptors), so loads must not be reordered
+  // or eliminated across GC.
+  access.mutable_by_gc = true;
   return access;
 }
 

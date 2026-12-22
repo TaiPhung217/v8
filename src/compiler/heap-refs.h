@@ -300,6 +300,8 @@ template <>
 struct ref_traits<RegisteredSymbolTable> : public ref_traits<HeapObject> {};
 #if V8_ENABLE_WEBASSEMBLY
 template <>
+struct ref_traits<WasmExceptionTag> : public ref_traits<HeapObject> {};
+template <>
 struct ref_traits<WasmNull> : public ref_traits<HeapObject> {};
 #endif  // V8_ENABLE_WEBASSEMBLY
 template <>
@@ -1300,19 +1302,20 @@ class ScopeInfoRef : public HeapObjectRef {
   ScopeInfoRef OuterScopeInfo(JSHeapBroker* broker) const;
 };
 
-#define BROKER_SFI_FIELDS(V)                               \
-  V(bool, has_simple_parameters)                           \
-  V(bool, has_duplicate_parameters)                        \
-  V(int, function_map_index)                               \
-  V(FunctionKind, kind)                                    \
-  V(LanguageMode, language_mode)                           \
-  V(bool, native)                                          \
-  V(bool, HasBuiltinId)                                    \
-  V(bool, construct_as_builtin)                            \
-  V(bool, HasBytecodeArray)                                \
-  V(int, StartPosition)                                    \
-  V(bool, is_compiled)                                     \
-  V(bool, IsUserJavaScript)                                \
+#define BROKER_SFI_FIELDS(V)        \
+  V(bool, has_simple_parameters)    \
+  V(bool, has_duplicate_parameters) \
+  V(int, function_map_index)        \
+  V(FunctionKind, kind)             \
+  V(LanguageMode, language_mode)    \
+  V(bool, native)                   \
+  V(bool, HasBuiltinId)             \
+  V(bool, construct_as_builtin)     \
+  V(bool, HasBytecodeArray)         \
+  V(int, StartPosition)             \
+  V(bool, is_compiled)              \
+  V(bool, IsUserJavaScript)         \
+  V(bool, IsSloppyNormalJSFunction) \
   V(bool, requires_instance_members_initializer)
 
 class V8_EXPORT_PRIVATE SharedFunctionInfoRef : public HeapObjectRef {
@@ -1321,6 +1324,11 @@ class V8_EXPORT_PRIVATE SharedFunctionInfoRef : public HeapObjectRef {
 
   IndirectHandle<SharedFunctionInfo> object() const;
 
+  // Reads the builtin ID in a single acquire load. Callers reachable from
+  // CreateClosure must account for Builtin::kCompileLazy, which an uncompiled
+  // eager inner function's SFI temporarily holds until its BytecodeArray or
+  // UncompiledData is installed.
+  std::optional<Builtin> TryGetBuiltinId() const;
   Builtin builtin_id() const;
   int context_header_size() const;
   int context_parameters_start() const;

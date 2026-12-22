@@ -1193,6 +1193,11 @@ class MachineOptimizationReducer : public Next {
     if (matcher_.MatchHeapConstant(idx)) return true;
     if (matcher_.Is<AllocateOp>(idx)) return true;
     if (matcher_.Is<Opmask::kTaggedBitcastHeapObject>(idx)) return true;
+    if (const LoadOp* load = matcher_.TryCast<LoadOp>(idx)) {
+      return load->loaded_rep ==
+             any_of(MemoryRepresentation::TaggedPointer(),
+                    MemoryRepresentation::UncompressedTaggedPointer());
+    }
 
     // A Phi whose inputs are all HeapObject is itself a HeapObject.
     if (const PhiOp* phi = matcher_.TryCast<Opmask::kTaggedPhi>(idx)) {
@@ -2317,10 +2322,10 @@ class MachineOptimizationReducer : public Next {
   OpIndex REDUCE(Load)(OpIndex base_idx, OptionalOpIndex index,
                        LoadOp::Kind kind, MemoryRepresentation loaded_rep,
                        RegisterRepresentation result_rep, int32_t offset,
-                       uint8_t element_scale) {
+                       uint8_t element_scale, GCReordering gc_reordering) {
     LABEL_BLOCK(no_change) {
       return Next::ReduceLoad(base_idx, index, kind, loaded_rep, result_rep,
-                              offset, element_scale);
+                              offset, element_scale, gc_reordering);
     }
     if (ShouldSkipOptimizationStep()) goto no_change;
 #if V8_TARGET_ARCH_32_BIT
@@ -2411,11 +2416,11 @@ class MachineOptimizationReducer : public Next {
       // We go through the Load stack again, which might merge {index} into
       // {offset}, or just do other optimizations on this Load.
       return __ Load(base_idx, index, kind, loaded_rep, result_rep, offset,
-                     element_scale);
+                     element_scale, gc_reordering);
     }
 
     return Next::ReduceLoad(base_idx, index, kind, loaded_rep, result_rep,
-                            offset, element_scale);
+                            offset, element_scale, gc_reordering);
   }
 
 #if V8_ENABLE_WEBASSEMBLY
@@ -2774,20 +2779,21 @@ class MachineOptimizationReducer : public Next {
                     TryCompareEqualHeapConstants(left, right)) {
               return __ Word32Constant(*result);
             }
-            if ((TryMatchHeapObject(left) &&
-                 matcher_.Is<Opmask::kSmiConstant>(right)) ||
-                (TryMatchHeapObject(right) &&
-                 matcher_.Is<Opmask::kSmiConstant>(left))) {
-              // Comparing a HeapObject with a Smi always returns false.
-              return __ Word32Constant(0);
-            }
             break;
           }
           default:
             UNREACHABLE();
         }
       }
-      if (rep.IsWord()) {
+      if (rep == RegisterRepresentation::Tagged()) {
+        if ((matcher_.Is<Opmask::kSmiConstant>(right) &&
+             TryMatchHeapObject(left)) ||
+            (matcher_.Is<Opmask::kSmiConstant>(left) &&
+             TryMatchHeapObject(right))) {
+          // Comparing a HeapObject with a Smi always returns false.
+          return __ Word32Constant(0);
+        }
+      } else if (rep.IsWord()) {
         WordRepresentation rep_w{rep};
         // (x == 0) == 0  =>  x  if x is 0 or 1
         if (rep_w == WordRepresentation::Word32() &&
@@ -2836,6 +2842,18 @@ class MachineOptimizationReducer : public Next {
             return __ Equal(
                 x, __ WordConstant(base::bits::Unsigned(k2) << k1, rep_w),
                 rep_w);
+          }
+        }
+        {
+          // (x >> y) == 0  =>  x == 0   if shift only shifts out zeros.
+          // Only perform the transformation if the shift is not used yet, to
+          // avoid keeping both the shift and x alive.
+          if (const ShiftOp* shift =
+                  matcher_.TryCast<Opmask::kShiftRightArithmeticShiftOutZeros>(
+                      left);
+              shift && shift->rep == rep_w && matcher_.MatchZero(right) &&
+              shift->saturated_use_count.Is(0)) {
+            return __ Equal(shift->left(), right, rep_w);
           }
         }
         // Map 64bit to 32bit equals.
@@ -3058,7 +3076,11 @@ class MachineOptimizationReducer : public Next {
   }
 
   bool IsBit(V<Word> value) {
-    if (matcher_.Is<ComparisonOp>(value)) return true;
+    if (matcher_.Is<ComparisonOp>(value) ||
+        matcher_.Is<Float64SameValueOp>(value) ||
+        matcher_.Is<FloatIsOp>(value)) {
+      return true;
+    }
 #if V8_ENABLE_WEBASSEMBLY
     if (matcher_.Is<WasmTypeCheckOp>(value) || matcher_.Is<IsNullOp>(value)) {
       return true;
@@ -3342,6 +3364,18 @@ class MachineOptimizationReducer : public Next {
           condition = left;
           continue;
         }
+      }
+      // (x >> y) != 0  =>  x != 0   if shift only shifts out zeros.
+      // Only perform the transformation if the shift is not used yet, to avoid
+      // keeping both the shift and x alive.
+      if (const ShiftOp* shift =
+              matcher_
+                  .TryCast<Opmask::kWord32ShiftRightArithmeticShiftOutZeros>(
+                      condition);
+          shift && shift->saturated_use_count.Is(0)) {
+        reduced = true;
+        condition = shift->left<Word32>();
+        continue;
       }
       // (x >> k1) & k2   =>   x & (k2 << k1)
       {

@@ -34,6 +34,10 @@ void HeapAllocator::Setup() {
   max_regular_code_object_size_ = MemoryChunkLayout::MaxRegularCodeObjectSize();
 
   for (int i = FIRST_SPACE; i <= LAST_SPACE; ++i) {
+    if (!local_heap_->is_main_thread() &&
+        (i == NEW_SPACE || i == NEW_LO_SPACE)) {
+      continue;
+    }
     spaces_[i] = heap_->space(i);
   }
 
@@ -85,6 +89,7 @@ AllocationResult HeapAllocator::AllocateRawLargeInternal(
   AllocationResult allocation_result;
   switch (allocation) {
     case AllocationType::kYoung:
+      CHECK_NOT_NULL(new_lo_space());
       allocation_result =
           new_lo_space()->AllocateRaw(local_heap_, size_in_bytes, hint);
       break;
@@ -97,6 +102,7 @@ AllocationResult HeapAllocator::AllocateRawLargeInternal(
           code_lo_space()->AllocateRaw(local_heap_, size_in_bytes, hint);
       break;
     case AllocationType::kSharedOld:
+      CHECK_NOT_NULL(shared_lo_space());
       allocation_result =
           shared_lo_space()->AllocateRaw(local_heap_, size_in_bytes, hint);
       break;
@@ -105,6 +111,7 @@ AllocationResult HeapAllocator::AllocateRawLargeInternal(
           trusted_lo_space()->AllocateRaw(local_heap_, size_in_bytes, hint);
       break;
     case AllocationType::kSharedTrusted:
+      CHECK_NOT_NULL(shared_trusted_lo_space());
       allocation_result = shared_trusted_lo_space()->AllocateRaw(
           local_heap_, size_in_bytes, hint);
       break;
@@ -163,7 +170,7 @@ constexpr AllocationSpace AllocationTypeToGCSpace(AllocationType type) {
 void HeapAllocator::CollectGarbage(AllocationType allocation,
                                    GarbageCollectionReason gc_reason,
                                    GCCallbackFlags gc_callback_flags) {
-  if (IsSharedAllocationType(allocation)) {
+  if (IsWritableSharedAllocationType(allocation)) {
     auto* isolate = heap_->isolate();
     if (isolate->shared_space_isolate() == isolate &&
         local_heap_->is_main_thread()) {
@@ -189,7 +196,7 @@ void HeapAllocator::CollectGarbage(AllocationType allocation,
 }
 
 void HeapAllocator::CollectAllAvailableGarbage(AllocationType allocation) {
-  if (IsSharedAllocationType(allocation)) {
+  if (IsWritableSharedAllocationType(allocation)) {
     auto* isolate = heap_->isolate();
     if (isolate->shared_space_isolate() == isolate &&
         local_heap_->is_main_thread()) {
@@ -308,34 +315,13 @@ void HeapAllocator::VerifyLinearAllocationAreas() const {
 }
 #endif  // DEBUG
 
-void HeapAllocator::MarkLinearAllocationAreasBlack() {
-  DCHECK(!v8_flags.black_allocated_pages);
-  old_space_allocator_->MarkLinearAllocationAreaBlack();
-  trusted_space_allocator_->MarkLinearAllocationAreaBlack();
-  code_space_allocator_->MarkLinearAllocationAreaBlack();
-}
-
-
-void HeapAllocator::MarkSharedLinearAllocationAreasBlack() {
-  DCHECK(!v8_flags.black_allocated_pages);
-  if (shared_space_allocator_) {
-    shared_space_allocator_->MarkLinearAllocationAreaBlack();
-  }
-  if (shared_trusted_space_allocator_) {
-    shared_trusted_space_allocator_->MarkLinearAllocationAreaBlack();
-  }
-}
-
-
 void HeapAllocator::FreeLinearAllocationAreasAndResetFreeLists() {
-  DCHECK(v8_flags.black_allocated_pages);
   old_space_allocator_->FreeLinearAllocationAreaAndResetFreeList();
   trusted_space_allocator_->FreeLinearAllocationAreaAndResetFreeList();
   code_space_allocator_->FreeLinearAllocationAreaAndResetFreeList();
 }
 
 void HeapAllocator::FreeSharedLinearAllocationAreasAndResetFreeLists() {
-  DCHECK(v8_flags.black_allocated_pages);
   if (shared_space_allocator_) {
     shared_space_allocator_->FreeLinearAllocationAreaAndResetFreeList();
   }
@@ -490,7 +476,7 @@ bool HeapAllocator::ReachedAllocationTimeout() {
 #endif  // V8_ENABLE_ALLOCATION_TIMEOUT
 
 Heap* HeapAllocator::heap_for_allocation(AllocationType allocation) {
-  if (IsSharedAllocationType(allocation)) {
+  if (IsWritableSharedAllocationType(allocation)) {
     return heap_->isolate()->shared_space_isolate()->heap();
   } else {
     return heap_;
